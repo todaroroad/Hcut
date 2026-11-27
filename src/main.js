@@ -1,0 +1,2226 @@
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const http = require("http");
+const { execFileSync } = require("child_process");
+const electron = require("electron");
+const { app, BrowserWindow, WebContentsView, ipcMain, globalShortcut, Tray, Menu, dialog, shell, nativeTheme } = electron;
+
+const {
+  USERDATA_DIR,
+  SNAP_DIR,
+  SAVED_DIR,
+  LOGO_DIR,
+  PPOCR_DIR,
+  ensureDirs,
+  getEffectiveSaveDir,
+  buildCaptureFilename,
+  loadConfig,
+  saveConfig,
+  resolveSearchUrl
+} = require("./config");
+
+const {
+  screenDaemon,
+  captureAllDisplaysSnapshot,
+  fetchAsyncChildWindowsForDisplays,
+  readClipboardText,
+  writeClipboardText,
+  writeClipboardDataUrlPng,
+  readClipboardImageDataUrl,
+  captureGlobalSelectedText
+} = require("./capture");
+
+ensureDirs();
+try {
+  app.setName("Hcut");
+  app.setPath("userData", USERDATA_DIR);
+  app.setAppUserModelId("com.hcut.desktop");
+  // Prevent Windows/Chromium from pausing BeginMainFrame & DirectComposition swapchain commits when Snipper is parked off-screen!
+  app.commandLine.appendSwitch("disable-renderer-backgrounding");
+  app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+  app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+} catch {}
+
+let config = loadConfig();
+let tray = null;
+let studioWin = null;
+let prefsWin = null;
+let isQuitting = false;
+
+// Resident Singleton Snipper Pool
+const residentSnippers = new Map();
+let snipperActive = false;
+let snipperStarting = false;
+let snipperHideTimer = null;
+let restoreStudioOnCancel = false;
+let studioSavedPos = null;
+let activeSessionId = "";
+let activeSessionMode = "normal";
+let activeCursorDisplayId = null;
+const pendingFrameCommits = new Map();
+const snipHistory = [];
+
+// Paster (Floating Pins) state
+let nextPinId = 1;
+const pinWindows = new Map();
+let allPinsHidden = false;
+
+// Studio OCR + Headless OCR RPC state
+let ocrStatus = { ready: false, initMs: 0, error: null };
+let nextHeadlessOcrReqId = 1;
+const pendingHeadlessOcr = new Map();
+
+// Multi-tab WebContentsView Search Browser inside Studio
+let nextTabId = 1;
+const searchTabs = new Map();
+let activeSearchTabId = null;
+let lastBrowserBounds = { x: 480, y: 92, width: 680, height: 640, visible: false };
+
+let hotkeyStatus = {};
+
+const ICON_ICO = fs.existsSync(path.join(LOGO_DIR, "snipaste_plus.ico"))
+  ? path.join(LOGO_DIR, "snipaste_plus.ico")
+  : path.join(LOGO_DIR, "icon.ico");
+
+const ICON_PNG = fs.existsSync(path.join(LOGO_DIR, "snipaste_plus_128.png"))
+  ? path.join(LOGO_DIR, "snipaste_plus_128.png")
+  : path.join(LOGO_DIR, "snipaste_plus_256.png");
+
+const RUN_REG_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_REG_NAME = "Hcut";
+const LEGACY_RUN_REG_NAME = "SnipastePlus";
+
+const cliArgs = process.argv.slice(1);
+function getArgValue(flag) {
+  const idx = cliArgs.indexOf(flag);
+  return idx >= 0 && cliArgs[idx + 1] ? cliArgs[idx + 1] : null;
+}
+const TEST_PORT = Number(getArgValue("--test-port") || 0);
+
+if (!TEST_PORT) {
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+    process.exit(0);
+  }
+  app.on("second-instance", (_event, argv) => {
+    handleCliCommand(argv);
+  });
+}
+
+function handleCliCommand(argv) {
+  if (argv.includes("--hidden")) return;
+  if (argv.includes("--snip")) startSnipSession("normal");
+  else if (argv.includes("--ocr")) startSnipSession("instant-ocr");
+  else if (argv.includes("--paste")) pasteToPinFromClipboard();
+  else if (argv.includes("--search")) triggerGlobalSelectSearch();
+  else if (argv.includes("--prefs")) openPreferencesWindow();
+  else if (argv.includes("--studio")) showStudioWindow();
+  else startSnipSession("normal");
+}
+
+/* =========================================================================
+ * 0. Theme & Launch-at-Startup Helpers (Apple Light/Dark + Windows Run Key)
+ * ========================================================================= */
+function getResolvedTheme() {
+  const pref = config.general?.theme || "light";
+  if (pref === "dark") return "dark";
+  if (pref === "light") return "light";
+  return nativeTheme.shouldUseDarkColors ? "dark" : "light";
+}
+
+function getTitleBarOverlayStyle(resolvedTheme) {
+  const isDark = resolvedTheme === "dark";
+  return {
+    color: "#00000000",
+    symbolColor: isDark ? "#E5E5EA" : "#1D1D1F",
+    height: 48
+  };
+}
+
+function applyThemePreference(themePref) {
+  const valid = ["light", "dark", "system"].includes(themePref) ? themePref : "light";
+  config.general.theme = valid;
+  try {
+    nativeTheme.themeSource = valid;
+  } catch {}
+  const resolved = getResolvedTheme();
+  const overlay = getTitleBarOverlayStyle(resolved);
+  const bg = resolved === "dark" ? "#1C1C1E" : "#F5F5F7";
+
+  for (const win of [studioWin, prefsWin]) {
+    if (win && !win.isDestroyed()) {
+      try {
+        win.setBackgroundColor(bg);
+        win.setTitleBarOverlay(overlay);
+      } catch {}
+      win.webContents.send("theme-changed", { pref: valid, resolved });
+    }
+  }
+  for (const { win } of residentSnippers.values()) {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send("theme-changed", { pref: valid, resolved });
+    }
+  }
+  for (const rec of pinWindows.values()) {
+    if (rec.win && !rec.win.isDestroyed()) {
+      rec.win.webContents.send("theme-changed", { pref: valid, resolved });
+    }
+  }
+  refreshTrayMenu();
+  return resolved;
+}
+
+function readLaunchAtLoginRegistry() {
+  try {
+    const out = execFileSync("reg.exe", ["query", RUN_REG_KEY, "/v", RUN_REG_NAME], {
+      encoding: "utf8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    if (out.includes(RUN_REG_NAME)) return true;
+  } catch {}
+  try {
+    const legacyOut = execFileSync("reg.exe", ["query", RUN_REG_KEY, "/v", LEGACY_RUN_REG_NAME], {
+      encoding: "utf8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    if (legacyOut.includes(LEGACY_RUN_REG_NAME)) {
+      // Seamlessly migrate legacy SnipastePlus startup entry to Hcut
+      try {
+        const regExe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+        execFileSync("reg.exe", ["delete", RUN_REG_KEY, "/v", LEGACY_RUN_REG_NAME, "/f"], { windowsHide: true, stdio: "ignore" });
+        execFileSync("reg.exe", ["add", RUN_REG_KEY, "/v", RUN_REG_NAME, "/t", "REG_SZ", "/d", `"${regExe}" --hidden`, "/f"], { windowsHide: true, stdio: "ignore" });
+      } catch {}
+      return true;
+    }
+  } catch {}
+  try {
+    return Boolean(app.getLoginItemSettings().openAtLogin);
+  } catch {
+    return false;
+  }
+}
+
+function applyLaunchAtLogin(enabled) {
+  const want = Boolean(enabled);
+  const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: want,
+      path: exePath,
+      args: ["--hidden"]
+    });
+  } catch {}
+
+  try {
+    execFileSync("reg.exe", ["delete", RUN_REG_KEY, "/v", LEGACY_RUN_REG_NAME, "/f"], {
+      windowsHide: true,
+      stdio: "ignore"
+    });
+  } catch {}
+
+  try {
+    if (want) {
+      execFileSync("reg.exe", ["add", RUN_REG_KEY, "/v", RUN_REG_NAME, "/t", "REG_SZ", "/d", `"${exePath}" --hidden`, "/f"], {
+        windowsHide: true,
+        stdio: "ignore"
+      });
+    } else {
+      execFileSync("reg.exe", ["delete", RUN_REG_KEY, "/v", RUN_REG_NAME, "/f"], {
+        windowsHide: true,
+        stdio: "ignore"
+      });
+    }
+  } catch {}
+
+  const actual = readLaunchAtLoginRegistry();
+  config.general.launchAtLogin = actual;
+  saveConfig(config);
+  refreshTrayMenu();
+  return actual;
+}
+
+/* =========================================================================
+ * 1. Global Shortcuts (Conflict-Aware Snipaste Defaults + Fallbacks)
+ * ========================================================================= */
+const FALLBACK_CANDIDATES = {
+  snip: ["Alt+A", "CommandOrControl+Shift+A"],
+  paste: ["Alt+X", "CommandOrControl+Shift+X"],
+  togglePins: ["Alt+Shift+X"],
+  ocrSnip: ["Alt+Shift+O"],
+  selectSearch: ["Alt+Shift+S"]
+};
+
+const HOTKEY_HANDLERS = {
+  snip: () => startSnipSession("normal"),
+  paste: () => pasteToPinFromClipboard(),
+  togglePins: () => toggleAllPinsVisibility(),
+  ocrSnip: () => startSnipSession("instant-ocr"),
+  selectSearch: () => triggerGlobalSelectSearch()
+};
+
+function registerAllHotkeys() {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {}
+
+  hotkeyStatus = {};
+  for (const [action, handler] of Object.entries(HOTKEY_HANDLERS)) {
+    const requested = String(config.hotkeys?.[action] || "").trim();
+    if (!requested) {
+      hotkeyStatus[action] = { requested: "", active: "", ok: false, fallbackUsed: false };
+      continue;
+    }
+
+    let registeredKey = "";
+    let fallbackUsed = false;
+    try {
+      if (globalShortcut.register(requested, handler)) {
+        registeredKey = requested;
+      }
+    } catch {}
+
+    if (!registeredKey && FALLBACK_CANDIDATES[action]) {
+      for (const cand of FALLBACK_CANDIDATES[action]) {
+        try {
+          if (globalShortcut.register(cand, handler)) {
+            registeredKey = cand;
+            fallbackUsed = true;
+            break;
+          }
+        } catch {}
+      }
+    }
+
+    hotkeyStatus[action] = {
+      requested,
+      active: registeredKey,
+      ok: Boolean(registeredKey),
+      fallbackUsed
+    };
+  }
+  refreshTrayMenu();
+  if (prefsWin && !prefsWin.isDestroyed()) {
+    prefsWin.webContents.send("prefs-hotkey-status", hotkeyStatus);
+  }
+  return hotkeyStatus;
+}
+
+/* =========================================================================
+ * 2. Pre-Warmed Apple-Style OCR & Select-to-Search Workbench (studio.html)
+ * ========================================================================= */
+function createStudioWindow() {
+  if (studioWin && !studioWin.isDestroyed()) return studioWin;
+
+  const resolved = getResolvedTheme();
+  studioWin = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 960,
+    minHeight: 600,
+    show: false,
+    title: "Hcut — 识屏与搜索工作台",
+    icon: ICON_ICO,
+    titleBarStyle: "hidden",
+    titleBarOverlay: getTitleBarOverlayStyle(resolved),
+    backgroundColor: resolved === "dark" ? "#1C1C1E" : "#F5F5F7",
+    autoHideMenuBar: true,
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false,
+      backgroundThrottling: false
+    }
+  });
+
+  studioWin.loadFile(path.join(__dirname, "renderer", "studio.html"));
+
+  studioWin.on("close", (e) => {
+    if (!isQuitting) {
+      e.preventDefault();
+      detachAllSearchViews();
+      studioWin.hide();
+    }
+  });
+
+  studioWin.on("resize", () => {
+    syncActiveSearchTabBounds();
+  });
+
+  studioWin.on("show", () => {
+    setTimeout(() => syncActiveSearchTabBounds(), 40);
+  });
+
+  studioWin.on("restore", () => {
+    setTimeout(() => syncActiveSearchTabBounds(), 40);
+  });
+
+  studioWin.webContents.once("did-finish-load", () => {
+    if (studioWin && !studioWin.isDestroyed()) {
+      screenDaemon.disableWindowTransitions(studioWin);
+    }
+  });
+
+  return studioWin;
+}
+
+function showStudioWindow() {
+  const win = createStudioWindow();
+  if (win.isMinimized()) win.restore();
+  try { win.setOpacity(1); } catch {}
+  win.show();
+  win.focus();
+  syncActiveSearchTabBounds();
+  return win;
+}
+
+function runHeadlessOcr(imageDataUrl) {
+  createStudioWindow();
+  return new Promise((resolve, reject) => {
+    const reqId = `ocr_${nextHeadlessOcrReqId++}`;
+    const timer = setTimeout(() => {
+      pendingHeadlessOcr.delete(reqId);
+      reject(new Error("OCR inference timeout"));
+    }, 25000);
+    pendingHeadlessOcr.set(reqId, { resolve, reject, timer });
+
+    const sendReq = () => {
+      if (!studioWin || studioWin.isDestroyed()) {
+        clearTimeout(timer);
+        pendingHeadlessOcr.delete(reqId);
+        reject(new Error("Studio window unavailable"));
+        return;
+      }
+      studioWin.webContents.send("run-headless-ocr", { reqId, imageDataUrl });
+    };
+
+    if (studioWin.webContents.isLoading()) {
+      studioWin.webContents.once("did-finish-load", sendReq);
+    } else {
+      sendReq();
+    }
+  });
+}
+
+function sendStudioPayload(payload) {
+  const win = showStudioWindow();
+  const dispatch = () =>
+    win.webContents.send("studio-load-task", {
+      ...payload,
+      config,
+      resolvedTheme: getResolvedTheme()
+    });
+  if (win.webContents.isLoading()) {
+    win.webContents.once("did-finish-load", dispatch);
+  } else {
+    dispatch();
+  }
+}
+
+/* --- Multi-Tab WebContentsView Search Manager --- */
+function serializeTabs() {
+  return {
+    activeTabId: activeSearchTabId,
+    tabs: Array.from(searchTabs.values()).map((t) => ({
+      id: t.id,
+      title: t.title,
+      url: t.url,
+      engineName: t.engineName,
+      loading: t.loading
+    }))
+  };
+}
+
+function broadcastTabsToStudio() {
+  if (studioWin && !studioWin.isDestroyed()) {
+    studioWin.webContents.send("browser-tabs-updated", serializeTabs());
+  }
+}
+
+function detachAllSearchViews() {
+  if (!studioWin || studioWin.isDestroyed()) return;
+  for (const tab of searchTabs.values()) {
+    try {
+      studioWin.contentView.removeChildView(tab.view);
+    } catch {}
+  }
+}
+
+function syncActiveSearchTabBounds() {
+  if (!studioWin || studioWin.isDestroyed()) return;
+  detachAllSearchViews();
+  if (!studioWin.isVisible() || !lastBrowserBounds.visible || !activeSearchTabId) return;
+  const tab = searchTabs.get(activeSearchTabId);
+  if (!tab) return;
+  try {
+    studioWin.contentView.addChildView(tab.view);
+    tab.view.setBounds({
+      x: Math.max(0, Math.round(lastBrowserBounds.x)),
+      y: Math.max(0, Math.round(lastBrowserBounds.y)),
+      width: Math.max(120, Math.round(lastBrowserBounds.width)),
+      height: Math.max(120, Math.round(lastBrowserBounds.height))
+    });
+  } catch {}
+}
+
+function openSearchInStudio({ query, engineId = null, forceType = null, newTab = false, directUrl = null, titlePrefix = "" }) {
+  const resolved = directUrl
+    ? { url: directUrl, engineName: titlePrefix || "网页", engineId: "direct", query: query || directUrl }
+    : resolveSearchUrl(config, query, engineId, forceType);
+  if (!resolved) return null;
+
+  if (!config.search.openInBuiltinTab && !TEST_PORT) {
+    shell.openExternal(resolved.url);
+    return { mode: "external", ...resolved };
+  }
+
+  showStudioWindow();
+
+  let tab = !newTab && activeSearchTabId ? searchTabs.get(activeSearchTabId) : null;
+  if (!tab) {
+    const id = `tab_${nextTabId++}`;
+    const view = new WebContentsView({
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true
+      }
+    });
+    tab = {
+      id,
+      view,
+      title: `${resolved.engineName}: ${String(resolved.query).slice(0, 24)}`,
+      url: resolved.url,
+      engineName: resolved.engineName,
+      loading: true
+    };
+    searchTabs.set(id, tab);
+
+    view.webContents.on("page-title-updated", (_e, pageTitle) => {
+      tab.title = pageTitle || tab.title;
+      broadcastTabsToStudio();
+    });
+    view.webContents.on("did-start-loading", () => {
+      tab.loading = true;
+      broadcastTabsToStudio();
+    });
+    view.webContents.on("did-stop-loading", () => {
+      tab.loading = false;
+      tab.url = view.webContents.getURL() || tab.url;
+      broadcastTabsToStudio();
+    });
+    view.webContents.on("will-navigate", (e, navUrl) => {
+      if (/^file:/i.test(navUrl || "")) {
+        e.preventDefault();
+      }
+    });
+    view.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) {
+        openSearchInStudio({ directUrl: url, newTab: true, titlePrefix: "新标签" });
+      }
+      return { action: "deny" };
+    });
+  } else {
+    tab.title = `${resolved.engineName}: ${String(resolved.query).slice(0, 24)}`;
+    tab.url = resolved.url;
+    tab.engineName = resolved.engineName;
+    tab.loading = true;
+  }
+
+  activeSearchTabId = tab.id;
+  tab.view.webContents.loadURL(resolved.url).catch(() => {});
+  if (studioWin && !studioWin.isDestroyed()) {
+    studioWin.webContents.send("studio-ensure-browser-open", { query: resolved.query, engineId: resolved.engineId });
+  }
+  syncActiveSearchTabBounds();
+  broadcastTabsToStudio();
+  return { mode: "builtin", tabId: tab.id, ...resolved };
+}
+
+/* =========================================================================
+ * 3. Zero-Flicker Resident Singleton Snipper Pool
+ * ========================================================================= */
+function ensureResidentSnipperForDisplay(disp) {
+  const existing = residentSnippers.get(disp.id);
+  if (existing && existing.win && !existing.win.isDestroyed()) {
+    return existing;
+  }
+
+  // Permanent DirectComposition premultiplied transparent surface:
+  // - ZERO black background flash
+  // - ZERO setOpacity(0.005 -> 1) WS_EX_LAYERED toggle / DWM Independent-Flip rebuild flicker!
+  const win = new BrowserWindow({
+    x: disp.bounds.x,
+    y: disp.bounds.y,
+    width: disp.bounds.width,
+    height: disp.bounds.height,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    enableLargerThanScreen: true,
+    fullscreenable: false,
+    show: false,
+    title: "Snipper - Hcut",
+    icon: ICON_ICO,
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false,
+      webSecurity: false,
+      backgroundThrottling: false
+    }
+  });
+
+  try {
+    win.setAlwaysOnTop(true, "screen-saver", 1);
+  } catch {}
+
+  win.on("close", (e) => {
+    if (!isQuitting) {
+      e.preventDefault();
+      hideSnipperSession();
+    }
+  });
+
+  const entry = { displayId: disp.id, win, loadedPromise: null, lastPhysBounds: disp.physBounds || null };
+
+  entry.loadedPromise = new Promise((resolve) => {
+    win.webContents.once("did-finish-load", async () => {
+      // Strip Electron's WS_CAPTION/WS_THICKFRAME -> pure WS_POPUP | WS_EX_TOOLWINDOW + DWMWCP_DONOTROUND
+      await screenDaemon.applyZeroAnimPopupStyle(win, true);
+      let phys = entry.lastPhysBounds;
+      if (!phys) {
+        try {
+          phys = electron.screen.dipToScreenRect(null, disp.bounds);
+        } catch {
+          const sf = disp.scaleFactor || 1;
+          phys = { x: Math.round(disp.bounds.x * sf), y: Math.round(disp.bounds.y * sf), width: Math.round(disp.bounds.width * sf), height: Math.round(disp.bounds.height * sf) };
+        }
+        entry.lastPhysBounds = phys;
+      }
+      try {
+        win.setIgnoreMouseEvents(true);
+        // Size to EXACT Win32 physical monitor WxH ONCE at startup so snipshow uses SWP_NOSIZE (zero WM_SIZE jitter!)
+        screenDaemon.atomicParkSnippers([{ win, physBounds: phys }]);
+        win.showInactive();
+        screenDaemon.atomicParkSnippers([{ win, physBounds: phys }]);
+      } catch {}
+      win.webContents.send("theme-changed", { pref: config.general?.theme || "light", resolved: getResolvedTheme() });
+      resolve();
+    });
+  });
+
+  win.loadFile(path.join(__dirname, "renderer", "snipper.html"));
+
+  residentSnippers.set(disp.id, entry);
+  return entry;
+}
+
+async function prewarmResidentSnipperPool() {
+  let displays;
+  try {
+    const snap = await captureAllDisplaysSnapshot({ fast: true });
+    displays = snap.displays;
+  } catch {
+    displays = electron.screen.getAllDisplays();
+  }
+  const validIds = new Set(displays.map((d) => d.id));
+
+  for (const [id, entry] of Array.from(residentSnippers.entries())) {
+    if (!validIds.has(id)) {
+      if (entry.win && !entry.win.isDestroyed()) {
+        try {
+          entry.win.destroy();
+        } catch {}
+      }
+      residentSnippers.delete(id);
+    }
+  }
+
+  for (const disp of displays) {
+    const entry = ensureResidentSnipperForDisplay(disp);
+    if (disp.physBounds) {
+      entry.lastPhysBounds = disp.physBounds;
+      if (!snipperActive && !snipperStarting) {
+        screenDaemon.atomicParkSnippers([{ win: entry.win, physBounds: disp.physBounds }]);
+      }
+    }
+  }
+}
+
+async function startSnipSession(mode = "normal") {
+  if (snipperStarting) return { ok: false, busy: true };
+  if (snipperActive) {
+    hideSnipperSession();
+    return { ok: true, toggledOff: true };
+  }
+
+  if (snipperHideTimer) {
+    clearTimeout(snipperHideTimer);
+    snipperHideTimer = null;
+    const quickPark = [];
+    for (const entry of residentSnippers.values()) {
+      if (entry.win && !entry.win.isDestroyed() && entry.lastPhysBounds) {
+        quickPark.push({ win: entry.win, physBounds: entry.lastPhysBounds });
+      }
+    }
+    if (quickPark.length > 0) screenDaemon.atomicParkSnippers(quickPark);
+  }
+
+  snipperStarting = true;
+  const tStart = performance.now();
+  try {
+    // 1. Sub-10ms RAM-mapped BitBlt + top-level window rects while Snipper is parked off-screen!
+    const snapshot = await captureAllDisplaysSnapshot({ fast: true });
+    const captureMs = Math.round(performance.now() - tStart);
+    const sessionId = `snip_${Date.now()}`;
+    activeSessionId = sessionId;
+    activeSessionMode = mode;
+
+    const entries = snapshot.displays.map((disp) => {
+      const entry = ensureResidentSnipperForDisplay(disp);
+      entry.lastPhysBounds = disp.physBounds;
+      return { disp, entry };
+    });
+
+    await Promise.all(entries.map((x) => x.entry.loadedPromise));
+
+    // Re-sample interactive GUI cursor right before prepare so cursor movement during capture or bogus (0,0) daemon GetCursorPos NEVER jumps!
+    const freshDip = electron.screen.getCursorScreenPoint();
+    let freshPhys = null;
+    try {
+      freshPhys = electron.screen.dipToScreenPoint(freshDip);
+    } catch {}
+
+    let effectivePhysCursor = null;
+    if (snapshot.cursorPhys) {
+      const cp = snapshot.cursorPhys;
+      const isBogusZero = cp.x === 0 && cp.y === 0 && (Math.abs(freshDip.x) > 8 || Math.abs(freshDip.y) > 8);
+      if (!isBogusZero) {
+        if (freshPhys && Math.hypot(cp.x - freshPhys.x, cp.y - freshPhys.y) > 24) {
+          effectivePhysCursor = freshPhys;
+        } else {
+          effectivePhysCursor = cp;
+        }
+      }
+    }
+    if (!effectivePhysCursor && freshPhys) {
+      effectivePhysCursor = freshPhys;
+    }
+
+    let cursorEntry = null;
+    let cursorLocalForActive = null;
+    if (effectivePhysCursor) {
+      const cp = effectivePhysCursor;
+      for (const item of entries) {
+        const pb = item.disp.physBounds;
+        if (pb && cp.x >= pb.x && cp.x < pb.x + pb.width && cp.y >= pb.y && cp.y < pb.y + pb.height) {
+          cursorEntry = item;
+          const dsf = item.disp.scaleFactor || 1;
+          cursorLocalForActive = {
+            x: (cp.x - pb.x) / dsf,
+            y: (cp.y - pb.y) / dsf
+          };
+          break;
+        }
+      }
+    }
+    if (!cursorEntry) {
+      for (const item of entries) {
+        const { disp } = item;
+        if (
+          freshDip.x >= disp.bounds.x &&
+          freshDip.x < disp.bounds.x + disp.bounds.width &&
+          freshDip.y >= disp.bounds.y &&
+          freshDip.y < disp.bounds.y + disp.bounds.height
+        ) {
+          cursorEntry = item;
+          cursorLocalForActive = {
+            x: freshDip.x - disp.bounds.x,
+            y: freshDip.y - disp.bounds.y
+          };
+          break;
+        }
+      }
+    }
+    if (!cursorEntry && entries.length > 0) {
+      cursorEntry = entries[0];
+      cursorLocalForActive = null;
+    }
+    activeCursorDisplayId = cursorEntry ? cursorEntry.disp.id : null;
+
+    // 2. Pre-render screenshot + subtle mask + blue selection box while parked off-screen
+    let timedOutCount = 0;
+    const resolvedTheme = getResolvedTheme();
+    const commitPromises = entries.map(({ disp, entry }) => {
+      const { win } = entry;
+      const cursorInside = cursorEntry && cursorEntry.disp.id === disp.id;
+      const dispHistory = snipHistory
+        .filter((h) => h.displayId === disp.id)
+        .slice(-15)
+        .map((h) => h.rect);
+
+      return new Promise((resolve) => {
+        const key = `${sessionId}:${disp.id}`;
+        const safetyTimer = setTimeout(() => {
+          timedOutCount++;
+          pendingFrameCommits.delete(key);
+          resolve();
+        }, 120);
+        pendingFrameCommits.set(key, () => {
+          clearTimeout(safetyTimer);
+          pendingFrameCommits.delete(key);
+          resolve();
+        });
+
+        win.webContents.send("snipper-prepare", {
+          sessionId,
+          mode,
+          display: disp,
+          cursorLocal: cursorInside ? cursorLocalForActive : null,
+          historyRects: dispHistory,
+          config,
+          resolvedTheme
+        });
+      });
+    });
+
+    await Promise.all(commitPromises);
+    if (activeSessionId !== sessionId) return { ok: false, canceled: true };
+
+    // 3. Atomic single-VSync Win32 DeferWindowPos teleport onto all monitors + AttachThreadInput focus!
+    // ZERO ShowWindow animation, ZERO fade/zoom, selection box ALREADY drawn on Frame 0!
+    for (const { entry } of entries) {
+      if (entry.win && !entry.win.isDestroyed()) {
+        try { entry.win.setIgnoreMouseEvents(false); } catch {}
+      }
+    }
+    await screenDaemon.atomicShowSnippers(
+      cursorEntry ? cursorEntry.entry.win : null,
+      entries.map(({ disp, entry }) => ({ win: entry.win, physBounds: disp.physBounds }))
+    );
+
+    snipperActive = true;
+    const totalShowMs = Math.round(performance.now() - tStart);
+
+    // 4. Kick off async child-control enumeration in background (ThreadedWindowDetector equivalent)
+    const asyncChildrenPromise = fetchAsyncChildWindowsForDisplays(snapshot.displays)
+      .then((childRes) => {
+        if (!childRes || activeSessionId !== sessionId || !snipperActive) return 0;
+        for (const { disp, entry } of entries) {
+          const nextWins = childRes.byDisplayId.get(disp.id);
+          if (nextWins && entry.win && !entry.win.isDestroyed()) {
+            entry.win.webContents.send("snipper-update-windows", {
+              sessionId,
+              localWindows: nextWins
+            });
+          }
+        }
+        return childRes.elapsedMs || 0;
+      })
+      .catch(() => 0);
+
+    return { ok: true, captureMs, nativeMs: snapshot.elapsedMs, totalShowMs, timedOutCount, asyncChildrenPromise };
+  } finally {
+    snipperStarting = false;
+  }
+}
+
+function hideSnipperSession() {
+  snipperActive = false;
+  activeSessionId = "";
+  activeCursorDisplayId = null;
+  if (snipperHideTimer) {
+    clearTimeout(snipperHideTimer);
+    snipperHideTimer = null;
+  }
+
+  // Step 1 (0ms): Immediately enable mouse click-through & clear all canvases to 100% transparent rgba(0,0,0,0)
+  // while still on-screen so DirectComposition's front & back swapchain buffers on EVERY monitor flush completely clean!
+  for (const entry of residentSnippers.values()) {
+    const { win } = entry;
+    if (win && !win.isDestroyed()) {
+      try {
+        win.setIgnoreMouseEvents(true);
+        win.webContents.send("snipper-reset");
+      } catch {}
+    }
+  }
+
+  // Step 2 (32ms — ~4 VSyncs later): Quietly park the already-100%-transparent HWNDs off-screen so zero stale magnifier ever remains in VRAM!
+  snipperHideTimer = setTimeout(() => {
+    snipperHideTimer = null;
+    if (snipperActive || snipperStarting) return;
+    const parkItems = [];
+    for (const entry of residentSnippers.values()) {
+      if (entry.win && !entry.win.isDestroyed() && entry.lastPhysBounds) {
+        parkItems.push({ win: entry.win, physBounds: entry.lastPhysBounds });
+      }
+    }
+    if (parkItems.length > 0) {
+      screenDaemon.atomicParkSnippers(parkItems);
+    }
+  }, 32);
+}
+
+function recordSnipHistory(entry) {
+  snipHistory.push({ ...entry, timestamp: Date.now() });
+  if (snipHistory.length > 25) snipHistory.shift();
+}
+
+async function savePngDataUrl(dataUrl, prefix = "Hcut") {
+  const m = /^data:image\/\w+;base64,(.+)$/.exec(dataUrl || "");
+  if (!m) return { ok: false };
+  const saveDir = getEffectiveSaveDir(config);
+  const defaultPath = path.join(saveDir, buildCaptureFilename(prefix));
+
+  if (config.general?.quickSaveWithoutDialog) {
+    fs.writeFileSync(defaultPath, Buffer.from(m[1], "base64"));
+    return { ok: true, filePath: defaultPath, quickSaved: true };
+  }
+
+  const res = await dialog.showSaveDialog({
+    title: "保存截图 — Hcut",
+    defaultPath,
+    filters: [{ name: "PNG 图像", extensions: ["png"] }]
+  });
+  if (!res.canceled && res.filePath) {
+    fs.writeFileSync(res.filePath, Buffer.from(m[1], "base64"));
+    return { ok: true, filePath: res.filePath, quickSaved: false };
+  }
+  return { ok: false, canceled: true };
+}
+
+/* =========================================================================
+ * 4. Floating Pinned Windows ("Paster" — F3 / Shift+F3)
+ * ========================================================================= */
+const PIN_PAD = 12;
+
+function getPinRecordByWebContents(wc) {
+  for (const rec of pinWindows.values()) {
+    if (rec.win && !rec.win.isDestroyed() && rec.win.webContents === wc) {
+      return rec;
+    }
+  }
+  return null;
+}
+
+function setPinExactBounds(rec, x, y, totalW, totalH) {
+  const win = rec.win;
+  if (!win || win.isDestroyed()) return;
+  const w = Math.max(40, Math.round(totalW));
+  const h = Math.max(40, Math.round(totalH));
+  rec.winW = w;
+  rec.winH = h;
+  try {
+    win.setResizable(true);
+    win.setBounds({ x: Math.round(x), y: Math.round(y), width: w, height: h });
+    win.setResizable(false);
+  } catch {}
+}
+
+function createPinWindow(payload) {
+  const id = `pin_${nextPinId++}`;
+  const imgW = Math.max(12, Math.round(payload.width || 280));
+  const imgH = Math.max(12, Math.round(payload.height || 180));
+  const totalW = imgW + PIN_PAD * 2;
+  const totalH = imgH + PIN_PAD * 2;
+
+  let x = Math.round((payload.x ?? 200) - PIN_PAD);
+  let y = Math.round((payload.y ?? 200) - PIN_PAD);
+
+  let exactPhysWinBounds = null;
+  let physPad = null;
+  if (payload.exactOrigin && payload.physRect && payload.physRect.w > 0 && payload.physRect.h > 0) {
+    const sf = payload.scaleFactor || 1;
+    physPad = Math.round(PIN_PAD * sf);
+    exactPhysWinBounds = {
+      x: Math.round(payload.physRect.x - physPad),
+      y: Math.round(payload.physRect.y - physPad),
+      w: Math.round(payload.physRect.w + physPad * 2),
+      h: Math.round(payload.physRect.h + physPad * 2)
+    };
+  }
+
+  // Clamp initial position safely inside nearest display bounds if spawned from clipboard (not exact snip origin)
+  if (!payload.exactOrigin) {
+    try {
+      const disp = electron.screen.getDisplayNearestPoint({ x: x + totalW / 2, y: y + totalH / 2 });
+      const wa = disp.workArea;
+      x = Math.max(wa.x, Math.min(wa.x + wa.width - totalW, x));
+      y = Math.max(wa.y, Math.min(wa.y + wa.height - totalH, y));
+    } catch {}
+  }
+
+  const win = new BrowserWindow({
+    x,
+    y,
+    width: totalW,
+    height: totalH,
+    minWidth: 16,
+    minHeight: 16,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    enableLargerThanScreen: true,
+    show: false,
+    title: "Paster - Hcut",
+    icon: ICON_ICO,
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false
+    }
+  });
+
+  try {
+    win.setAlwaysOnTop(true, "floating", 1);
+  } catch {}
+
+  const record = {
+    id,
+    win,
+    winW: totalW,
+    winH: totalH,
+    exactPhysWinBounds,
+    hasZoomedOrRotated: false,
+    dragState: null,
+    payload: { ...payload, id, width: imgW, height: imgH, pad: PIN_PAD, physPad },
+    hiddenByToggle: false
+  };
+  pinWindows.set(id, record);
+  allPinsHidden = false;
+
+  // Strip WS_CAPTION -> pure WS_POPUP | WS_EX_TOOLWINDOW BEFORE showing so Pin appears in 0.00ms with ZERO animation!
+  const styleReady = screenDaemon.applyZeroAnimPopupStyle(win, false);
+
+  win.loadFile(path.join(__dirname, "renderer", "paster.html"));
+  win.webContents.once("did-finish-load", async () => {
+    if (!win.isDestroyed()) {
+      await styleReady;
+      if (record.exactPhysWinBounds) {
+        await screenDaemon.setWindowPhysicalBounds(win, record.exactPhysWinBounds);
+      }
+      win.webContents.send("paster-init", {
+        ...record.payload,
+        config,
+        resolvedTheme: getResolvedTheme()
+      });
+    }
+  });
+
+  win.on("closed", () => {
+    pinWindows.delete(id);
+    refreshTrayMenu();
+  });
+
+  refreshTrayMenu();
+  return record;
+}
+
+async function getImageDimensionsFromDataUrl(dataUrl) {
+  try {
+    const img = electron.nativeImage.createFromDataURL(dataUrl);
+    const sz = img.getSize();
+    if (sz && sz.width > 0 && sz.height > 0) return sz;
+  } catch {}
+  return { width: 360, height: 240 };
+}
+
+async function pasteToPinFromClipboard() {
+  const cursor = electron.screen.getCursorScreenPoint();
+
+  const clipImg = await readClipboardImageDataUrl();
+  if (clipImg) {
+    const sz = await getImageDimensionsFromDataUrl(clipImg);
+    const disp = electron.screen.getDisplayNearestPoint(cursor);
+    const sf = disp.scaleFactor || 1;
+    const w = Math.min(Math.round(sz.width / sf), Math.round(disp.bounds.width * 0.75));
+    const h = Math.round(w * (sz.height / Math.max(1, sz.width)));
+    createPinWindow({
+      kind: "image",
+      imageDataUrl: clipImg,
+      x: Math.round(cursor.x - w / 2),
+      y: Math.round(cursor.y - h / 2),
+      width: w,
+      height: h,
+      autoOcr: false
+    });
+    return { ok: true, kind: "image" };
+  }
+
+  const clipText = (await readClipboardText()).trim();
+  if (clipText) {
+    const isColor = /^(#[0-9a-fA-F]{3,8}|rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)|hsl\([^)]+\))$/i.test(clipText);
+    if (isColor) {
+      createPinWindow({
+        kind: "color",
+        colorText: clipText,
+        x: cursor.x - 115,
+        y: cursor.y - 54,
+        width: 230,
+        height: 108
+      });
+      return { ok: true, kind: "color" };
+    }
+    const lines = clipText.split(/\r?\n/).slice(0, 18);
+    const estW = Math.min(540, Math.max(250, Math.max(...lines.map((l) => l.length)) * 13 + 40));
+    const estH = Math.min(440, Math.max(96, lines.length * 24 + 40));
+    createPinWindow({
+      kind: "text",
+      textContent: clipText,
+      x: Math.round(cursor.x - estW / 2),
+      y: Math.round(cursor.y - estH / 2),
+      width: estW,
+      height: estH
+    });
+    return { ok: true, kind: "text" };
+  }
+
+  if (snipHistory.length > 0) {
+    const last = snipHistory[snipHistory.length - 1];
+    createPinWindow({
+      kind: "image",
+      imageDataUrl: last.dataUrl,
+      x: last.screenX,
+      y: last.screenY,
+      width: last.rect.w,
+      height: last.rect.h,
+      physRect: last.physRect || null,
+      scaleFactor: last.scaleFactor || 1,
+      exactOrigin: Boolean(last.physRect)
+    });
+    return { ok: true, kind: "history-image" };
+  }
+  return { ok: false, reason: "empty-clipboard" };
+}
+
+function toggleAllPinsVisibility() {
+  if (pinWindows.size === 0) return;
+  allPinsHidden = !allPinsHidden;
+  for (const rec of pinWindows.values()) {
+    if (!rec.win || rec.win.isDestroyed()) continue;
+    if (allPinsHidden) rec.win.hide();
+    else rec.win.showInactive();
+  }
+  refreshTrayMenu();
+}
+
+function closeAllPins() {
+  for (const rec of Array.from(pinWindows.values())) {
+    if (rec.win && !rec.win.isDestroyed()) rec.win.close();
+  }
+  pinWindows.clear();
+  refreshTrayMenu();
+}
+
+/* =========================================================================
+ * 5. Global Select-to-Search (Alt+S)
+ * ========================================================================= */
+async function triggerGlobalSelectSearch(explicitText = null) {
+  const selected = explicitText !== null ? String(explicitText).trim() : await captureGlobalSelectedText();
+  sendStudioPayload({
+    mode: "text-search",
+    text: selected,
+    autoSearch: Boolean(selected)
+  });
+  if (selected) {
+    openSearchInStudio({ query: selected, newTab: false });
+  }
+  return { ok: true, text: selected };
+}
+
+/* =========================================================================
+ * 6. Apple System Settings Preferences Dialog & System Tray
+ * ========================================================================= */
+function openPreferencesWindow() {
+  if (prefsWin && !prefsWin.isDestroyed()) {
+    prefsWin.show();
+    prefsWin.focus();
+    return prefsWin;
+  }
+  const resolved = getResolvedTheme();
+  prefsWin = new BrowserWindow({
+    width: 780,
+    height: 600,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    title: "偏好设置 — Hcut",
+    icon: ICON_ICO,
+    titleBarStyle: "hidden",
+    titleBarOverlay: getTitleBarOverlayStyle(resolved),
+    backgroundColor: resolved === "dark" ? "#1C1C1E" : "#F5F5F7",
+    autoHideMenuBar: true,
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false
+    }
+  });
+  prefsWin.loadFile(path.join(__dirname, "renderer", "preferences.html"));
+  prefsWin.on("closed", () => {
+    prefsWin = null;
+  });
+  return prefsWin;
+}
+
+function hkLabel(action) {
+  const st = hotkeyStatus[action];
+  if (!st || !st.active) return "未绑定";
+  return st.fallbackUsed ? `${st.active}` : st.active;
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  const curTheme = config.general?.theme || "light";
+  const menu = Menu.buildFromTemplate([
+    {
+      label: `截屏 (${hkLabel("snip")})`,
+      click: () => startSnipSession("normal")
+    },
+    {
+      label: `贴图 (${hkLabel("paste")})`,
+      click: () => pasteToPinFromClipboard()
+    },
+    {
+      label: `${allPinsHidden ? "显示所有贴图" : "隐藏所有贴图"} (${hkLabel("togglePins")}) [${pinWindows.size}]`,
+      enabled: pinWindows.size > 0,
+      click: () => toggleAllPinsVisibility()
+    },
+    { type: "separator" },
+    {
+      label: `框选直接识屏 (${hkLabel("ocrSnip")})`,
+      click: () => startSnipSession("instant-ocr")
+    },
+    {
+      label: `全局选中搜索 (${hkLabel("selectSearch")})`,
+      click: () => triggerGlobalSelectSearch()
+    },
+    {
+      label: `打开识屏与搜索工作台${ocrStatus.ready ? " · PP-OCRv6 就绪" : ""}`,
+      click: () => showStudioWindow()
+    },
+    { type: "separator" },
+    {
+      label: "开机自动启动",
+      type: "checkbox",
+      checked: Boolean(config.general?.launchAtLogin),
+      click: (item) => {
+        applyLaunchAtLogin(item.checked);
+        if (prefsWin && !prefsWin.isDestroyed()) {
+          prefsWin.webContents.send("prefs-external-update", config);
+        }
+      }
+    },
+    {
+      label: "打开默认保存位置",
+      click: () => shell.openPath(getEffectiveSaveDir(config))
+    },
+    {
+      label: "外观主题",
+      submenu: [
+        {
+          label: "浅色模式 (Apple Light)",
+          type: "radio",
+          checked: curTheme === "light",
+          click: () => {
+            saveConfig({ ...config, general: { ...config.general, theme: "light" } });
+            applyThemePreference("light");
+          }
+        },
+        {
+          label: "深色模式 (Apple Dark)",
+          type: "radio",
+          checked: curTheme === "dark",
+          click: () => {
+            saveConfig({ ...config, general: { ...config.general, theme: "dark" } });
+            applyThemePreference("dark");
+          }
+        },
+        {
+          label: "跟随系统外观",
+          type: "radio",
+          checked: curTheme === "system",
+          click: () => {
+            saveConfig({ ...config, general: { ...config.general, theme: "system" } });
+            applyThemePreference("system");
+          }
+        }
+      ]
+    },
+    { type: "separator" },
+    {
+      label: "重新抢占 F1 / F3 快捷键",
+      click: () => registerAllHotkeys()
+    },
+    {
+      label: "偏好设置...",
+      click: () => openPreferencesWindow()
+    },
+    {
+      label: "关闭所有贴图",
+      enabled: pinWindows.size > 0,
+      click: () => closeAllPins()
+    },
+    { type: "separator" },
+    {
+      label: "退出 Hcut",
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      }
+    }
+  ]);
+  try {
+    tray.setToolTip(`Hcut — 截屏 (${hkLabel("snip")}) · 贴图 (${hkLabel("paste")}) · 识屏 (${hkLabel("ocrSnip")})`);
+    tray.setContextMenu(menu);
+  } catch {}
+}
+
+function setupTray() {
+  try {
+    tray = new Tray(ICON_ICO);
+    tray.on("click", () => startSnipSession("normal"));
+    refreshTrayMenu();
+  } catch {}
+}
+
+/* =========================================================================
+ * 7. IPC Wiring & Native File Drag / Auto Visual Search Upload
+ * ========================================================================= */
+const DRAG_SEARCH_PNG = path.join(SNAP_DIR, "hcut_drag_search.png");
+let cachedDragSourceUrl = "";
+let cachedDragThumb = null;
+
+function ensureDragSearchPngSync(imageDataUrl) {
+  try {
+    if (imageDataUrl && imageDataUrl === cachedDragSourceUrl && fs.existsSync(DRAG_SEARCH_PNG) && cachedDragThumb) {
+      return { filePath: DRAG_SEARCH_PNG, icon: cachedDragThumb };
+    }
+    const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(imageDataUrl || "");
+    if (!m) return null;
+    fs.mkdirSync(SNAP_DIR, { recursive: true });
+    const buf = Buffer.from(m[1], "base64");
+    fs.writeFileSync(DRAG_SEARCH_PNG, buf);
+
+    let img = electron.nativeImage.createFromBuffer(buf);
+    if (!img.isEmpty()) {
+      const sz = img.getSize();
+      const targetW = Math.min(148, Math.max(48, sz.width));
+      img = img.resize({ width: targetW });
+    } else {
+      img = electron.nativeImage.createFromPath(ICON_PNG);
+    }
+    cachedDragSourceUrl = imageDataUrl;
+    cachedDragThumb = img;
+    return { filePath: DRAG_SEARCH_PNG, icon: img };
+  } catch {
+    return null;
+  }
+}
+
+const VISUAL_SEARCH_ENGINES = {
+  google_lens: { name: "Google Lens", url: "https://www.google.com/?olud" },
+  yandex: { name: "Yandex 搜图", url: "https://yandex.com/images/" },
+  bing_img: { name: "必应视觉搜索", url: "https://cn.bing.com/visualsearch" },
+  baidu_img: { name: "百度识图", url: "https://graph.baidu.com/pcpage/index?tpl_from=pc" }
+};
+
+async function tryAutoInjectFileIntoWebContents(wc, filePath) {
+  if (!wc || wc.isDestroyed() || !filePath || !fs.existsSync(filePath)) return false;
+  let attached = false;
+  try {
+    if (!wc.debugger.isAttached()) {
+      wc.debugger.attach("1.3");
+      attached = true;
+    }
+    const doc = await wc.debugger.sendCommand("DOM.getDocument", { depth: -1, pierce: true });
+    const q = await wc.debugger.sendCommand("DOM.querySelectorAll", {
+      nodeId: doc.root.nodeId,
+      selector: 'input[type="file"]'
+    });
+    const nodeIds = q && Array.isArray(q.nodeIds) ? q.nodeIds : [];
+    if (nodeIds.length === 0) return false;
+    const targetNodeId = nodeIds[nodeIds.length - 1];
+    await wc.debugger.sendCommand("DOM.setFileInputFiles", {
+      nodeId: targetNodeId,
+      files: [filePath]
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (attached) {
+      try { wc.debugger.detach(); } catch {}
+    }
+  }
+}
+
+function launchVisualSearchWithAutoUpload({ filePath, visualEngine = "google_lens" }) {
+  const spec = VISUAL_SEARCH_ENGINES[visualEngine] || VISUAL_SEARCH_ENGINES.google_lens;
+  const opened = openSearchInStudio({
+    directUrl: spec.url,
+    newTab: true,
+    titlePrefix: spec.name
+  });
+  if (!opened || !opened.tabId || !filePath) return;
+  const tab = searchTabs.get(opened.tabId);
+  if (!tab || !tab.view) return;
+  const wc = tab.view.webContents;
+
+  const attemptUpload = async () => {
+    const ok1 = await tryAutoInjectFileIntoWebContents(wc, filePath);
+    if (!ok1) {
+      setTimeout(() => {
+        tryAutoInjectFileIntoWebContents(wc, filePath).catch(() => {});
+      }, 950);
+    }
+  };
+
+  wc.once("did-finish-load", () => {
+    setTimeout(attemptUpload, 320);
+  });
+}
+
+function setupIpcHandlers() {
+  ipcMain.on("snipper-frame-committed", (_e, { sessionId, displayId }) => {
+    const fn = pendingFrameCommits.get(`${sessionId}:${displayId}`);
+    if (fn) fn();
+  });
+
+  ipcMain.on("snipper-cursor-enter", (event, { sessionId, displayId }) => {
+    if (!snipperActive || activeSessionId !== sessionId) return;
+    if (activeCursorDisplayId === displayId) return;
+    activeCursorDisplayId = displayId;
+    for (const { win } of residentSnippers.values()) {
+      if (win && !win.isDestroyed() && win.webContents !== event.sender) {
+        win.webContents.send("snipper-cursor-left-display");
+      }
+    }
+  });
+
+  ipcMain.handle("snipper-query-acc", async (_e, { px, py }) => await screenDaemon.queryAccessible(px, py));
+
+  ipcMain.on("snipper-claim-selection", (event, { sessionId }) => {
+    if (!snipperActive || activeSessionId !== sessionId) return;
+    for (const { win } of residentSnippers.values()) {
+      if (win && !win.isDestroyed() && win.webContents !== event.sender) {
+        win.webContents.send("snipper-clear-other-selection");
+      }
+    }
+  });
+
+  ipcMain.on("snipper-cancel", () => {
+    hideSnipperSession();
+    if (restoreStudioOnCancel) {
+      restoreStudioOnCancel = false;
+      setTimeout(() => showStudioWindow(), 35);
+    }
+  });
+
+  ipcMain.handle("snipper-copy-text", async (_e, text) => {
+    restoreStudioOnCancel = false;
+    await writeClipboardText(text);
+    hideSnipperSession();
+    return { ok: true };
+  });
+
+  ipcMain.handle("snipper-finish", async (_e, payload) => {
+    restoreStudioOnCancel = false;
+    const screenX = (payload.displayBounds?.x || 0) + Math.round(payload.rect.x);
+    const screenY = (payload.displayBounds?.y || 0) + Math.round(payload.rect.y);
+
+    recordSnipHistory({
+      displayId: payload.displayId,
+      displayBounds: payload.displayBounds,
+      scaleFactor: payload.scaleFactor,
+      rect: payload.rect,
+      physRect: payload.physRect || null,
+      screenX,
+      screenY,
+      dataUrl: payload.imageDataUrl
+    });
+
+    hideSnipperSession();
+
+    if (payload.action === "copy") {
+      await writeClipboardDataUrlPng(payload.imageDataUrl);
+      return { ok: true };
+    }
+
+    if (payload.action === "save") {
+      return await savePngDataUrl(payload.imageDataUrl, "Hcut");
+    }
+
+    if (payload.action === "pin" || payload.action === "pin-ocr") {
+      createPinWindow({
+        kind: "image",
+        imageDataUrl: payload.imageDataUrl,
+        x: screenX,
+        y: screenY,
+        width: payload.rect.w,
+        height: payload.rect.h,
+        physRect: payload.physRect || null,
+        scaleFactor: payload.scaleFactor || 1,
+        exactOrigin: true,
+        autoOcr: payload.action === "pin-ocr"
+      });
+      return { ok: true };
+    }
+
+    if (payload.action === "ocr" || payload.action === "ocr-search") {
+      sendStudioPayload({
+        mode: payload.action === "ocr-search" ? "image-ocr-search" : "image-ocr",
+        imageDataUrl: payload.imageDataUrl,
+        autoSearchAll: payload.action === "ocr-search",
+        preferredEngineId: payload.engineId || null
+      });
+      return { ok: true };
+    }
+
+    if (payload.action === "image-search") {
+      await writeClipboardDataUrlPng(payload.imageDataUrl);
+      const vEngine = payload.visualEngine || "google_lens";
+      const prep = ensureDragSearchPngSync(payload.imageDataUrl);
+      sendStudioPayload({
+        mode: "image-ocr",
+        imageDataUrl: payload.imageDataUrl,
+        visualSearchEngine: vEngine
+      });
+      launchVisualSearchWithAutoUpload({
+        filePath: prep ? prep.filePath : null,
+        visualEngine: vEngine
+      });
+      return { ok: true };
+    }
+
+    return { ok: true };
+  });
+
+  // Pin (Paster) IPC — Zero-Distortion Win32 SWP_NOSIZE Dragging (NEVER calls Electron getBounds/setBounds!)
+  ipcMain.on("pin-drag-start", (event) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec) return;
+    const nativeActive = screenDaemon.beginPinDrag(rec.win);
+    const cursor = electron.screen.getCursorScreenPoint();
+    const [wx, wy] = rec.win.getPosition();
+    rec.dragState = {
+      nativeActive,
+      startCursorX: cursor.x,
+      startCursorY: cursor.y,
+      startWinX: wx,
+      startWinY: wy
+    };
+  });
+
+  ipcMain.on("pin-drag-move", (event) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec || !rec.dragState) return;
+    if (rec.dragState.nativeActive && screenDaemon.stepPinDrag(rec.win)) {
+      return;
+    }
+    // Fallback if native_screen daemon is absent: re-apply constant authoritative (rec.winW, rec.winH)
+    const cursor = electron.screen.getCursorScreenPoint();
+    const nx = Math.round(rec.dragState.startWinX + (cursor.x - rec.dragState.startCursorX));
+    const ny = Math.round(rec.dragState.startWinY + (cursor.y - rec.dragState.startCursorY));
+    setPinExactBounds(rec, nx, ny, rec.winW, rec.winH);
+  });
+
+  ipcMain.on("pin-drag-end", (event) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec) return;
+    if (rec.dragState?.nativeActive) {
+      screenDaemon.endPinDrag(rec.win);
+    }
+    rec.dragState = null;
+  });
+
+  ipcMain.on("pin-resize", async (event, { width, height, anchorCenter = false, restoreExactPhysSize = false }) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec) return;
+    if (restoreExactPhysSize && rec.exactPhysWinBounds) {
+      const curPhys = await screenDaemon.getWindowPhysicalRect(rec.win);
+      const targetW = rec.exactPhysWinBounds.w;
+      const targetH = rec.exactPhysWinBounds.h;
+      let targetX = curPhys.ok ? curPhys.x : rec.exactPhysWinBounds.x;
+      let targetY = curPhys.ok ? curPhys.y : rec.exactPhysWinBounds.y;
+      if (anchorCenter && curPhys.ok) {
+        targetX = Math.round(curPhys.x + (curPhys.w - targetW) / 2);
+        targetY = Math.round(curPhys.y + (curPhys.h - targetH) / 2);
+      }
+      rec.hasZoomedOrRotated = false;
+      await screenDaemon.setWindowPhysicalBounds(rec.win, { x: targetX, y: targetY, w: targetW, h: targetH });
+      return;
+    }
+    rec.hasZoomedOrRotated = true;
+    const [wx, wy] = rec.win.getPosition();
+    const oldW = rec.winW;
+    const oldH = rec.winH;
+    const newW = Math.max(48, Math.round(width + PIN_PAD * 2));
+    const newH = Math.max(48, Math.round(height + PIN_PAD * 2));
+    if (anchorCenter) {
+      const cx = wx + oldW / 2;
+      const cy = wy + oldH / 2;
+      setPinExactBounds(rec, cx - newW / 2, cy - newH / 2, newW, newH);
+    } else {
+      setPinExactBounds(rec, wx, wy, newW, newH);
+    }
+  });
+
+  ipcMain.on("pin-show-context-menu", (event, { kind, ocrEnabled }) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec) return;
+    const sendCmd = (cmd) => {
+      if (rec.win && !rec.win.isDestroyed()) rec.win.webContents.send("pin-menu-cmd", cmd);
+    };
+    const isImage = kind === "image";
+    const template = [];
+    if (isImage) {
+      template.push(
+        { label: ocrEnabled ? "关闭原位识字划词 (O)" : "原位识字划词 (O)", click: () => sendCmd("live-ocr") },
+        { label: "在工作台中打开", click: () => sendCmd("open-studio") },
+        { type: "separator" },
+        { label: "复制图像 (Ctrl+C)", click: () => sendCmd("copy-img") },
+        { label: "复制全部识别文字", click: () => sendCmd("copy-all-text") },
+        { label: "保存图像 (Ctrl+S)", click: () => sendCmd("save-img") },
+        { type: "separator" },
+        { label: "还原 100% 大小", click: () => sendCmd("zoom-100") },
+        { label: "逆时针旋转 90° (1)", click: () => sendCmd("rotate-ccw") },
+        { label: "顺时针旋转 90° (2)", click: () => sendCmd("rotate-cw") },
+        { label: "水平镜像翻转 (3)", click: () => sendCmd("flip-h") },
+        { label: "垂直镜像翻转 (4)", click: () => sendCmd("flip-v") },
+        { label: "缩略图模式切换", click: () => sendCmd("thumbnail") },
+        { type: "separator" }
+      );
+    } else {
+      template.push(
+        { label: "复制内容 (Ctrl+C)", click: () => sendCmd("copy-all-text") },
+        { label: "在工作台中搜索", click: () => sendCmd("open-studio") },
+        { type: "separator" }
+      );
+    }
+    template.push({ label: "销毁贴图 (Esc)", click: () => sendCmd("close") });
+
+    const menu = Menu.buildFromTemplate(template);
+    menu.popup({ window: rec.win });
+  });
+
+  ipcMain.on("pin-set-opacity", (event, opacity01) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) {
+      win.setOpacity(Math.min(1, Math.max(0.15, Number(opacity01) || 1)));
+    }
+  });
+
+  ipcMain.on("paster-ready", async (event) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (rec && rec.win && !rec.win.isDestroyed() && !rec.hiddenByToggle) {
+      if (rec.exactPhysWinBounds && !rec.hasZoomedOrRotated) {
+        await screenDaemon.setWindowPhysicalBounds(rec.win, rec.exactPhysWinBounds);
+      }
+      rec.win.show();
+      if (rec.exactPhysWinBounds && !rec.hasZoomedOrRotated) {
+        await screenDaemon.setWindowPhysicalBounds(rec.win, rec.exactPhysWinBounds);
+      }
+    }
+  });
+
+  ipcMain.on("pin-close", (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) win.close();
+  });
+
+  ipcMain.handle("pin-copy-image", async (_e, dataUrl) => ({ ok: await writeClipboardDataUrlPng(dataUrl) }));
+  ipcMain.handle("pin-copy-text", async (_e, text) => ({ ok: await writeClipboardText(text) }));
+  ipcMain.handle("pin-save-image", async (_e, dataUrl) => await savePngDataUrl(dataUrl, "Pin"));
+  ipcMain.handle("pin-run-ocr", async (_e, imageDataUrl) => await runHeadlessOcr(imageDataUrl));
+
+  ipcMain.on("pin-open-in-studio", (_e, { imageDataUrl, textContent, query, forceType }) => {
+    if (imageDataUrl) {
+      sendStudioPayload({
+        mode: "image-ocr",
+        imageDataUrl,
+        initialQuery: query || ""
+      });
+    } else {
+      sendStudioPayload({
+        mode: "text-search",
+        text: query || textContent || "",
+        autoSearch: Boolean(query || textContent)
+      });
+    }
+    const q = query || (!imageDataUrl ? textContent : "");
+    if (q) {
+      openSearchInStudio({ query: q, forceType: forceType || null, newTab: false });
+    }
+  });
+
+  ipcMain.on("trigger-search", (_e, { query, engineId, forceType, newTab }) => {
+    openSearchInStudio({ query, engineId, forceType, newTab: Boolean(newTab) });
+  });
+
+  // Studio & Headless OCR IPC
+  ipcMain.handle("studio-get-init-info", () => ({
+    ppocrDir: PPOCR_DIR,
+    iconPath: ICON_PNG,
+    config,
+    hotkeyStatus,
+    resolvedTheme: getResolvedTheme()
+  }));
+
+  ipcMain.on("studio-ocr-ready", (_e, status) => {
+    ocrStatus = { ...ocrStatus, ...status };
+    refreshTrayMenu();
+  });
+
+  ipcMain.on("headless-ocr-done", (_e, { reqId, ok, result, error }) => {
+    const pending = pendingHeadlessOcr.get(reqId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingHeadlessOcr.delete(reqId);
+    if (ok) pending.resolve(result);
+    else pending.reject(new Error(error || "OCR failed"));
+  });
+
+  ipcMain.handle("clipboard-write-text", async (_e, text) => ({ ok: await writeClipboardText(text) }));
+  ipcMain.handle("clipboard-write-image", async (_e, dataUrl) => ({ ok: await writeClipboardDataUrlPng(dataUrl) }));
+
+  ipcMain.on("studio-prepare-drag-file", (_e, imageDataUrl) => {
+    ensureDragSearchPngSync(imageDataUrl);
+  });
+
+  ipcMain.on("studio-start-image-drag", (event, { imageDataUrl }) => {
+    const prep = ensureDragSearchPngSync(imageDataUrl);
+    if (!prep || !prep.filePath || !prep.icon) return;
+    try {
+      event.sender.startDrag({
+        file: prep.filePath,
+        icon: prep.icon
+      });
+    } catch {}
+  });
+
+  ipcMain.on("studio-visual-search", async (_e, { imageDataUrl, visualEngine }) => {
+    await writeClipboardDataUrlPng(imageDataUrl);
+    const prep = ensureDragSearchPngSync(imageDataUrl);
+    launchVisualSearchWithAutoUpload({
+      filePath: prep ? prep.filePath : null,
+      visualEngine: visualEngine || "google_lens"
+    });
+  });
+
+  ipcMain.on("studio-visual-search-file", (_e, { filePath, visualEngine }) => {
+    if (!filePath || !fs.existsSync(filePath)) return;
+    launchVisualSearchWithAutoUpload({
+      filePath,
+      visualEngine: visualEngine || "google_lens"
+    });
+  });
+
+  ipcMain.on("studio-trigger-snip", async (_e, mode) => {
+    if (studioWin && !studioWin.isDestroyed() && studioWin.isVisible()) {
+      restoreStudioOnCancel = true;
+      // Instant alpha=0 + DwmFlush (0ms vanish, zero position shift, works even when maximized!)
+      try { studioWin.setOpacity(0); } catch {}
+      await screenDaemon.dwmFlush();
+      try { studioWin.hide(); } catch {}
+      startSnipSession(mode || "instant-ocr");
+    } else {
+      restoreStudioOnCancel = false;
+      startSnipSession(mode || "instant-ocr");
+    }
+  });
+
+  ipcMain.on("studio-open-prefs", () => openPreferencesWindow());
+
+  ipcMain.on("studio-toggle-theme", () => {
+    const next = getResolvedTheme() === "dark" ? "light" : "dark";
+    config = saveConfig({ ...config, general: { ...config.general, theme: next } });
+    applyThemePreference(next);
+  });
+
+  ipcMain.on("studio-pin-current-image", (_e, { imageDataUrl }) => {
+    if (!imageDataUrl) return;
+    getImageDimensionsFromDataUrl(imageDataUrl).then((sz) => {
+      const disp = electron.screen.getPrimaryDisplay();
+      const w = Math.min(520, Math.max(180, Math.round(sz.width / (disp.scaleFactor || 1))));
+      const h = Math.round(w * (sz.height / Math.max(1, sz.width)));
+      createPinWindow({
+        kind: "image",
+        imageDataUrl,
+        x: disp.bounds.x + 120,
+        y: disp.bounds.y + 120,
+        width: w,
+        height: h,
+        autoOcr: true
+      });
+    });
+  });
+
+  ipcMain.on("browser-update-bounds", (_e, bounds) => {
+    lastBrowserBounds = { ...lastBrowserBounds, ...bounds };
+    syncActiveSearchTabBounds();
+  });
+
+  ipcMain.on("browser-open-search", (_e, opts) => openSearchInStudio(opts || {}));
+
+  ipcMain.on("browser-switch-tab", (_e, tabId) => {
+    if (searchTabs.has(tabId)) {
+      activeSearchTabId = tabId;
+      syncActiveSearchTabBounds();
+      broadcastTabsToStudio();
+    }
+  });
+
+  ipcMain.on("browser-close-tab", (_e, tabId) => {
+    const tab = searchTabs.get(tabId);
+    if (!tab) return;
+    try {
+      if (studioWin && !studioWin.isDestroyed()) {
+        studioWin.contentView.removeChildView(tab.view);
+      }
+      tab.view.webContents.close();
+    } catch {}
+    searchTabs.delete(tabId);
+    if (activeSearchTabId === tabId) {
+      const remaining = Array.from(searchTabs.keys());
+      activeSearchTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+    }
+    syncActiveSearchTabBounds();
+    broadcastTabsToStudio();
+  });
+
+  ipcMain.on("browser-nav", (_e, action) => {
+    const tab = activeSearchTabId ? searchTabs.get(activeSearchTabId) : null;
+    if (!tab) return;
+    const wc = tab.view.webContents;
+    if (action === "back" && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+    else if (action === "forward" && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+    else if (action === "reload") wc.reload();
+    else if (action === "external" && tab.url) shell.openExternal(tab.url);
+  });
+
+  // Preferences IPC (Startup + Default Save Dir + Theme + Hotkeys)
+  ipcMain.handle("prefs-get-state", () => {
+    config.general.launchAtLogin = readLaunchAtLoginRegistry();
+    return {
+      config,
+      hotkeyStatus,
+      ocrStatus,
+      iconPath: ICON_PNG,
+      defaultCapturesDir: SAVED_DIR,
+      resolvedTheme: getResolvedTheme()
+    };
+  });
+
+  ipcMain.handle("prefs-choose-save-dir", async () => {
+    const res = await dialog.showOpenDialog(prefsWin || undefined, {
+      title: "选择默认截图保存位置",
+      defaultPath: getEffectiveSaveDir(config),
+      properties: ["openDirectory", "createDirectory"]
+    });
+    if (!res.canceled && res.filePaths && res.filePaths[0]) {
+      return { ok: true, dir: res.filePaths[0] };
+    }
+    return { ok: false };
+  });
+
+  ipcMain.handle("prefs-open-save-dir", async (_e, dirPath) => {
+    const target = dirPath || getEffectiveSaveDir(config);
+    try {
+      fs.mkdirSync(target, { recursive: true });
+      await shell.openPath(target);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle("prefs-save-config", (_e, nextCfg) => {
+    const prevLaunch = readLaunchAtLoginRegistry();
+    const wantLaunch = Boolean(nextCfg?.general?.launchAtLogin);
+    config = saveConfig(nextCfg);
+    if (wantLaunch !== prevLaunch) {
+      applyLaunchAtLogin(wantLaunch);
+    }
+    const resolvedTheme = applyThemePreference(config.general?.theme || "light");
+    const hk = registerAllHotkeys();
+
+    if (studioWin && !studioWin.isDestroyed()) {
+      studioWin.webContents.send("config-updated", config);
+    }
+    for (const rec of pinWindows.values()) {
+      if (rec.win && !rec.win.isDestroyed()) {
+        rec.win.webContents.send("config-updated", config);
+      }
+    }
+    return { ok: true, config, hotkeyStatus: hk, resolvedTheme };
+  });
+
+  ipcMain.handle("prefs-rebind-hotkeys", () => ({ ok: true, hotkeyStatus: registerAllHotkeys() }));
+}
+
+/* =========================================================================
+ * 8. Optional Localhost Verification Server (--test-port <port>)
+ * ========================================================================= */
+function startTestControlServer(port) {
+  const srv = http.createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", async () => {
+      try {
+        const parsed = body ? JSON.parse(body) : {};
+        if (req.url === "/status") {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              pid: process.pid,
+              ocrStatus,
+              hotkeyStatus,
+              residentSnipperCount: residentSnippers.size,
+              pinCount: pinWindows.size,
+              general: config.general,
+              resolvedTheme: getResolvedTheme(),
+              tabs: serializeTabs()
+            })
+          );
+          return;
+        }
+        if (req.url === "/render-screenshots") {
+          // Captures clean PNGs of Studio and Preferences windows for visual QA!
+          const outDir = parsed.outDir;
+          fs.mkdirSync(outDir, { recursive: true });
+          const sw = showStudioWindow();
+          if (parsed.imageDataUrl) {
+            sw.webContents.send("studio-load-task", {
+              mode: "image-ocr",
+              imageDataUrl: parsed.imageDataUrl,
+              config,
+              resolvedTheme: getResolvedTheme()
+            });
+          }
+          await new Promise((r) => setTimeout(r, 900));
+          const imgStudioLight = await sw.webContents.capturePage();
+          fs.writeFileSync(path.join(outDir, "qa_studio_light.png"), imgStudioLight.toPNG());
+
+          applyThemePreference("dark");
+          await new Promise((r) => setTimeout(r, 300));
+          const imgStudioDark = await sw.webContents.capturePage();
+          fs.writeFileSync(path.join(outDir, "qa_studio_dark.png"), imgStudioDark.toPNG());
+
+          applyThemePreference("light");
+          const pw = openPreferencesWindow();
+          await new Promise((r) => setTimeout(r, 500));
+          const imgPrefsLight = await pw.webContents.capturePage();
+          fs.writeFileSync(path.join(outDir, "qa_prefs_light.png"), imgPrefsLight.toPNG());
+
+          pw.close();
+          sw.hide();
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === "/test-startup-and-save") {
+          const origDir = config.general.defaultSaveDir;
+          const origQuick = config.general.quickSaveWithoutDialog;
+          const testSaveDir = parsed.testSaveDir;
+          config.general.defaultSaveDir = testSaveDir;
+          config.general.quickSaveWithoutDialog = true;
+          const saveRes = await savePngDataUrl(parsed.imageDataUrl, "VerifyQuickSave");
+          config.general.defaultSaveDir = origDir;
+          config.general.quickSaveWithoutDialog = origQuick;
+          saveConfig(config);
+
+          const beforeReg = readLaunchAtLoginRegistry();
+          const enabledReg = applyLaunchAtLogin(true);
+          const restoredReg = applyLaunchAtLogin(beforeReg);
+          res.end(JSON.stringify({ ok: true, saveRes, beforeReg, enabledReg, restoredReg }));
+          return;
+        }
+        if (req.url === "/ocr-test") {
+          const r = await runHeadlessOcr(parsed.imageDataUrl);
+          res.end(JSON.stringify({ ok: true, result: r }));
+          return;
+        }
+        if (req.url === "/test-snip-latency") {
+          const runs = [];
+          for (let i = 0; i < 3; i++) {
+            const r = await startSnipSession("normal");
+            const asyncMs = r.asyncChildrenPromise ? await r.asyncChildrenPromise : 0;
+            const snipperRects = [];
+            for (const [did, entry] of residentSnippers.entries()) {
+              const canvasMetrics = await entry.win.webContents.executeJavaScript(
+                `(() => { const c = document.getElementById('bg-canvas'); const r = c.getBoundingClientRect(); return { dpr: window.devicePixelRatio, scaleX, scaleY, cssLeft: r.left, cssTop: r.top, cssW: r.width, cssH: r.height, devW: r.width * window.devicePixelRatio, devH: r.height * window.devicePixelRatio, bufW: c.width, bufH: c.height }; })()`
+              );
+              snipperRects.push({
+                displayId: did,
+                phys: await screenDaemon.getWindowPhysicalRect(entry.win),
+                canvasMetrics
+              });
+            }
+            hideSnipperSession();
+            await new Promise((w) => setTimeout(w, 60));
+            runs.push({
+              iter: i + 1,
+              nativeMs: r.nativeMs,
+              captureMs: r.captureMs,
+              totalShowMs: r.totalShowMs,
+              timedOutCount: r.timedOutCount,
+              asyncChildrenMs: asyncMs,
+              snipperRects
+            });
+          }
+          res.end(JSON.stringify({ ok: true, runs }));
+          return;
+        }
+        if (req.url === "/test-pin-and-capture") {
+          const snap = await captureAllDisplaysSnapshot();
+          const displaysSummary = snap.displays.map((d) => ({
+            id: d.id,
+            scaleFactor: d.scaleFactor,
+            dipBounds: d.bounds,
+            physBounds: d.physBounds,
+            hasBmp: Boolean(d.imageSrc),
+            winCount: (d.localWindows || []).length
+          }));
+
+          // Test Pin drag stability on EVERY monitor (especially mixed 100% + 125% DPI!)
+          const pinReports = [];
+          for (const d of snap.displays) {
+            const rec = createPinWindow({
+              kind: "image",
+              imageDataUrl: parsed.imageDataUrl,
+              x: d.bounds.x + 120,
+              y: d.bounds.y + 120,
+              width: 320,
+              height: 160,
+              exactOrigin: true,
+              autoOcr: false
+            });
+            await new Promise((r) => setTimeout(r, 320));
+            const dipBefore = rec.win.getBounds();
+            const physBefore = await screenDaemon.getWindowPhysicalRect(rec.win);
+
+            // Simulate 40 rapid physical SWP_NOSIZE drag steps across this monitor!
+            for (let i = 1; i <= 40; i++) {
+              await screenDaemon.moveWindowPhysical(rec.win, physBefore.x + i * 3, physBefore.y + i * 2);
+            }
+            await new Promise((r) => setTimeout(r, 120));
+            const dipAfterDrag = rec.win.getBounds();
+            const physAfterDrag = await screenDaemon.getWindowPhysicalRect(rec.win);
+
+            // Also verify zoom (1.5x) & 90° rotation bounds swap
+            setPinExactBounds(rec, dipAfterDrag.x, dipAfterDrag.y, Math.round(320 * 1.5 + PIN_PAD * 2), Math.round(160 * 1.5 + PIN_PAD * 2));
+            await new Promise((r) => setTimeout(r, 100));
+            const dipAfterZoom = rec.win.getBounds();
+
+            setPinExactBounds(rec, dipAfterDrag.x, dipAfterDrag.y, Math.round(160 * 1.5 + PIN_PAD * 2), Math.round(320 * 1.5 + PIN_PAD * 2));
+            await new Promise((r) => setTimeout(r, 100));
+            const dipAfterRotate = rec.win.getBounds();
+
+            rec.win.close();
+            pinReports.push({
+              displayId: d.id,
+              scaleFactor: d.scaleFactor,
+              dipBefore,
+              dipAfterDrag,
+              physBefore,
+              physAfterDrag,
+              physDeltaW: physAfterDrag.w - physBefore.w,
+              physDeltaH: physAfterDrag.h - physBefore.h,
+              dipDeltaW: dipAfterDrag.width - dipBefore.width,
+              dipDeltaH: dipAfterDrag.height - dipBefore.height,
+              dipAfterZoom,
+              dipAfterRotate
+            });
+          }
+
+          res.end(JSON.stringify({ ok: true, displaysSummary, pinReports }));
+          return;
+        }
+        if (req.url === "/test-zero-drift-e2e") {
+          const snap = await captureAllDisplaysSnapshot({ fast: true });
+          const exactPinChecks = [];
+          for (const d of snap.displays) {
+            // Pick arbitrary physical crop including odd pixel dimensions (e.g. 401x201) to prove 0.00px drift on 1.5x & 1.875x!
+            const targetPhys = {
+              x: d.physBounds.x + 321,
+              y: d.physBounds.y + 183,
+              w: 401,
+              h: 201
+            };
+            const rec = createPinWindow({
+              kind: "image",
+              imageDataUrl: parsed.imageDataUrl,
+              x: d.bounds.x + Math.round(321 / d.scaleFactor),
+              y: d.bounds.y + Math.round(183 / d.scaleFactor),
+              width: 401 / d.scaleFactor,
+              height: 201 / d.scaleFactor,
+              physRect: targetPhys,
+              scaleFactor: d.scaleFactor,
+              exactOrigin: true,
+              autoOcr: false
+            });
+            await new Promise((r) => setTimeout(r, 340));
+            const winPhys = await screenDaemon.getWindowPhysicalRect(rec.win);
+            const domMetrics = await rec.win.webContents.executeJavaScript(`(() => {
+              const dpr = window.devicePixelRatio;
+              const img = document.getElementById('pin-img').getBoundingClientRect();
+              const frame = document.getElementById('pin-frame').getBoundingClientRect();
+              return {
+                dpr,
+                imgLeftDev: img.left * dpr,
+                imgTopDev: img.top * dpr,
+                imgWidthDev: img.width * dpr,
+                imgHeightDev: img.height * dpr,
+                frameWidthDev: frame.width * dpr,
+                frameHeightDev: frame.height * dpr
+              };
+            })()`);
+
+            const actualImgPhys = {
+              x: winPhys.clientX + domMetrics.imgLeftDev,
+              y: winPhys.clientY + domMetrics.imgTopDev,
+              w: domMetrics.imgWidthDev,
+              h: domMetrics.imgHeightDev
+            };
+
+            // Also test Snipper interaction mechanics inside this display's resident Snipper!
+            const snipEntry = residentSnippers.get(d.id);
+            let snipperMechanics = null;
+            if (snipEntry && snipEntry.win && !snipEntry.win.isDestroyed()) {
+              snipperMechanics = await snipEntry.win.webContents.executeJavaScript(`(() => {
+                scaleX = ${d.scaleFactor};
+                scaleY = ${d.scaleFactor};
+                physCanvasW = ${d.physBounds.width};
+                physCanvasH = ${d.physBounds.height};
+                viewCssW = physCanvasW / scaleX;
+                viewCssH = physCanvasH / scaleY;
+                // 1. Test 3px micro-tremor click on a 600x400 hoverWin -> must lock 600x400, NOT collapse to 3x3!
+                phase = "detecting";
+                isPressingDetect = false;
+                manualDepthLocked = false;
+                localWindows = [{ z: 0, depth: 0, x: 100, y: 80, w: 600, h: 400 }];
+                rebuildCandidateChain(200, 150);
+                uiCanvas.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 200, clientY: 150, bubbles: true }));
+                window.dispatchEvent(new PointerEvent("pointermove", { clientX: 202, clientY: 151, bubbles: true }));
+                window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 202, clientY: 151, bubbles: true }));
+                const clickLockedW = Math.round(sel.w);
+                const clickLockedH = Math.round(sel.h);
+
+                // 2. Test off-center handle grab (+5px offset from 'w' handle at x=100) + 3 physical px move -> must move by +3px (0.00px jump)!
+                const beforePhysX = sel.physX0;
+                const moveCss = 3 / scaleX; // exact +3 physical pixels in sub-DIP PointerEvent space!
+                uiCanvas.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 105, clientY: 280, bubbles: true }));
+                window.dispatchEvent(new PointerEvent("pointermove", { clientX: 105 + moveCss, clientY: 280, bubbles: true }));
+                const afterPhysX = sel.physX0;
+                window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 105 + moveCss, clientY: 280, bubbles: true }));
+                const jumpErrorPhysPx = Math.abs((afterPhysX - beforePhysX) - 3);
+
+                return { clickLockedW, clickLockedH, jumpErrorPhysPx };
+              })()`);
+            }
+
+            rec.win.close();
+            exactPinChecks.push({
+              displayId: d.id,
+              scaleFactor: d.scaleFactor,
+              targetPhys,
+              winPhys,
+              domMetrics,
+              actualImgPhys,
+              errPhysX: Number((actualImgPhys.x - targetPhys.x).toFixed(4)),
+              errPhysY: Number((actualImgPhys.y - targetPhys.y).toFixed(4)),
+              errPhysW: Number((actualImgPhys.w - targetPhys.w).toFixed(4)),
+              errPhysH: Number((actualImgPhys.h - targetPhys.h).toFixed(4)),
+              snipperMechanics
+            });
+          }
+          res.end(JSON.stringify({ ok: true, exactPinChecks }));
+          return;
+        }
+        if (req.url === "/quit") {
+          res.end(JSON.stringify({ ok: true }));
+          setTimeout(() => {
+            isQuitting = true;
+            app.quit();
+          }, 100);
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: "not found" }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+  });
+  srv.listen(port, "127.0.0.1");
+}
+
+/* =========================================================================
+ * 9. Application Lifecycle Bootstrap
+ * ========================================================================= */
+app.on("window-all-closed", () => {});
+
+app.on("before-quit", () => {
+  isQuitting = true;
+  try {
+    globalShortcut.unregisterAll();
+  } catch {}
+  for (const { win } of residentSnippers.values()) {
+    if (win && !win.isDestroyed()) {
+      try {
+        win.destroy();
+      } catch {}
+    }
+  }
+  screenDaemon.stop();
+});
+
+app.whenReady().then(() => {
+  config.general.launchAtLogin = readLaunchAtLoginRegistry();
+  try {
+    nativeTheme.themeSource = config.general?.theme || "light";
+  } catch {}
+
+  nativeTheme.on("updated", () => {
+    if ((config.general?.theme || "light") === "system") {
+      applyThemePreference("system");
+    }
+  });
+
+  setupIpcHandlers();
+  screenDaemon.ensureStarted();
+  // Pre-allocate RAM-mapped DIBSection capture slots on startup so even the 1st F1 press runs in ~7ms!
+  screenDaemon.captureFast(process.pid).catch(() => {});
+  prewarmResidentSnipperPool();
+  createStudioWindow();
+
+  electron.screen.on("display-added", () => prewarmResidentSnipperPool());
+  electron.screen.on("display-removed", () => prewarmResidentSnipperPool());
+  electron.screen.on("display-metrics-changed", () => prewarmResidentSnipperPool());
+
+  setupTray();
+  registerAllHotkeys();
+
+  if (TEST_PORT > 0) {
+    startTestControlServer(TEST_PORT);
+  } else if (cliArgs.some((a) => ["--snip", "--ocr", "--paste", "--search", "--prefs", "--studio"].includes(a))) {
+    handleCliCommand(cliArgs);
+  }
+});

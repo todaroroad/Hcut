@@ -1,0 +1,91 @@
+{
+  "name": "hcut",
+  "productName": "Hcut",
+  "version": "1.0.0",
+  "description": "Hcut — Apple-Style Zero-Flicker Screenshot, Pinning & Offline PP-OCRv6 Search Workbench",
+  "author": "todaroroad",
+  "license": "MIT",
+  "main": "./src/main.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/todaroroad/Hcut.git"
+  },
+  "scripts": {
+    "compile:native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compile-native.ps1",
+    "start": "electron .",
+    "dist:x64": "npm run compile:native && electron-builder --win nsis portable --x64",
+    "dist:arm64": "npm run compile:native && electron-builder --win nsis portable --arm64",
+    "dist:all": "npm run compile:native && electron-builder --win nsis portable --x64 --arm64"
+  },
+  "dependencies": {
+    "diff-match-patch": "^1.0.5",
+    "esearch-ocr": "^8.5.2",
+    "onnxruntime-node": "1.27.0"
+  },
+  "devDependencies": {
+    "electron": "40.9.3",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.hcut.desktop",
+    "productName": "Hcut",
+    "electronVersion": "40.9.3",
+    "npmRebuild": false,
+    "compression": "normal",
+    "afterPack": "./scripts/after-pack.cjs",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "lib/native_screen.exe",
+      "lib/native_screen.cs",
+      "package.json",
+      "!data/**",
+      "!Hcut_Data/**",
+      "!release/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**",
+      "!node_modules/onnxruntime-node/bin/napi-v6/linux/**"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "assets/**/*",
+      "lib/**/*",
+      "node_modules/onnxruntime-node/**/*"
+    ],
+    "win": {
+      "icon": "assets/logo/snipaste_plus.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Hcut",
+      "installerIcon": "assets/logo/snipaste_plus.ico",
+      "uninstallerIcon": "assets/logo/snipaste_plus.ico",
+      "artifactName": "Hcut-${version}-${arch}-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "Hcut-${version}-${arch}-Portable.${ext}"
+    }
+  }
+}

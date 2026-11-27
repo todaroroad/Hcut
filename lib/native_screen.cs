@@ -1,0 +1,954 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Accessibility;
+
+class NativeScreen {
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int value);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder strText, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] static extern IntPtr BeginDeferWindowPos(int nNumWindows);
+    [DllImport("user32.dll")] static extern IntPtr DeferWindowPos(IntPtr hWinPosInfo, IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] static extern bool EndDeferWindowPos(IntPtr hWinPosInfo);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+    [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, int dwRop);
+    [DllImport("gdi32.dll")] static extern bool GdiFlush();
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileMappingW(IntPtr hFile, IntPtr lpFileMappingAttributes, uint flProtect, uint dwMaximumSizeHigh, uint dwMaximumSizeLow, string lpName);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr MapViewOfFile(IntPtr hFileMappingObject, uint dwDesiredAccess, uint dwFileOffsetHigh, uint dwFileOffsetLow, UIntPtr dwNumberOfBytesToMap);
+    [DllImport("kernel32.dll")] static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")] static extern void CopyMemory(IntPtr dest, IntPtr src, UIntPtr count);
+
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmGetWindowFrame(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmGetWindowCloaked(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+    [DllImport("dwmapi.dll", EntryPoint = "DwmSetWindowAttribute")] static extern int DwmSetIntAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint dwId, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IAccessible ppvObject);
+    [DllImport("ole32.dll")] static extern int RevokeDragDrop(IntPtr hwnd);
+
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BITMAPINFOHEADER {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szDevice;
+    }
+
+    struct MonitorDesc {
+        public string Device;
+        public int X, Y, W, H;
+        public bool Primary;
+    }
+
+    struct CachedHwnd {
+        public IntPtr Hwnd;
+        public RECT Bounds;
+        public int TopZ;
+        public string Title;
+        public string Cls;
+        public int Depth;
+    }
+
+    sealed class MonitorCaptureSlot : IDisposable {
+        public int Index;
+        public int W;
+        public int H;
+        public int TotalBytes;
+        public string FilePath;
+        public IntPtr HFile = new IntPtr(-1);
+        public IntPtr HMap = IntPtr.Zero;
+        public IntPtr PView = IntPtr.Zero;
+        public IntPtr HdcMem = IntPtr.Zero;
+        public IntPtr HDib = IntPtr.Zero;
+        public IntPtr HOld = IntPtr.Zero;
+        public IntPtr PpvBits = IntPtr.Zero;
+        public bool DirectMappedSection = false;
+
+        public void Dispose() {
+            if (HOld != IntPtr.Zero && HdcMem != IntPtr.Zero) { SelectObject(HdcMem, HOld); HOld = IntPtr.Zero; }
+            if (HDib != IntPtr.Zero) { DeleteObject(HDib); HDib = IntPtr.Zero; }
+            if (HdcMem != IntPtr.Zero) { DeleteDC(HdcMem); HdcMem = IntPtr.Zero; }
+            if (PView != IntPtr.Zero) { UnmapViewOfFile(PView); PView = IntPtr.Zero; }
+            if (HMap != IntPtr.Zero) { CloseHandle(HMap); HMap = IntPtr.Zero; }
+            if (HFile != new IntPtr(-1) && HFile != IntPtr.Zero) { CloseHandle(HFile); HFile = new IntPtr(-1); }
+        }
+    }
+
+    static readonly Dictionary<int, MonitorCaptureSlot> s_slots = new Dictionary<int, MonitorCaptureSlot>();
+    static List<CachedHwnd> s_lastTopHwnds = new List<CachedHwnd>();
+    static List<CachedHwnd> s_lastHwnds = new List<CachedHwnd>();
+    static Guid IID_IAccessible = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+
+    // Zero-distortion Win32 SWP_NOSIZE drag state
+    static IntPtr s_dragHwnd = IntPtr.Zero;
+    static POINT s_dragCursor0 = new POINT();
+    static RECT s_dragRect0 = new RECT();
+
+    const uint GENERIC_READ = 0x80000000;
+    const uint GENERIC_WRITE = 0x40000000;
+    const uint FILE_SHARE_READ = 0x00000001;
+    const uint FILE_SHARE_WRITE = 0x00000002;
+    const uint CREATE_ALWAYS = 2;
+    const uint FILE_ATTRIBUTE_TEMPORARY = 0x00000100;
+    const uint PAGE_READWRITE = 0x04;
+    const uint FILE_MAP_ALL_ACCESS = 0x000F001F;
+    const uint BMP_HEADER_OFFSET = 64;
+
+    const uint OBJID_WINDOW = 0x00000000;
+    const uint OBJID_CLIENT = 0xFFFFFFFC;
+    const uint MONITORINFOF_PRIMARY = 1;
+    const uint SWP_NOSIZE = 0x0001;
+    const uint SWP_NOMOVE = 0x0002;
+    const uint SWP_NOZORDER = 0x0004;
+    const uint SWP_NOACTIVATE = 0x0010;
+    const uint SWP_FRAMECHANGED = 0x0020;
+    const uint SWP_SHOWWINDOW = 0x0040;
+    static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    const int SW_HIDE = 0;
+    const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+    const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    const int DWMWA_CLOAKED = 14;
+    const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    const int DWMWCP_DONOTROUND = 1;
+    const int GWL_STYLE = -16;
+    const int GWL_EXSTYLE = -20;
+    const int WS_POPUP = unchecked((int)0x80000000);
+    const int WS_CAPTION = 0x00C00000;
+    const int WS_THICKFRAME = 0x00040000;
+    const int WS_SYSMENU = 0x00080000;
+    const int WS_MINIMIZEBOX = 0x00020000;
+    const int WS_MAXIMIZEBOX = 0x00010000;
+    const int WS_EX_TRANSPARENT = 0x00000020;
+    const int WS_EX_TOOLWINDOW = 0x00000080;
+    const int WS_EX_NOACTIVATE = 0x08000000;
+    const int SRCCOPY = 0x00CC0020;
+
+    static void EnablePerMonitorDpiV2() {
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+        try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
+        try { SetProcessDPIAware(); } catch {}
+    }
+
+    static List<MonitorDesc> GetPhysicalMonitors() {
+        var list = new List<MonitorDesc>();
+        try {
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr hdc, ref RECT r, IntPtr data) => {
+                var mi = new MONITORINFOEX();
+                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+                if (GetMonitorInfoW(hMon, ref mi)) {
+                    int w = mi.rcMonitor.Right - mi.rcMonitor.Left;
+                    int h = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+                    if (w > 0 && h > 0) {
+                        list.Add(new MonitorDesc {
+                            Device = mi.szDevice ?? "",
+                            X = mi.rcMonitor.Left,
+                            Y = mi.rcMonitor.Top,
+                            W = w,
+                            H = h,
+                            Primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0
+                        });
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+        } catch {}
+        return list;
+    }
+
+    static string JsonEscape(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        var sb = new StringBuilder(s.Length + 8);
+        foreach (char c in s) {
+            if (c == '\\') sb.Append("\\\\");
+            else if (c == '"') sb.Append("\\\"");
+            else if (c < 0x20) sb.Append(' ');
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    static void WriteBmpHeader64(IntPtr basePtr, int w, int h, int pixelBytes, int totalBytes) {
+        byte[] hdr = new byte[64];
+        hdr[0] = (byte)'B';
+        hdr[1] = (byte)'M';
+        BitConverter.GetBytes(totalBytes).CopyTo(hdr, 2);
+        BitConverter.GetBytes((int)BMP_HEADER_OFFSET).CopyTo(hdr, 10);
+        BitConverter.GetBytes(40).CopyTo(hdr, 14);         // biSize
+        BitConverter.GetBytes(w).CopyTo(hdr, 18);          // biWidth
+        BitConverter.GetBytes(-h).CopyTo(hdr, 22);         // biHeight (negative = top-down!)
+        BitConverter.GetBytes((short)1).CopyTo(hdr, 26);   // biPlanes
+        BitConverter.GetBytes((short)32).CopyTo(hdr, 28);  // biBitCount = 32 (BGRA)
+        BitConverter.GetBytes(0).CopyTo(hdr, 30);          // biCompression = BI_RGB
+        BitConverter.GetBytes(pixelBytes).CopyTo(hdr, 34); // biSizeImage
+        BitConverter.GetBytes(3780).CopyTo(hdr, 38);
+        BitConverter.GetBytes(3780).CopyTo(hdr, 42);
+        Marshal.Copy(hdr, 0, basePtr, 64);
+    }
+
+    static MonitorCaptureSlot EnsureSlot(int idx, int w, int h, string outDir, IntPtr hdcScreen) {
+        MonitorCaptureSlot slot;
+        if (s_slots.TryGetValue(idx, out slot)) {
+            if (slot.W == w && slot.H == h && slot.HdcMem != IntPtr.Zero && slot.HDib != IntPtr.Zero && File.Exists(slot.FilePath)) {
+                return slot;
+            }
+            slot.Dispose();
+            s_slots.Remove(idx);
+        }
+
+        int pixelBytes = w * h * 4;
+        int totalBytes = (int)BMP_HEADER_OFFSET + pixelBytes;
+        string path = Path.Combine(outDir, string.Format(CultureInfo.InvariantCulture, "mon_slot_{0}_{1}x{2}.bmp", idx, w, h));
+
+        var ns = new MonitorCaptureSlot { Index = idx, W = w, H = h, TotalBytes = totalBytes, FilePath = path };
+        try {
+            ns.HFile = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, IntPtr.Zero);
+            if (ns.HFile == new IntPtr(-1) || ns.HFile == IntPtr.Zero) { ns.Dispose(); return null; }
+
+            ns.HMap = CreateFileMappingW(ns.HFile, IntPtr.Zero, PAGE_READWRITE, 0, (uint)totalBytes, null);
+            if (ns.HMap == IntPtr.Zero) { ns.Dispose(); return null; }
+
+            ns.PView = MapViewOfFile(ns.HMap, FILE_MAP_ALL_ACCESS, 0, 0, (UIntPtr)totalBytes);
+            if (ns.PView == IntPtr.Zero) { ns.Dispose(); return null; }
+
+            WriteBmpHeader64(ns.PView, w, h, pixelBytes, totalBytes);
+
+            ns.HdcMem = CreateCompatibleDC(hdcScreen);
+            var bmi = new BITMAPINFOHEADER {
+                biSize = 40,
+                biWidth = w,
+                biHeight = -h,
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0,
+                biSizeImage = (uint)pixelBytes
+            };
+
+            IntPtr bits;
+            ns.HDib = CreateDIBSection(hdcScreen, ref bmi, 0, out bits, ns.HMap, BMP_HEADER_OFFSET);
+            if (ns.HDib != IntPtr.Zero && bits != IntPtr.Zero) {
+                ns.DirectMappedSection = true;
+                ns.PpvBits = bits;
+            } else {
+                ns.HDib = CreateDIBSection(hdcScreen, ref bmi, 0, out bits, IntPtr.Zero, 0);
+                if (ns.HDib == IntPtr.Zero || bits == IntPtr.Zero) { ns.Dispose(); return null; }
+                ns.DirectMappedSection = false;
+                ns.PpvBits = bits;
+            }
+
+            ns.HOld = SelectObject(ns.HdcMem, ns.HDib);
+            s_slots[idx] = ns;
+            return ns;
+        } catch {
+            ns.Dispose();
+            return null;
+        }
+    }
+
+    static MonitorCaptureSlot CaptureMonitorFast(int idx, MonitorDesc m, string outDir, IntPtr hdcScreen) {
+        var slot = EnsureSlot(idx, m.W, m.H, outDir, hdcScreen);
+        if (slot == null) return null;
+        if (!BitBlt(slot.HdcMem, 0, 0, m.W, m.H, hdcScreen, m.X, m.Y, SRCCOPY)) {
+            return null;
+        }
+        GdiFlush();
+        if (!slot.DirectMappedSection) {
+            CopyMemory(new IntPtr(slot.PView.ToInt64() + BMP_HEADER_OFFSET), slot.PpvBits, (UIntPtr)(m.W * m.H * 4));
+        }
+        return slot;
+    }
+
+    static bool RectContainsRect(RECT outer, RECT inner) {
+        return outer.Left <= inner.Left && outer.Top <= inner.Top && outer.Right >= inner.Right && outer.Bottom >= inner.Bottom;
+    }
+
+    static List<CachedHwnd> CollectTopLevelWindows(uint ignorePid, out List<string> rectJsonList) {
+        var topList = new List<CachedHwnd>();
+        var jsons = new List<string>();
+        int zOrder = 0;
+        try {
+            EnumWindows((hWnd, lParam) => {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (ignorePid != 0 && pid == ignorePid) return true;
+
+                int cloaked = 0;
+                if (DwmGetWindowCloaked(hWnd, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return true;
+
+                int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                if ((exStyle & WS_EX_TRANSPARENT) != 0) return true;
+
+                var sbClass = new StringBuilder(128);
+                GetClassName(hWnd, sbClass, 128);
+                string cls = sbClass.ToString();
+                if (cls == "Windows.UI.Core.CoreWindow" ||
+                    cls == "Shell_TrayWnd" ||
+                    cls == "SecondaryTrayWnd" ||
+                    cls == "TopLevelWindowForOverflowXamlIsland" ||
+                    cls == "XamlExplorerHostIslandWindow") return true;
+
+                RECT topRect;
+                if (DwmGetWindowFrame(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out topRect, 16) != 0) {
+                    GetWindowRect(hWnd, out topRect);
+                }
+                int tw = topRect.Right - topRect.Left;
+                int th = topRect.Bottom - topRect.Top;
+                if (tw < 12 || th < 12) return true;
+
+                var sbTitle = new StringBuilder(256);
+                GetWindowText(hWnd, sbTitle, 256);
+                string topTitle = sbTitle.ToString();
+                if (topTitle.Contains("Hcut") || topTitle.Contains("SnipastePlus")) return true;
+
+                int currentTopZ = zOrder++;
+                var item = new CachedHwnd { Hwnd = hWnd, Bounds = topRect, TopZ = currentTopZ, Title = topTitle, Cls = cls, Depth = 0 };
+                topList.Add(item);
+
+                if (cls != "Progman" && cls != "WorkerW") {
+                    jsons.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"z\":{0},\"depth\":0,\"x\":{1},\"y\":{2},\"w\":{3},\"h\":{4},\"title\":\"{5}\",\"cls\":\"{6}\"}}",
+                        currentTopZ, topRect.Left, topRect.Top, tw, th, JsonEscape(topTitle), JsonEscape(cls)
+                    ));
+                }
+                return true;
+            }, IntPtr.Zero);
+        } catch {}
+
+        rectJsonList = jsons;
+        return topList;
+    }
+
+    static string BuildFullWindowsWithChildrenJson(uint ignorePid) {
+        long t0 = DateTime.UtcNow.Ticks;
+        List<string> dummy;
+        var tops = s_lastTopHwnds.Count > 0 ? s_lastTopHwnds : CollectTopLevelWindows(ignorePid, out dummy);
+
+        var rectJsonList = new List<string>();
+        var mergedHwnds = new List<CachedHwnd>();
+        var opaqueCovers = new List<RECT>();
+        int inspectedChildrenCount = 0;
+
+        for (int i = 0; i < tops.Count; i++) {
+            var top = tops[i];
+            int tw = top.Bounds.Right - top.Bounds.Left;
+            int th = top.Bounds.Bottom - top.Bounds.Top;
+
+            bool occluded = false;
+            for (int k = 0; k < opaqueCovers.Count; k++) {
+                if (RectContainsRect(opaqueCovers[k], top.Bounds)) { occluded = true; break; }
+            }
+
+            if (!occluded && inspectedChildrenCount < 14 && top.Cls != "Progman" && top.Cls != "WorkerW") {
+                inspectedChildrenCount++;
+                var children = new List<CachedHwnd>();
+                try {
+                    EnumChildWindows(top.Hwnd, (hChild, lChild) => {
+                        if (children.Count >= 90) return false;
+                        if (!IsWindowVisible(hChild)) return true;
+                        RECT cr;
+                        if (!GetWindowRect(hChild, out cr)) return true;
+                        int x0 = Math.Max(top.Bounds.Left, cr.Left);
+                        int y0 = Math.Max(top.Bounds.Top, cr.Top);
+                        int x1 = Math.Min(top.Bounds.Right, cr.Right);
+                        int y1 = Math.Min(top.Bounds.Bottom, cr.Bottom);
+                        int cw = x1 - x0;
+                        int ch = y1 - y0;
+                        if (cw < 8 || ch < 8) return true;
+                        if (cw == tw && ch == th) return true;
+                        children.Add(new CachedHwnd {
+                            Hwnd = hChild,
+                            Bounds = new RECT { Left = x0, Top = y0, Right = x1, Bottom = y1 },
+                            TopZ = top.TopZ,
+                            Title = top.Title,
+                            Cls = "child",
+                            Depth = 1
+                        });
+                        return true;
+                    }, IntPtr.Zero);
+                } catch {}
+
+                children.Sort((a, b) => {
+                    long areaA = (long)(a.Bounds.Right - a.Bounds.Left) * (a.Bounds.Bottom - a.Bounds.Top);
+                    long areaB = (long)(b.Bounds.Right - b.Bounds.Left) * (b.Bounds.Bottom - b.Bounds.Top);
+                    return areaA.CompareTo(areaB);
+                });
+
+                foreach (var ch in children) {
+                    mergedHwnds.Add(ch);
+                    int cw = ch.Bounds.Right - ch.Bounds.Left;
+                    int chh = ch.Bounds.Bottom - ch.Bounds.Top;
+                    rectJsonList.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"z\":{0},\"depth\":1,\"x\":{1},\"y\":{2},\"w\":{3},\"h\":{4},\"title\":\"{5}\",\"cls\":\"child\"}}",
+                        top.TopZ, ch.Bounds.Left, ch.Bounds.Top, cw, chh, JsonEscape(top.Title)
+                    ));
+                }
+            }
+
+            mergedHwnds.Add(top);
+            if (top.Cls != "Progman" && top.Cls != "WorkerW") {
+                rectJsonList.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"z\":{0},\"depth\":0,\"x\":{1},\"y\":{2},\"w\":{3},\"h\":{4},\"title\":\"{5}\",\"cls\":\"{6}\"}}",
+                    top.TopZ, top.Bounds.Left, top.Bounds.Top, tw, th, JsonEscape(top.Title), JsonEscape(top.Cls)
+                ));
+                opaqueCovers.Add(top.Bounds);
+            }
+        }
+
+        s_lastHwnds = mergedHwnds;
+        double elapsedMs = (DateTime.UtcNow.Ticks - t0) / 10000.0;
+        return string.Format(
+            CultureInfo.InvariantCulture,
+            "{{\"ok\":true,\"elapsedMs\":{0:F1},\"windows\":[{1}]}}",
+            elapsedMs, string.Join(",", rectJsonList)
+        );
+    }
+
+    static string CaptureSnapshot(string outDir, uint ignorePid, bool fastOnly) {
+        Directory.CreateDirectory(outDir);
+        long t0 = DateTime.UtcNow.Ticks;
+
+        POINT cursor = new POINT();
+        bool cursorOk = false;
+        try { cursorOk = GetCursorPos(out cursor); } catch {}
+
+        var monJsonList = new List<string>();
+        var monitors = GetPhysicalMonitors();
+        IntPtr hdcScreen = GetDC(IntPtr.Zero);
+        try {
+            for (int i = 0; i < monitors.Count; i++) {
+                var m = monitors[i];
+                MonitorCaptureSlot slot = hdcScreen != IntPtr.Zero ? CaptureMonitorFast(i, m, outDir, hdcScreen) : null;
+                string bmpPath = slot != null ? slot.FilePath : "";
+                int totalBytes = slot != null ? slot.TotalBytes : 0;
+                monJsonList.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"index\":{0},\"device\":\"{1}\",\"x\":{2},\"y\":{3},\"w\":{4},\"h\":{5},\"primary\":{6},\"bmp\":\"{7}\",\"rawBytes\":{8},\"directMap\":{9}}}",
+                    i, JsonEscape(m.Device), m.X, m.Y, m.W, m.H, m.Primary ? "true" : "false",
+                    JsonEscape(bmpPath), totalBytes, (slot != null && slot.DirectMappedSection) ? "true" : "false"
+                ));
+            }
+        } finally {
+            if (hdcScreen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdcScreen);
+        }
+
+        List<string> topRectJsons;
+        var tops = CollectTopLevelWindows(ignorePid, out topRectJsons);
+        s_lastTopHwnds = tops;
+        s_lastHwnds = tops;
+
+        if (!fastOnly) {
+            // Full mode (--once or legacy capture): include child windows synchronously
+            BuildFullWindowsWithChildrenJson(ignorePid);
+        }
+
+        double elapsedMs = (DateTime.UtcNow.Ticks - t0) / 10000.0;
+        return string.Format(
+            CultureInfo.InvariantCulture,
+            "{{\"ok\":true,\"elapsedMs\":{0:F1},\"cursorOk\":{1},\"cursor\":{{\"x\":{2},\"y\":{3}}},\"monitors\":[{4}],\"windows\":[{5}]}}",
+            elapsedMs, cursorOk ? "true" : "false", cursor.X, cursor.Y, string.Join(",", monJsonList), string.Join(",", topRectJsons)
+        );
+    }
+
+    static string QueryAccessibleAt(int px, int py) {
+        try {
+            IntPtr targetHwnd = IntPtr.Zero;
+            RECT clipBounds = new RECT();
+            foreach (var item in s_lastHwnds) {
+                if (px >= item.Bounds.Left && px < item.Bounds.Right && py >= item.Bounds.Top && py < item.Bounds.Bottom) {
+                    targetHwnd = item.Hwnd;
+                    clipBounds = item.Bounds;
+                    break;
+                }
+            }
+            if (targetHwnd == IntPtr.Zero) return "{\"ok\":false}";
+
+            IAccessible acc;
+            if (AccessibleObjectFromWindow(targetHwnd, OBJID_CLIENT, ref IID_IAccessible, out acc) != 0 || acc == null) {
+                if (AccessibleObjectFromWindow(targetHwnd, OBJID_WINDOW, ref IID_IAccessible, out acc) != 0 || acc == null) {
+                    return "{\"ok\":false}";
+                }
+            }
+
+            IAccessible curAcc = acc;
+            object curChild = 0;
+            for (int depth = 0; depth < 8; depth++) {
+                object hit = null;
+                try { hit = curAcc.accHitTest(px, py); } catch { break; }
+                if (hit == null) break;
+                if (hit is IAccessible) {
+                    curAcc = (IAccessible)hit;
+                    curChild = 0;
+                } else if (hit is int) {
+                    int cid = (int)hit;
+                    curChild = cid;
+                    if (cid == 0) break;
+                    try {
+                        object disp = curAcc.get_accChild(cid);
+                        if (disp is IAccessible) {
+                            curAcc = (IAccessible)disp;
+                            curChild = 0;
+                            continue;
+                        }
+                    } catch {}
+                    break;
+                } else {
+                    break;
+                }
+            }
+
+            int ax, ay, aw, ah;
+            curAcc.accLocation(out ax, out ay, out aw, out ah, curChild);
+            int x0 = Math.Max(clipBounds.Left, ax);
+            int y0 = Math.Max(clipBounds.Top, ay);
+            int x1 = Math.Min(clipBounds.Right, ax + aw);
+            int y1 = Math.Min(clipBounds.Bottom, ay + ah);
+            int fw = x1 - x0;
+            int fh = y1 - y0;
+            if (fw >= 6 && fh >= 6) {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"ok\":true,\"x\":{0},\"y\":{1},\"w\":{2},\"h\":{3}}}",
+                    x0, y0, fw, fh
+                );
+            }
+        } catch {}
+        return "{\"ok\":false}";
+    }
+
+    static string DisableDwmTransitions(long hwndVal) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            int disable = 1;
+            int hr = DwmSetIntAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, 4);
+            return "{\"ok\":true,\"hr\":" + hr + "}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    // Strips Electron's WS_CAPTION/WS_THICKFRAME and sets pure WS_POPUP + WS_EX_TOOLWINDOW
+    // so Windows 11 udwm.dll NEVER plays 180ms Zoom/Fade open/close animations!
+    static string ApplyZeroAnimPopupStyle(long hwndVal, bool noRoundCorners) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            int style = GetWindowLong(hwnd, GWL_STYLE);
+            int newStyle = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
+            SetWindowLong(hwnd, GWL_STYLE, newStyle);
+
+            int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+            SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW);
+
+            int disable = 1;
+            DwmSetIntAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, 4);
+            if (noRoundCorners) {
+                int dontRound = DWMWCP_DONOTROUND;
+                DwmSetIntAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref dontRound, 4);
+                // Revoke OLE DropTarget on Snipper + child HWNDs so parked 1px corner never intercepts system file drag-and-drop!
+                try {
+                    RevokeDragDrop(hwnd);
+                    EnumChildWindows(hwnd, (hc, lp) => { try { RevokeDragDrop(hc); } catch {} return true; }, IntPtr.Zero);
+                } catch {}
+            }
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            return "{\"ok\":true}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    // Atomic single-VSync multi-monitor teleport + Snipaste native AttachThreadInput focus!
+    // Window is ALREADY WS_VISIBLE -> NEVER pass SWP_SHOWWINDOW so Windows 11 udwm.dll NEVER fires EVENT_OBJECT_SHOW animation!
+    static string AtomicShowSnippers(long focusHwndVal, string spec) {
+        try {
+            var entries = (spec ?? "").Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            IntPtr hdwp = BeginDeferWindowPos(entries.Length);
+            foreach (var item in entries) {
+                var f = item.Split(',');
+                if (f.Length < 5) continue;
+                IntPtr h = new IntPtr(long.Parse(f[0]));
+                int x = int.Parse(f[1]);
+                int y = int.Parse(f[2]);
+                int w = int.Parse(f[3]);
+                int hh = int.Parse(f[4]);
+
+                int ex = GetWindowLong(h, GWL_EXSTYLE);
+                if ((ex & WS_EX_NOACTIVATE) != 0) {
+                    SetWindowLong(h, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+                }
+
+                RECT cur;
+                bool sameSize = GetWindowRect(h, out cur) && (cur.Right - cur.Left == w) && (cur.Bottom - cur.Top == hh);
+                uint flags = SWP_NOACTIVATE | (sameSize ? SWP_NOSIZE : 0);
+
+                if (hdwp != IntPtr.Zero) {
+                    hdwp = DeferWindowPos(hdwp, h, HWND_TOPMOST, x, y, w, hh, flags);
+                } else {
+                    SetWindowPos(h, HWND_TOPMOST, x, y, w, hh, flags);
+                }
+            }
+            if (hdwp != IntPtr.Zero) EndDeferWindowPos(hdwp);
+
+            if (focusHwndVal != 0) {
+                IntPtr focusHwnd = new IntPtr(focusHwndVal);
+                IntPtr fg = GetForegroundWindow();
+                uint dstTid;
+                uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dstTid) : 0;
+                uint curTid = GetCurrentThreadId();
+                bool attached = false;
+                if (fgTid != 0 && fgTid != curTid) {
+                    attached = AttachThreadInput(curTid, fgTid, true);
+                }
+                SetForegroundWindow(focusHwnd);
+                SetFocus(focusHwnd);
+                if (attached) AttachThreadInput(curTid, fgTid, false);
+            }
+            return "{\"ok\":true}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    static void AtomicParkSnippersNoReply(string spec) {
+        try {
+            var entries = (spec ?? "").Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            IntPtr hdwp = BeginDeferWindowPos(entries.Length);
+            foreach (var item in entries) {
+                var f = item.Split(',');
+                if (f.Length < 5) continue;
+                IntPtr h = new IntPtr(long.Parse(f[0]));
+                int x = int.Parse(f[1]);
+                int y = int.Parse(f[2]);
+                int w = int.Parse(f[3]);
+                int hh = int.Parse(f[4]);
+
+                int ex = GetWindowLong(h, GWL_EXSTYLE);
+                SetWindowLong(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+
+                RECT cur;
+                bool sameSize = GetWindowRect(h, out cur) && (cur.Right - cur.Left == w) && (cur.Bottom - cur.Top == hh);
+                uint flags = SWP_NOZORDER | SWP_NOACTIVATE | (sameSize ? SWP_NOSIZE : 0);
+
+                if (hdwp != IntPtr.Zero) {
+                    hdwp = DeferWindowPos(hdwp, h, IntPtr.Zero, x, y, w, hh, flags);
+                } else {
+                    SetWindowPos(h, IntPtr.Zero, x, y, w, hh, flags);
+                }
+            }
+            if (hdwp != IntPtr.Zero) EndDeferWindowPos(hdwp);
+        } catch {}
+    }
+
+    static string FlushDwmSync() {
+        try {
+            DwmFlush();
+            return "{\"ok\":true}";
+        } catch {
+            return "{\"ok\":true}";
+        }
+    }
+
+    static string GetWindowPhysicalRectJson(long hwndVal) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            RECT r;
+            if (!GetWindowRect(hwnd, out r)) return "{\"ok\":false}";
+            RECT cr = new RECT();
+            GetClientRect(hwnd, out cr);
+            POINT co = new POINT();
+            ClientToScreen(hwnd, ref co);
+            POINT c = new POINT();
+            GetCursorPos(out c);
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"x\":{0},\"y\":{1},\"w\":{2},\"h\":{3},\"clientX\":{4},\"clientY\":{5},\"cw\":{6},\"ch\":{7},\"cx\":{8},\"cy\":{9}}}",
+                r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, co.X, co.Y, cr.Right - cr.Left, cr.Bottom - cr.Top, c.X, c.Y
+            );
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    static bool MoveWindowNoSize(long hwndVal, int physX, int physY) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            return SetWindowPos(hwnd, IntPtr.Zero, physX, physY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } catch {
+            return false;
+        }
+    }
+
+    static string SetWindowPhysicalBounds(long hwndVal, int x, int y, int w, int h) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            bool ok = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            RECT r;
+            if (GetWindowRect(hwnd, out r)) {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"ok\":{0},\"x\":{1},\"y\":{2},\"w\":{3},\"h\":{4}}}",
+                    ok ? "true" : "false", r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top
+                );
+            }
+            return ok ? "{\"ok\":true}" : "{\"ok\":false}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    static void SetTopmostBoundsNoReply(long hwndVal, int x, int y, int w, int h) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        } catch {}
+    }
+
+    static void BeginDragNoReply(long hwndVal) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            RECT r;
+            POINT c;
+            if (GetWindowRect(hwnd, out r) && GetCursorPos(out c)) {
+                s_dragHwnd = hwnd;
+                s_dragRect0 = r;
+                s_dragCursor0 = c;
+            }
+        } catch {}
+    }
+
+    static void StepDragNoReply(long hwndVal) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            if (s_dragHwnd != hwnd) return;
+            POINT cur;
+            if (!GetCursorPos(out cur)) return;
+            int nx = s_dragRect0.Left + (cur.X - s_dragCursor0.X);
+            int ny = s_dragRect0.Top + (cur.Y - s_dragCursor0.Y);
+            SetWindowPos(hwnd, IntPtr.Zero, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } catch {}
+    }
+
+    static void EndDragNoReply(long hwndVal) {
+        if (s_dragHwnd == new IntPtr(hwndVal)) {
+            s_dragHwnd = IntPtr.Zero;
+        }
+    }
+
+    const byte VK_SHIFT = 0x10;
+    const byte VK_CONTROL = 0x11;
+    const byte VK_MENU = 0x12;
+    const byte VK_LSHIFT = 0xA0;
+    const byte VK_RSHIFT = 0xA1;
+    const byte VK_LMENU = 0xA4;
+    const byte VK_RMENU = 0xA5;
+    const byte VK_C = 0x43;
+    const uint KEYEVENTF_KEYUP = 0x0002;
+
+    // Architecture-neutral AnyCPU Ctrl+C synthesizer for global Select-to-Search (works natively on both x64 and ARM64!)
+    static string SendCopyShortcutJson() {
+        try {
+            keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_LMENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_RMENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_LSHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_RSHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(15);
+
+            keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_C, 0, 0, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(15);
+            keybd_event(VK_C, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(60);
+            return "{\"ok\":true}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    [STAThread]
+    public static void Main(string[] args) {
+        EnablePerMonitorDpiV2();
+        try { Console.OutputEncoding = Encoding.UTF8; } catch {}
+
+        string defaultDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "data", "temp_snap");
+        try { defaultDir = Path.GetFullPath(defaultDir); } catch {}
+
+        if (args.Length >= 1 && args[0] == "--once") {
+            uint ignorePid = args.Length >= 2 ? uint.Parse(args[1]) : 0;
+            string dir = args.Length >= 3 && args[2].Length > 0 ? args[2] : defaultDir;
+            try {
+                Console.WriteLine(CaptureSnapshot(dir, ignorePid, false));
+            } catch (Exception ex) {
+                Console.WriteLine("{\"ok\":false,\"error\":\"" + JsonEscape(ex.GetType().Name + ": " + ex.Message) + "\"}");
+            }
+            foreach (var kv in s_slots) kv.Value.Dispose();
+            return;
+        }
+
+        string line;
+        while ((line = Console.ReadLine()) != null) {
+            line = line.Trim();
+            if (line == "quit") break;
+            if (line.StartsWith("fastcap|") || line.StartsWith("capture")) {
+                bool fastOnly = line.StartsWith("fastcap|");
+                var parts = line.Split('|');
+                uint ignorePid = parts.Length >= 2 ? uint.Parse(parts[1]) : 0;
+                string dir = parts.Length >= 3 && parts[2].Length > 0 ? parts[2] : defaultDir;
+                try {
+                    Console.WriteLine(CaptureSnapshot(dir, ignorePid, fastOnly));
+                } catch (Exception ex) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"" + JsonEscape(ex.GetType().Name + ": " + ex.Message) + "\"}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("winchildren|")) {
+                var parts = line.Split('|');
+                uint ignorePid = parts.Length >= 2 ? uint.Parse(parts[1]) : 0;
+                try {
+                    Console.WriteLine(BuildFullWindowsWithChildrenJson(ignorePid));
+                } catch (Exception ex) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("acc|")) {
+                var parts = line.Split('|');
+                int px = parts.Length >= 2 ? int.Parse(parts[1]) : 0;
+                int py = parts.Length >= 3 ? int.Parse(parts[2]) : 0;
+                Console.WriteLine(QueryAccessibleAt(px, py));
+                Console.Out.Flush();
+            } else if (line.StartsWith("notrans|")) {
+                var parts = line.Split('|');
+                long hwndVal = parts.Length >= 2 ? long.Parse(parts[1]) : 0;
+                Console.WriteLine(DisableDwmTransitions(hwndVal));
+                Console.Out.Flush();
+            } else if (line.StartsWith("rawpopup|")) {
+                var parts = line.Split('|');
+                long hwndVal = parts.Length >= 2 ? long.Parse(parts[1]) : 0;
+                bool noRound = parts.Length >= 3 && parts[2] == "1";
+                Console.WriteLine(ApplyZeroAnimPopupStyle(hwndVal, noRound));
+                Console.Out.Flush();
+            } else if (line.StartsWith("snipshow|")) {
+                var parts = line.Split('|');
+                long focusHwnd = parts.Length >= 2 ? long.Parse(parts[1]) : 0;
+                string spec = parts.Length >= 3 ? parts[2] : "";
+                Console.WriteLine(AtomicShowSnippers(focusHwnd, spec));
+                Console.Out.Flush();
+            } else if (line.StartsWith("snippark_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 2) AtomicParkSnippersNoReply(parts[1]);
+            } else if (line == "sendcopy") {
+                Console.WriteLine(SendCopyShortcutJson());
+                Console.Out.Flush();
+            } else if (line.StartsWith("dwmflush")) {
+                Console.WriteLine(FlushDwmSync());
+                Console.Out.Flush();
+            } else if (line.StartsWith("wrect|")) {
+                var parts = line.Split('|');
+                long hwndVal = parts.Length >= 2 ? long.Parse(parts[1]) : 0;
+                Console.WriteLine(GetWindowPhysicalRectJson(hwndVal));
+                Console.Out.Flush();
+            } else if (line.StartsWith("move|")) {
+                var parts = line.Split('|');
+                long hwndVal = parts.Length >= 2 ? long.Parse(parts[1]) : 0;
+                int px = parts.Length >= 3 ? int.Parse(parts[2]) : 0;
+                int py = parts.Length >= 4 ? int.Parse(parts[3]) : 0;
+                bool ok = MoveWindowNoSize(hwndVal, px, py);
+                Console.WriteLine(ok ? "{\"ok\":true}" : "{\"ok\":false}");
+                Console.Out.Flush();
+            } else if (line.StartsWith("setbounds|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 6) {
+                    Console.WriteLine(SetWindowPhysicalBounds(long.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]), int.Parse(parts[4]), int.Parse(parts[5])));
+                } else {
+                    Console.WriteLine("{\"ok\":false}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("settop_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 6) {
+                    SetTopmostBoundsNoReply(long.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]), int.Parse(parts[4]), int.Parse(parts[5]));
+                }
+            } else if (line.StartsWith("dragstart_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 2) BeginDragNoReply(long.Parse(parts[1]));
+            } else if (line.StartsWith("dragmove_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 2) StepDragNoReply(long.Parse(parts[1]));
+            } else if (line.StartsWith("dragend_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 2) EndDragNoReply(long.Parse(parts[1]));
+            }
+        }
+
+        foreach (var kv in s_slots) kv.Value.Dispose();
+    }
+}

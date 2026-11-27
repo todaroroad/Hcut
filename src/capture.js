@@ -1,0 +1,481 @@
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const { pathToFileURL } = require("url");
+const { spawn, execFile } = require("child_process");
+const electron = require("electron");
+const { LIB_DIR, SNAP_DIR } = require("./config");
+
+const NATIVE_SCREEN_EXE = path.join(LIB_DIR, "native_screen.exe");
+const COPY_EXE = path.join(LIB_DIR, "copy.exe");
+
+class NativeScreenDaemon {
+  constructor() {
+    this.proc = null;
+    this.buffer = "";
+    this.pending = [];
+  }
+
+  ensureStarted() {
+    if (this.proc && !this.proc.killed) return;
+    if (!fs.existsSync(NATIVE_SCREEN_EXE)) return;
+    try {
+      this.proc = spawn(NATIVE_SCREEN_EXE, [], {
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true
+      });
+      this.proc.stdout.setEncoding("utf8");
+      this.proc.stdout.on("data", (chunk) => {
+        this.buffer += chunk;
+        let idx;
+        while ((idx = this.buffer.indexOf("\n")) >= 0) {
+          const line = this.buffer.slice(0, idx).trim();
+          this.buffer = this.buffer.slice(idx + 1);
+          if (!line) continue;
+          const waiter = this.pending.shift();
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            try {
+              waiter.resolve(JSON.parse(line));
+            } catch (err) {
+              waiter.resolve({ ok: false, error: err.message });
+            }
+          }
+        }
+      });
+      this.proc.on("exit", () => {
+        this.proc = null;
+        while (this.pending.length) {
+          const w = this.pending.shift();
+          clearTimeout(w.timer);
+          w.resolve({ ok: false, error: "daemon exited" });
+        }
+      });
+    } catch {
+      this.proc = null;
+    }
+  }
+
+  sendCommand(cmdLine, timeoutMs = 2500) {
+    this.ensureStarted();
+    if (!this.proc) {
+      return Promise.resolve({ ok: false });
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const idx = this.pending.findIndex((p) => p.resolve === resolve);
+        if (idx >= 0) this.pending.splice(idx, 1);
+        resolve({ ok: false, error: "timeout" });
+      }, timeoutMs);
+      this.pending.push({ resolve, timer });
+      try {
+        this.proc.stdin.write(`${cmdLine}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.pop();
+        resolve({ ok: false, error: err.message });
+      }
+    });
+  }
+
+  capture(ignorePid = process.pid) {
+    return this.sendCommand(`capture|${ignorePid}|${SNAP_DIR}`, 2500);
+  }
+
+  captureFast(ignorePid = process.pid) {
+    return this.sendCommand(`fastcap|${ignorePid}|${SNAP_DIR}`, 2000);
+  }
+
+  captureWindowChildren(ignorePid = process.pid) {
+    return this.sendCommand(`winchildren|${ignorePid}`, 1500);
+  }
+
+  queryAccessible(px, py) {
+    return this.sendCommand(`acc|${Math.round(px)}|${Math.round(py)}`, 180);
+  }
+
+  setTopmostPhysicalBounds(browserWindow, physBounds) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal || !physBounds) return false;
+    return this.sendNoReply(
+      `settop_nr|${hwndVal}|${Math.round(physBounds.x)}|${Math.round(physBounds.y)}|${Math.round(physBounds.width)}|${Math.round(physBounds.height)}`
+    );
+  }
+
+  getHwndString(browserWindow) {
+    try {
+      if (!browserWindow || browserWindow.isDestroyed()) return null;
+      const buf = browserWindow.getNativeWindowHandle();
+      return buf.length >= 8 ? buf.readBigInt64LE(0).toString() : String(buf.readInt32LE(0));
+    } catch {
+      return null;
+    }
+  }
+
+  sendNoReply(cmdLine) {
+    this.ensureStarted();
+    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) return false;
+    try {
+      this.proc.stdin.write(`${cmdLine}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  disableWindowTransitions(browserWindow) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return Promise.resolve({ ok: false });
+    return this.sendCommand(`notrans|${hwndVal}`, 500);
+  }
+
+  applyZeroAnimPopupStyle(browserWindow, noRoundCorners = false) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return Promise.resolve({ ok: false });
+    return this.sendCommand(`rawpopup|${hwndVal}|${noRoundCorners ? "1" : "0"}`, 500);
+  }
+
+  atomicShowSnippers(focusWin, items) {
+    const focusHwnd = focusWin ? this.getHwndString(focusWin) || "0" : "0";
+    const spec = items
+      .map(({ win, physBounds }) => {
+        const h = this.getHwndString(win);
+        if (!h || !physBounds) return null;
+        // CRITICAL: height + 1 (1 transparent row below bottom edge) prevents Windows 11 DWM / NVIDIA DXGI
+        // from promoting/demoting Snipper into Fullscreen Independent Flip MPO mode (eliminates 1-frame black blink!)
+        return `${h},${Math.round(physBounds.x)},${Math.round(physBounds.y)},${Math.round(physBounds.width)},${Math.round(physBounds.height + 1)}`;
+      })
+      .filter(Boolean)
+      .join(";");
+    if (!spec) return Promise.resolve({ ok: false });
+    return this.sendCommand(`snipshow|${focusHwnd}|${spec}`, 500);
+  }
+
+  atomicParkSnippers(items) {
+    const spec = items
+      .map(({ win, physBounds }) => {
+        const h = this.getHwndString(win);
+        if (!h || !physBounds) return null;
+        // With CalculateNativeWinOcclusion disabled, off-screen parking at height + 300 keeps same-monitor DPI (px === physBounds.x),
+        // 0 pixels on screen, constant W x (H+1) for SWP_NOSIZE, AND full 144Hz/240Hz un-throttled rAF swapchain commits!
+        const px = Math.round(physBounds.x);
+        const py = Math.round(physBounds.y + physBounds.height + 300);
+        return `${h},${px},${py},${Math.round(physBounds.width)},${Math.round(physBounds.height + 1)}`;
+      })
+      .filter(Boolean)
+      .join(";");
+    if (!spec) return false;
+    return this.sendNoReply(`snippark_nr|${spec}`);
+  }
+
+  setWindowPhysicalBounds(browserWindow, physRect) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal || !physRect) return Promise.resolve({ ok: false });
+    const w = physRect.w ?? physRect.width;
+    const h = physRect.h ?? physRect.height;
+    return this.sendCommand(
+      `setbounds|${hwndVal}|${Math.round(physRect.x)}|${Math.round(physRect.y)}|${Math.round(w)}|${Math.round(h)}`,
+      400
+    );
+  }
+
+  dwmFlush() {
+    return this.sendCommand("dwmflush", 300);
+  }
+
+  sendCopyShortcut() {
+    return this.sendCommand("sendcopy", 900);
+  }
+
+  beginPinDrag(browserWindow) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return false;
+    return this.sendNoReply(`dragstart_nr|${hwndVal}`);
+  }
+
+  stepPinDrag(browserWindow) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return false;
+    return this.sendNoReply(`dragmove_nr|${hwndVal}`);
+  }
+
+  endPinDrag(browserWindow) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return false;
+    return this.sendNoReply(`dragend_nr|${hwndVal}`);
+  }
+
+  getWindowPhysicalRect(browserWindow) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return Promise.resolve({ ok: false });
+    return this.sendCommand(`wrect|${hwndVal}`, 400);
+  }
+
+  moveWindowPhysical(browserWindow, physX, physY) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return Promise.resolve({ ok: false });
+    return this.sendCommand(`move|${hwndVal}|${Math.round(physX)}|${Math.round(physY)}`, 400);
+  }
+
+  stop() {
+    if (this.proc && !this.proc.killed) {
+      try {
+        this.proc.stdin.write("quit\n");
+        this.proc.kill();
+      } catch {}
+    }
+    this.proc = null;
+  }
+}
+
+const screenDaemon = new NativeScreenDaemon();
+
+function projectPhysicalWindowsToDisplay(md, physWindows) {
+  const px0 = md.physBounds.x;
+  const py0 = md.physBounds.y;
+  const pw = Math.max(1, md.physBounds.width);
+  const ph = Math.max(1, md.physBounds.height);
+  const invSf = 1 / (md.scaleFactor || 1);
+
+  return (physWindows || [])
+    .map((w) => {
+      const ix0 = Math.max(px0, w.x);
+      const iy0 = Math.max(py0, w.y);
+      const ix1 = Math.min(px0 + pw, w.x + w.w);
+      const iy1 = Math.min(py0 + ph, w.y + w.h);
+      if (ix1 - ix0 < 8 || iy1 - iy0 < 8) return null;
+      return {
+        z: w.z,
+        depth: w.depth || 0,
+        // Preserve exact fractional CSS coordinates (NO Math.round!) so multiplying by scaleFactor recovers exact integer physical pixels!
+        x: (ix0 - px0) * invSf,
+        y: (iy0 - py0) * invSf,
+        w: (ix1 - ix0) * invSf,
+        h: (iy1 - iy0) * invSf,
+        physX: ix0 - px0,
+        physY: iy0 - py0,
+        physW: ix1 - ix0,
+        physH: iy1 - iy0,
+        title: w.title || "",
+        cls: w.cls || ""
+      };
+    })
+    .filter(Boolean);
+}
+
+/**
+ * Exact Per-Monitor DPI-Aware Display & Window Capture
+ * When fast=true (default for live F1 Snipper), uses zero-disk RAM-mapped DIBSection + top-level windows (< 10ms),
+ * while child controls are fetched asynchronously in the background right after screen freeze!
+ */
+async function captureAllDisplaysSnapshot({ fast = true } = {}) {
+  const displays = electron.screen.getAllDisplays();
+  const cursorDip = electron.screen.getCursorScreenPoint();
+  const raw = fast ? await screenDaemon.captureFast(process.pid) : await screenDaemon.capture(process.pid);
+  const physMonitors = Array.isArray(raw.monitors) ? raw.monitors : [];
+  const physWindows = Array.isArray(raw.windows) ? raw.windows : [];
+  const stamp = Date.now();
+
+  const usedMonitorIndices = new Set();
+  const mappedDisplays = displays.map((d, idx) => {
+    const sf = d.scaleFactor || 1;
+    let expectedPhys;
+    try {
+      expectedPhys = electron.screen.dipToScreenRect(null, d.bounds);
+    } catch {
+      expectedPhys = {
+        x: Math.round(d.bounds.x * sf),
+        y: Math.round(d.bounds.y * sf),
+        width: Math.round(d.bounds.width * sf),
+        height: Math.round(d.bounds.height * sf)
+      };
+    }
+
+    let bestMon = null;
+    let bestScore = Infinity;
+    for (const m of physMonitors) {
+      if (usedMonitorIndices.has(m.index)) continue;
+      const score =
+        Math.abs(m.x - expectedPhys.x) +
+        Math.abs(m.y - expectedPhys.y) +
+        Math.abs(m.w - expectedPhys.width) +
+        Math.abs(m.h - expectedPhys.height);
+      if (score < bestScore) {
+        bestScore = score;
+        bestMon = m;
+      }
+    }
+    if (!bestMon) bestMon = physMonitors.find((m) => !usedMonitorIndices.has(m.index)) || physMonitors[idx];
+    if (bestMon) usedMonitorIndices.add(bestMon.index);
+
+    const physBounds = bestMon
+      ? { x: bestMon.x, y: bestMon.y, width: bestMon.w, height: bestMon.h }
+      : { x: expectedPhys.x, y: expectedPhys.y, width: expectedPhys.width, height: expectedPhys.height };
+
+    let imageSrc = "";
+    let rawBmpPath = "";
+    let rawBmpBytes = 0;
+    if (bestMon && bestMon.bmp && fs.existsSync(bestMon.bmp)) {
+      rawBmpPath = bestMon.bmp;
+      rawBmpBytes = Number(bestMon.rawBytes) || 0;
+      imageSrc = `${pathToFileURL(bestMon.bmp).href}?t=${stamp}`;
+    }
+
+    return {
+      id: d.id,
+      index: idx,
+      bounds: d.bounds,
+      scaleFactor: sf,
+      physBounds,
+      rawBmpPath,
+      rawBmpBytes,
+      directMap: Boolean(bestMon && bestMon.directMap),
+      imageSrc
+    };
+  });
+
+  // Fallback to Electron desktopCapturer (WGC/DXGI) with bounded timeout if any monitor lacks GDI BMP
+  if (mappedDisplays.some((md) => !md.imageSrc)) {
+    try {
+      const maxW = Math.min(3840, Math.max(...mappedDisplays.map((m) => m.physBounds.width), 1920));
+      const maxH = Math.min(2160, Math.max(...mappedDisplays.map((m) => m.physBounds.height), 1080));
+      const sources = await Promise.race([
+        electron.desktopCapturer.getSources({
+          types: ["screen"],
+          thumbnailSize: { width: maxW, height: maxH }
+        }),
+        new Promise((r) => setTimeout(() => r([]), 1500))
+      ]);
+      for (let i = 0; i < mappedDisplays.length; i++) {
+        const md = mappedDisplays[i];
+        if (md.imageSrc) continue;
+        const byId = sources.find((s) => String(s.display_id) === String(md.id)) || sources[i];
+        if (byId && byId.thumbnail && !byId.thumbnail.isEmpty()) {
+          const pngBuf = byId.thumbnail.toPNG();
+          const outPng = path.join(SNAP_DIR, `capturer_${i}.png`);
+          fs.writeFileSync(outPng, pngBuf);
+          md.imageSrc = `${pathToFileURL(outPng).href}?t=${stamp}`;
+        }
+      }
+    } catch {}
+  }
+
+  for (const md of mappedDisplays) {
+    md.localWindows = projectPhysicalWindowsToDisplay(md, physWindows);
+  }
+
+  return {
+    elapsedMs: raw.elapsedMs || 0,
+    cursorDip,
+    cursorPhys: raw && raw.cursorOk && raw.cursor ? { x: raw.cursor.x, y: raw.cursor.y } : null,
+    displays: mappedDisplays
+  };
+}
+
+async function fetchAsyncChildWindowsForDisplays(mappedDisplays) {
+  const res = await screenDaemon.captureWindowChildren(process.pid);
+  if (!res || !res.ok || !Array.isArray(res.windows)) return null;
+  const byDisplayId = new Map();
+  for (const md of mappedDisplays) {
+    byDisplayId.set(md.id, projectPhysicalWindowsToDisplay(md, res.windows));
+  }
+  return { elapsedMs: res.elapsedMs || 0, byDisplayId };
+}
+
+async function readClipboardText() {
+  try {
+    return (await electron.clipboard.readText()) || "";
+  } catch {
+    return "";
+  }
+}
+
+async function writeClipboardText(text) {
+  try {
+    await electron.clipboard.writeText(String(text ?? ""));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeClipboardDataUrlPng(dataUrl) {
+  try {
+    const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(dataUrl || "");
+    if (!m) return false;
+    const buf = Buffer.from(m[1], "base64");
+    await electron.clipboard.write([
+      new electron.ClipboardItem({
+        "image/png": new Blob([buf], { type: "image/png" })
+      })
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readClipboardImageDataUrl() {
+  try {
+    const items = await electron.clipboard.read();
+    for (const item of items) {
+      const types = item.types || [];
+      const imgType = types.find((t) => t.startsWith("image/"));
+      if (imgType) {
+        const blob = await item.getType(imgType);
+        const ab = await blob.arrayBuffer();
+        const buf = Buffer.from(ab);
+        if (buf.length > 0) {
+          return `data:${imgType};base64,${buf.toString("base64")}`;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+async function captureGlobalSelectedText() {
+  const prevText = await readClipboardText();
+  let prevItems = null;
+  try {
+    prevItems = await electron.clipboard.read();
+  } catch {}
+
+  const sentinel = `__HCUT_SEL_${Date.now()}__`;
+  await writeClipboardText(sentinel);
+
+  const copyRes = await screenDaemon.sendCopyShortcut();
+  if ((!copyRes || !copyRes.ok) && fs.existsSync(COPY_EXE)) {
+    await new Promise((resolve) => {
+      execFile(COPY_EXE, [], { timeout: 1200, windowsHide: true }, () => resolve());
+    });
+    await new Promise((r) => setTimeout(r, 90));
+  }
+
+  const nowText = await readClipboardText();
+  const captured = nowText && nowText !== sentinel ? nowText.trim() : "";
+
+  try {
+    if (prevItems && prevItems.length > 0) {
+      await electron.clipboard.write(prevItems);
+    } else {
+      await writeClipboardText(prevText);
+    }
+  } catch {
+    await writeClipboardText(prevText);
+  }
+
+  return captured || prevText.trim();
+}
+
+module.exports = {
+  screenDaemon,
+  captureAllDisplaysSnapshot,
+  fetchAsyncChildWindowsForDisplays,
+  readClipboardText,
+  writeClipboardText,
+  writeClipboardDataUrlPng,
+  readClipboardImageDataUrl,
+  captureGlobalSelectedText
+};

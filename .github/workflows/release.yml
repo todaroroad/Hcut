@@ -1,0 +1,51 @@
+name: Build & Release Hcut (x86_64 & ARM64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies (with both x64 & arm64 ONNXRuntime prebuilts)
+        shell: pwsh
+        run: |
+          npm install --ignore-scripts
+          # Extract full multi-arch win32/x64 + win32/arm64 binaries from onnxruntime-node tarball
+          $tmp = New-Item -ItemType Directory -Force -Path "$RUNNER_TEMP\ort_pkg"
+          Push-Location $tmp
+          npm pack onnxruntime-node@1.27.0 --quiet
+          tar -xf onnxruntime-node-1.27.0.tgz
+          Copy-Item -Recurse -Force "$tmp\package\bin\napi-v6\win32\*" "$GITHUB_WORKSPACE\node_modules\onnxruntime-node\bin\napi-v6\win32\"
+          Pop-Location
+
+      - name: Build Windows x64 & ARM64 Installers and Portables
+        run: npm run dist:all
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hcut-Windows-x64-and-ARM64
+          path: release/*.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.exe
+          generate_release_notes: true
