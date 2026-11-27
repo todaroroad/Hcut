@@ -13,8 +13,8 @@
   "scripts": {
     "compile:native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compile-native.ps1",
     "start": "electron .",
-    "dist:x64": "npm run compile:native && electron-builder --win nsis portable --x64",
-    "dist:arm64": "npm run compile:native && electron-builder --win nsis portable --arm64",
+    "dist:x64": "npm run compile:native && electron-builder --win nsis portable --x64 --publish never",
+    "dist:arm64": "npm run compile:native && electron-builder --win nsis portable --arm64 --publish never",
     "dist:all": "npm run dist:x64 && npm run dist:arm64"
   },
   "dependencies": {
