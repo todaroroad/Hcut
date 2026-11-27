@@ -1,17 +1,27 @@
-name: Build & Release Hcut (x86_64 & ARM64)
+name: Cloud Build & Release Hcut (x64 & ARM64)
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "可选：填写版本号（如 v1.0.1）将自动创建/更新 GitHub Release；留空则仅云端打包生成 Actions 产物"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
-  build-windows:
+  build-matrix:
+    name: Build Windows (${{ matrix.arch }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,30 +32,54 @@ jobs:
           node-version: "22"
           cache: "npm"
 
-      - name: Install dependencies (with both x64 & arm64 ONNXRuntime prebuilts)
+      - name: Install dependencies & multi-arch ONNXRuntime prebuilts
         shell: pwsh
         run: |
           npm install --ignore-scripts
-          # Extract full multi-arch win32/x64 + win32/arm64 binaries from onnxruntime-node tarball
-          $tmp = New-Item -ItemType Directory -Force -Path "$RUNNER_TEMP\ort_pkg"
-          Push-Location $tmp
-          npm pack onnxruntime-node@1.27.0 --quiet
-          tar -xf onnxruntime-node-1.27.0.tgz
-          Copy-Item -Recurse -Force "$tmp\package\bin\napi-v6\win32\*" "$GITHUB_WORKSPACE\node_modules\onnxruntime-node\bin\napi-v6\win32\"
-          Pop-Location
+          $ortWin = "$env:GITHUB_WORKSPACE\node_modules\onnxruntime-node\bin\napi-v6\win32"
+          if (-not (Test-Path "$ortWin\${{ matrix.arch }}\onnxruntime_binding.node")) {
+            $tmp = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\ort_pkg"
+            Push-Location $tmp
+            npm pack onnxruntime-node@1.27.0 --quiet
+            tar -xf onnxruntime-node-1.27.0.tgz
+            New-Item -ItemType Directory -Force -Path $ortWin | Out-Null
+            Copy-Item -Recurse -Force "$tmp\package\bin\napi-v6\win32\*" $ortWin
+            Pop-Location
+          }
 
-      - name: Build Windows x64 & ARM64 Installers and Portables
-        run: npm run dist:all
+      - name: Package Windows ${{ matrix.arch }} (Setup + Portable .exe)
+        run: npm run dist:${{ matrix.arch }}
 
-      - name: Upload Build Artifacts
+      - name: Upload ${{ matrix.arch }} Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Hcut-Windows-x64-and-ARM64
-          path: release/*.exe
+          name: Hcut-win-${{ matrix.arch }}
+          path: release/Hcut-*-${{ matrix.arch }}-*.exe
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-matrix
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built .exe artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist_assets
+          sha256sum *.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release/*.exe
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          files: |
+            dist_assets/*.exe
+            dist_assets/SHA256SUMS.txt
           generate_release_notes: true
