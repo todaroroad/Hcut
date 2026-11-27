@@ -43,6 +43,23 @@
 
 ---
 
+## 云端自动打包与发版（GitHub Actions）
+
+无需在本地配置打包环境或下载双架构依赖，仓库已内置 **[Cloud Build & Release Hcut (x64 & ARM64)](.github/workflows/release.yml)** 云端并发构建流水线：
+
+1. **网页端一键触发（`workflow_dispatch`）**
+   - 打开仓库顶部 **Actions → Cloud Build & Release Hcut (x64 & ARM64) → Run workflow**；
+   - **仅云端打包验证**：`release_tag` 留空直接运行，云端将并发编译生成 `Hcut-win-x64` 与 `Hcut-win-arm64` 四个 `.exe` 供直接下载；
+   - **云端打包并直接发版**：在 `release_tag` 填入版本号（如 `v1.0.1`），云端编译完成后会自动计算 `SHA256SUMS.txt` 并创建/更新对应的 GitHub Release。
+2. **推送标签自动发版（`git tag`）**
+   ```powershell
+   git tag v1.0.1
+   git push origin main --tags
+   ```
+   推送任何 `v*` 标签后，GitHub 云端将自动并发完成 `x64` 与 `arm64` 的 `Setup.exe` + `Portable.exe` 打包并发布到 Releases。
+
+---
+
 ## 本地开发与构建
 
 ```powershell
@@ -52,8 +69,9 @@ npm install
 # 2. 启动开发环境
 npm start
 
-# 3. 同时构建 x86_64 与 ARM64 安装版 + 便携版 .exe（产物位于 release/）
-npm run dist:all
+# 3. 本地构建 x86_64 或 ARM64 安装版 + 便携版 .exe（产物位于 release/）
+npm run dist:x64
+npm run dist:arm64
 ```
 
 ## License
