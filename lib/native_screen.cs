@@ -838,7 +838,10 @@ class NativeScreen {
     [STAThread]
     public static void Main(string[] args) {
         EnablePerMonitorDpiV2();
-        try { Console.OutputEncoding = Encoding.UTF8; } catch {}
+        try {
+            Console.InputEncoding = Encoding.UTF8;
+            Console.OutputEncoding = Encoding.UTF8;
+        } catch {}
 
         string defaultDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "data", "temp_snap");
         try { defaultDir = Path.GetFullPath(defaultDir); } catch {}
