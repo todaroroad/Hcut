@@ -91,21 +91,21 @@ let msaaDebounceTimer = null;
 let uiRafId = 0;
 let annoRafId = 0;
 let lastAppliedCursor = "crosshair";
-let lastReportedWork = false;
+let currentLayerDepth = 1;
 let toastTimer = null;
 let idleMemoryTimer = null;
 
-// O(1) Offscreen Static Annotation Cache + Real GPU Gaussian Blur Caches + Multi-Layer Bake Stack
+// O(1) Offscreen Static Annotation Cache + Real GPU Gaussian Blur Caches + LIFO Nested Session Stack
 const committedAnnoCanvas = document.createElement("canvas");
 const committedAnnoCtx = committedAnnoCanvas.getContext("2d");
 let committedDirty = true;
 let blurCacheCanvas = null;
 let blurCacheRadius = 0;
 let blurMaskCanvas = null;
-let bakeUndoStack = [];
+let rendererSessionStack = [];
 
-function showSnipToast(msg, durationMs = 1150) {
-  if (!snipToast) return;
+function showSnipToast(msg, durationMs = 1350) {
+  if (!snipToast || !msg) return;
   snipToast.textContent = msg;
   snipToast.classList.remove("hidden");
   if (toastTimer) clearTimeout(toastTimer);
@@ -115,12 +115,15 @@ function showSnipToast(msg, durationMs = 1150) {
   }, durationMs);
 }
 
-function notifyWorkState() {
-  const hasWork = Boolean(phase === "locked" && sel);
-  if (hasWork !== lastReportedWork && sessionId) {
-    lastReportedWork = hasWork;
-    ipcRenderer.send("snipper-work-state", { sessionId, hasWork });
+function clearRendererSessionStack() {
+  for (const s of rendererSessionStack) {
+    if (s && s.bgSnapshot) {
+      s.bgSnapshot.width = 1;
+      s.bgSnapshot.height = 1;
+      s.bgSnapshot = null;
+    }
   }
+  rendererSessionStack = [];
 }
 
 function invalidateCommittedAnno() {
@@ -448,8 +451,8 @@ ipcRenderer.on("snipper-reset", () => {
   actions = [];
   redoStack = [];
   draftAction = null;
-  bakeUndoStack = [];
-  lastReportedWork = false;
+  clearRendererSessionStack();
+  currentLayerDepth = 1;
   hasCursor = false;
   latestAccRect = null;
   cachedBgData = null;
@@ -479,11 +482,15 @@ ipcRenderer.on("snipper-reset", () => {
     cachedBgData = null;
     blurCacheCanvas = null;
     blurMaskCanvas = null;
-    bakeUndoStack = [];
+    clearRendererSessionStack();
     committedAnnoCanvas.width = 1;
     committedAnnoCanvas.height = 1;
     committedDirty = true;
   }, 15000);
+});
+
+ipcRenderer.on("snipper-toast", (_e, { msg, durationMs }) => {
+  showSnipToast(msg, durationMs || 1350);
 });
 
 ipcRenderer.on("snipper-cursor-left-display", () => {
@@ -514,21 +521,283 @@ ipcRenderer.on("snipper-update-windows", (_e, payload) => {
   }
 });
 
+function collectVisibleUiSnapRects() {
+  const extras = [];
+  const pushRect = (r, title, cls) => {
+    if (!r || r.w < 10 || r.h < 10) return;
+    extras.push({
+      z: -2,
+      depth: 0,
+      x: Math.max(0, r.x),
+      y: Math.max(0, r.y),
+      w: Math.min(viewCssW, r.w),
+      h: Math.min(viewCssH, r.h),
+      title,
+      cls
+    });
+  };
+  for (const [el, label] of [
+    [paintbar, "截屏工具栏"],
+    [subbar, "画笔预设栏"],
+    [customColorPopover, "自定义调色盘"]
+  ]) {
+    if (el && !el.classList.contains("hidden")) {
+      const br = el.getBoundingClientRect();
+      if (br.width >= 10 && br.height >= 10) {
+        pushRect({ x: br.left, y: br.top, w: br.width, h: br.height }, label, "hcut-ui");
+      }
+    }
+  }
+  if (phase === "locked" && sel) {
+    pushRect({ x: sel.x, y: sel.y, w: sel.w, h: sel.h }, "上一层选区", "hcut-parent-sel");
+  }
+  return extras;
+}
+
+function pushCurrentSessionToStack() {
+  const bgSnapshot = document.createElement("canvas");
+  bgSnapshot.width = Math.max(1, bgCanvas.width);
+  bgSnapshot.height = Math.max(1, bgCanvas.height);
+  const sctx = bgSnapshot.getContext("2d");
+  sctx.imageSmoothingEnabled = false;
+  if (bgCanvas.width > 0 && bgCanvas.height > 0) {
+    sctx.drawImage(bgCanvas, 0, 0);
+  }
+
+  const textOpen = !textEditor.classList.contains("hidden");
+  rendererSessionStack.push({
+    sessionId,
+    sessionMode,
+    layerDepth: currentLayerDepth,
+    displayInfo,
+    localWindows: localWindows.slice(),
+    historyRects: historyRects.slice(),
+    historyIdx,
+    phase,
+    sel: sel ? { ...sel } : null,
+    hoverWin: hoverWin ? { ...hoverWin } : null,
+    candidateChain: candidateChain.slice(),
+    candidateDepthIdx,
+    manualDepthLocked,
+    manualDepthAnchor: { ...manualDepthAnchor },
+    actions: actions.map((a) => (a.points ? { ...a, points: a.points.map((p) => ({ ...p })) } : { ...a })),
+    redoStack: redoStack.map((a) => (a.points ? { ...a, points: a.points.map((p) => ({ ...p })) } : { ...a })),
+    counterSeq,
+    activeGroup,
+    shapeSubType,
+    shapeFilled,
+    shapeSemiAlpha,
+    arrowStyle,
+    polylineMode,
+    mosaicMode,
+    mosaicStrength,
+    textBold,
+    textItalic,
+    textOutline,
+    strokeColor,
+    groupWidths: { ...groupWidths },
+    groupPresetMode: { ...groupPresetMode },
+    useHexColor,
+    textEditorState: textOpen
+      ? {
+          value: textEditor.value,
+          left: textEditor.style.left,
+          top: textEditor.style.top,
+          pendingTextPos: pendingTextPos ? { ...pendingTextPos } : null
+        }
+      : null,
+    bgSnapshot
+  });
+}
+
+function syncSubbarVisualState() {
+  document.getElementById("btn-shape-alpha").classList.toggle("active", shapeSemiAlpha);
+  document.getElementById("btn-sub-rect").classList.toggle("active", shapeSubType === "rect");
+  document.getElementById("btn-sub-ellipse").classList.toggle("active", shapeSubType === "ellipse");
+  document.getElementById("svg-sub-rect").setAttribute("fill", shapeSubType === "rect" && shapeFilled ? "currentColor" : "none");
+  document.getElementById("svg-sub-ellipse").setAttribute("fill", shapeSubType === "ellipse" && shapeFilled ? "currentColor" : "none");
+  document.getElementById("btn-polyline-mode").classList.toggle("active", polylineMode);
+  document.getElementById("btn-mode-pixel").classList.toggle("active", mosaicMode === "pixel");
+  document.getElementById("btn-mode-blur").classList.toggle("active", mosaicMode === "blur");
+  document.getElementById("mosaic-slider").value = String(mosaicStrength);
+  document.getElementById("btn-txt-bold").classList.toggle("active", textBold);
+  document.getElementById("btn-txt-italic").classList.toggle("active", textItalic);
+  document.getElementById("btn-txt-outline").classList.toggle("active", textOutline);
+  const matchingOpt = document.querySelector(`.arrow-opt[data-astyle="${arrowStyle}"]`);
+  if (matchingOpt) {
+    document.getElementById("arrow-style-preview").innerHTML = matchingOpt.innerHTML;
+    document.querySelectorAll(".arrow-opt").forEach((o) => o.classList.toggle("active", o === matchingOpt));
+  }
+}
+
+ipcRenderer.on("snipper-pop-session", (_e, payload) => {
+  if (rendererSessionStack.length === 0) return;
+  const saved = rendererSessionStack.pop();
+
+  if (uiRafId) { cancelAnimationFrame(uiRafId); uiRafId = 0; }
+  if (annoRafId) { cancelAnimationFrame(annoRafId); annoRafId = 0; }
+  if (msaaDebounceTimer) { clearTimeout(msaaDebounceTimer); msaaDebounceTimer = null; }
+
+  sessionId = saved.sessionId;
+  sessionMode = saved.sessionMode;
+  currentLayerDepth = payload?.layerDepth || saved.layerDepth || 1;
+  displayInfo = saved.displayInfo || displayInfo;
+  localWindows = saved.localWindows || [];
+  historyRects = saved.historyRects || [];
+  historyIdx = saved.historyIdx;
+  phase = saved.phase;
+  sel = saved.sel;
+  hoverWin = saved.hoverWin;
+  candidateChain = saved.candidateChain || [];
+  candidateDepthIdx = saved.candidateDepthIdx || 0;
+  manualDepthLocked = Boolean(saved.manualDepthLocked);
+  manualDepthAnchor = saved.manualDepthAnchor || { x: -9999, y: -9999 };
+  actions = saved.actions || [];
+  redoStack = saved.redoStack || [];
+  draftAction = null;
+  dragMode = null;
+  origSel = null;
+  isPressingDetect = false;
+  pressedHoverRect = null;
+  counterSeq = saved.counterSeq || 1;
+  activeGroup = saved.activeGroup;
+  shapeSubType = saved.shapeSubType;
+  shapeFilled = saved.shapeFilled;
+  shapeSemiAlpha = saved.shapeSemiAlpha;
+  arrowStyle = saved.arrowStyle;
+  polylineMode = saved.polylineMode;
+  mosaicMode = saved.mosaicMode;
+  mosaicStrength = saved.mosaicStrength;
+  textBold = saved.textBold;
+  textItalic = saved.textItalic;
+  textOutline = saved.textOutline;
+  Object.assign(groupWidths, saved.groupWidths || {});
+  Object.assign(groupPresetMode, saved.groupPresetMode || {});
+  useHexColor = saved.useHexColor;
+
+  // Restore exact parent layer background pixels from GPU snapshot (never reading Layer 2's overwritten RAM BMP!)
+  hasDirectSlotPixels = false;
+  cachedBgData = null;
+  invalidateBlurCache();
+  invalidateCommittedAnno();
+
+  if (saved.bgSnapshot) {
+    bgCtx.save();
+    bgCtx.setTransform(1, 0, 0, 1, 0, 0);
+    bgCtx.imageSmoothingEnabled = false;
+    bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+    bgCtx.drawImage(saved.bgSnapshot, 0, 0, bgCanvas.width, bgCanvas.height);
+    bgCtx.restore();
+    saved.bgSnapshot.width = 1;
+    saved.bgSnapshot.height = 1;
+    saved.bgSnapshot = null;
+  }
+
+  setStrokeColor(saved.strokeColor || "#FF3B30");
+  syncSubbarVisualState();
+
+  if (saved.textEditorState) {
+    textEditor.value = saved.textEditorState.value;
+    textEditor.style.left = saved.textEditorState.left;
+    textEditor.style.top = saved.textEditorState.top;
+    textEditor.style.color = strokeColor;
+    textEditor.style.fontWeight = textBold ? "700" : "400";
+    textEditor.style.fontStyle = textItalic ? "italic" : "normal";
+    textEditor.style.fontSize = `${groupWidths.text}px`;
+    pendingTextPos = saved.textEditorState.pendingTextPos;
+    textEditor.classList.remove("hidden");
+  } else {
+    textEditor.value = "";
+    textEditor.classList.add("hidden");
+    pendingTextPos = null;
+  }
+
+  customColorPopover.classList.add("hidden");
+  imgSearchDropdown.classList.add("hidden");
+  arrowStyleList.classList.add("hidden");
+
+  updateToolButtons();
+  redrawAnnotations();
+  renderUi();
+
+  if (payload && payload.toastMsg) {
+    showSnipToast(payload.toastMsg, 1400);
+  }
+});
+
 ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   if (idleMemoryTimer) { clearTimeout(idleMemoryTimer); idleMemoryTimer = null; }
   document.body.classList.add("snip-active");
+
+  const isNestedPush = Boolean(payload.pushNested);
+  const parentUiSnapRects = isNestedPush ? collectVisibleUiSnapRects() : [];
+
+  // CRITICAL: When pushing a nested layer (Layer 2+), snapshot Layer N's GPU bgCanvas & complete live state
+  // BEFORE decoding Layer N+1's newly captured WYSIWYG BMP!
+  if (isNestedPush) {
+    pushCurrentSessionToStack();
+  } else {
+    clearRendererSessionStack();
+  }
+
+  const nextDisplay = payload.display;
+  const nextSf = nextDisplay.scaleFactor || 1;
+  const physW = nextDisplay.physBounds?.width || Math.round(nextDisplay.bounds.width * nextSf);
+  const physH = nextDisplay.physBounds?.height || Math.round(nextDisplay.bounds.height * nextSf);
+  const dpr = nextSf || window.devicePixelRatio || 1;
+  const exactCssW = physW / dpr;
+  const exactCssH = physH / dpr;
+
+  // 1. Decode WYSIWYG BMP into GPU ImageBitmap FIRST (while Layer N stays visibly intact on screen for zero flicker!)
+  let decodedSource = null;
+  let nextHasDirectSlot = false;
+  if (nextDisplay.rawBmpPath && nextDisplay.rawBmpBytes >= BMP_SLOT_PIXEL_OFFSET + physW * physH * 4) {
+    try {
+      const byteLen = nextDisplay.rawBmpBytes;
+      if (slotPath !== nextDisplay.rawBmpPath || slotFd < 0) {
+        if (slotFd >= 0) {
+          try { fs.closeSync(slotFd); } catch {}
+        }
+        slotFd = fs.openSync(nextDisplay.rawBmpPath, "r");
+        slotPath = nextDisplay.rawBmpPath;
+      }
+      if (!slotBuf || slotBuf.length < byteLen) {
+        slotBuf = Buffer.allocUnsafe(byteLen);
+      }
+      fs.readSync(slotFd, slotBuf, 0, byteLen, 0);
+      const bmpView = slotBuf.subarray(0, byteLen);
+      decodedSource = await createImageBitmap(new Blob([bmpView], { type: "image/bmp" }));
+      nextHasDirectSlot = true;
+    } catch {
+      decodedSource = null;
+    }
+  }
+
+  if (!decodedSource && nextDisplay.imageSrc) {
+    try {
+      const img = new Image();
+      img.src = nextDisplay.imageSrc;
+      await img.decode();
+      decodedSource = img;
+    } catch {
+      decodedSource = null;
+    }
+  }
+
+  // 2. Atomically switch active session state & paint bgCanvas + uiCanvas in ONE synchronous frame!
   sessionId = payload.sessionId;
   sessionMode = payload.mode || "normal";
-  displayInfo = payload.display;
+  currentLayerDepth = payload.layerDepth || (rendererSessionStack.length + 1);
+  displayInfo = nextDisplay;
   config = payload.config || {};
   applyTheme(payload.resolvedTheme || "light");
-  sf = displayInfo.scaleFactor || 1;
-  localWindows = Array.isArray(displayInfo.localWindows) ? displayInfo.localWindows : [];
+  sf = nextSf;
+  const rawWins = Array.isArray(displayInfo.localWindows) ? displayInfo.localWindows : [];
+  localWindows = isNestedPush ? [...parentUiSnapRects, ...rawWins] : rawWins;
   historyRects = Array.isArray(payload.historyRects) ? payload.historyRects : [];
   historyIdx = historyRects.length;
   useHexColor = Boolean(config.snip?.hexColorDefault);
 
-  // Restore saved 细/粗 presets per tool
   const savedPresets = config.snip?.toolPresets || {};
   for (const g of Object.keys(TOOL_WIDTH_PRESETS)) {
     applyToolPreset(g, savedPresets[g] === "thick" ? "thick" : "thin", false);
@@ -547,25 +816,20 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   actions = [];
   redoStack = [];
   draftAction = null;
-  bakeUndoStack = [];
-  lastReportedWork = false;
   counterSeq = 1;
   latestAccRect = null;
   cachedBgData = null;
-  hasDirectSlotPixels = false;
+  hasDirectSlotPixels = nextHasDirectSlot;
   invalidateCommittedAnno();
   invalidateBlurCache();
   candidateDepthIdx = 0;
+  textEditor.value = "";
+  textEditor.classList.add("hidden");
+  pendingTextPos = null;
   customColorPopover.classList.add("hidden");
   if (snipToast) snipToast.classList.add("hidden");
   updateToolButtons();
 
-  const physW = displayInfo.physBounds?.width || Math.round(displayInfo.bounds.width * sf);
-  const physH = displayInfo.physBounds?.height || Math.round(displayInfo.bounds.height * sf);
-  // Always use authoritative per-display scaleFactor (1.5 on Mon1, 1.875 on Mon2) — never transient window.devicePixelRatio!
-  const dpr = sf || window.devicePixelRatio || 1;
-  const exactCssW = physW / dpr;
-  const exactCssH = physH / dpr;
   viewCssW = exactCssW;
   viewCssH = exactCssH;
   physCanvasW = physW;
@@ -573,42 +837,6 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   scaleX = dpr;
   scaleY = dpr;
 
-  // 1. Decode image into GPU ImageBitmap FIRST before touching any canvas (zero split-frame composite!)
-  let decodedSource = null;
-  if (displayInfo.rawBmpPath && displayInfo.rawBmpBytes >= BMP_SLOT_PIXEL_OFFSET + physW * physH * 4) {
-    try {
-      const byteLen = displayInfo.rawBmpBytes;
-      if (slotPath !== displayInfo.rawBmpPath || slotFd < 0) {
-        if (slotFd >= 0) {
-          try { fs.closeSync(slotFd); } catch {}
-        }
-        slotFd = fs.openSync(displayInfo.rawBmpPath, "r");
-        slotPath = displayInfo.rawBmpPath;
-      }
-      if (!slotBuf || slotBuf.length < byteLen) {
-        slotBuf = Buffer.allocUnsafe(byteLen);
-      }
-      fs.readSync(slotFd, slotBuf, 0, byteLen, 0);
-      const bmpView = slotBuf.subarray(0, byteLen);
-      decodedSource = await createImageBitmap(new Blob([bmpView], { type: "image/bmp" }));
-      hasDirectSlotPixels = true;
-    } catch {
-      decodedSource = null;
-    }
-  }
-
-  if (!decodedSource && displayInfo.imageSrc) {
-    try {
-      const img = new Image();
-      img.src = displayInfo.imageSrc;
-      await img.decode();
-      decodedSource = img;
-    } catch {
-      decodedSource = null;
-    }
-  }
-
-  // 2. Synchronous single-turn atomic draw of BOTH bgCanvas AND uiCanvas!
   for (const c of [bgCanvas, annoCanvas, uiCanvas]) {
     if (c.width !== physW) c.width = physW;
     if (c.height !== physH) c.height = physH;
@@ -636,10 +864,12 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   }
 
   renderUi();
+  if (isNestedPush && payload.cursorLocal) {
+    showSnipToast(`第 ${currentLayerDepth} 层截屏 · 退出后保留第 ${currentLayerDepth - 1} 层`, 1600);
+  }
   // Force synchronous Skia GPU command-buffer flush before frame commit
   try { uiCtx.getImageData(0, 0, 1, 1); } catch {}
 
-  // Wait 1 rAF (with 24ms safety cap) after synchronous Skia GPU flush so DirectComposition commits Frame 0 in ~8-16ms instead of stalling 80ms!
   let committed = false;
   const finishCommit = () => {
     if (committed) return;
@@ -677,84 +907,6 @@ ipcRenderer.on("snipper-clear-other-selection", () => {
   magnifier.classList.add("hidden");
   redrawAnnotations();
   renderUi();
-});
-
-// Continuous layered screenshot: bake drawn annotations cleanly onto bgCanvas and continue cropping/annotating on top!
-function continueCaptureFromCurrent() {
-  commitTextEditor();
-  if (!sel && actions.length === 0) return false;
-
-  const bakedSel = sel ? snapRectToPhys(sel) : null;
-  if (bakedSel && actions.length > 0) {
-    // Save pre-bake backup for Ctrl+Z undo across bake boundary (capped at 4 layers)
-    const backup = document.createElement("canvas");
-    backup.width = bgCanvas.width;
-    backup.height = bgCanvas.height;
-    backup.getContext("2d").drawImage(bgCanvas, 0, 0);
-    bakeUndoStack.push({
-      canvas: backup,
-      sel: { ...bakedSel },
-      actions: actions.slice(),
-      counterSeq
-    });
-    if (bakeUndoStack.length > 4) bakeUndoStack.shift();
-
-    // Ensure annoCanvas is completely fresh & bake ONLY the selection interior cleanly into bgCanvas
-    draftAction = null;
-    committedDirty = true;
-    redrawAnnotations();
-    bgCtx.save();
-    bgCtx.setTransform(1, 0, 0, 1, 0, 0);
-    bgCtx.imageSmoothingEnabled = false;
-    bgCtx.drawImage(
-      annoCanvas,
-      bakedSel.physX0, bakedSel.physY0, bakedSel.physW, bakedSel.physH,
-      bakedSel.physX0, bakedSel.physY0, bakedSel.physW, bakedSel.physH
-    );
-    bgCtx.restore();
-
-    // Invalidate stale RAM BMP & blur cache so magnifier/mosaic read the freshly baked annotated pixels!
-    hasDirectSlotPixels = false;
-    cachedBgData = null;
-    invalidateBlurCache();
-  }
-
-  // Keep the baked rect as a high-priority snap candidate so user can either re-click it or drag any sub/wider region!
-  if (bakedSel) {
-    localWindows = [
-      { z: -1, depth: 0, x: bakedSel.x, y: bakedSel.y, w: bakedSel.w, h: bakedSel.h, title: "已标注区域", cls: "hcut-baked" },
-      ...localWindows.filter((w) => !rectsMatchWithin1Px(w, bakedSel))
-    ];
-  }
-
-  sel = null;
-  actions = [];
-  redoStack = [];
-  draftAction = null;
-  dragMode = null;
-  origSel = null;
-  isPressingDetect = false;
-  pressedHoverRect = null;
-  manualDepthLocked = false;
-  activeGroup = null;
-  phase = "detecting";
-  invalidateCommittedAnno();
-  updateToolButtons();
-  notifyWorkState();
-  redrawAnnotations();
-  if (hasCursor) {
-    rebuildCandidateChain(mousePos.x, mousePos.y);
-  }
-  renderUi();
-  showSnipToast(bakedSel && bakeUndoStack.length > 0 ? "已保留标注，可继续框选截取" : "已重置选区，可继续框选截取", 1400);
-  return true;
-}
-
-ipcRenderer.on("snipper-continue-capture", (_e, payload) => {
-  if (!payload || payload.sessionId !== sessionId) return;
-  if (phase === "locked" && sel) {
-    continueCaptureFromCurrent();
-  }
 });
 
 function drawFallbackDesktop(w, h) {
@@ -1321,7 +1473,7 @@ function redrawAnnotations() {
   annoCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   annoCtx.clearRect(0, 0, W + 2, H + 2);
   if (!sel) {
-    document.getElementById("btn-undo").disabled = actions.length === 0 && bakeUndoStack.length === 0;
+    document.getElementById("btn-undo").disabled = actions.length === 0;
     document.getElementById("btn-redo").disabled = redoStack.length === 0;
     return;
   }
@@ -1346,7 +1498,7 @@ function redrawAnnotations() {
     annoCtx.restore();
   }
 
-  document.getElementById("btn-undo").disabled = actions.length === 0 && bakeUndoStack.length === 0;
+  document.getElementById("btn-undo").disabled = actions.length === 0;
   document.getElementById("btn-redo").disabled = redoStack.length === 0;
 }
 
@@ -1708,7 +1860,6 @@ window.addEventListener("pointerdown", (e) => {
       invalidateCommittedAnno();
       updateToolButtons();
       phase = "detecting";
-      notifyWorkState();
       rebuildCandidateChain(mx, my);
       redrawAnnotations();
       renderUi();
@@ -1843,7 +1994,6 @@ window.addEventListener("pointerdown", (e) => {
         isPressingDetect = false;
         pressedHoverRect = null;
         phase = "selecting";
-        notifyWorkState();
         dragMode = "new";
         dragStart = { x: Math.round(mx * scaleX) / scaleX, y: Math.round(my * scaleY) / scaleY };
         sel = snapRectToPhys({ x: dragStart.x, y: dragStart.y, w: 1 / scaleX, h: 1 / scaleY });
@@ -2027,7 +2177,6 @@ window.addEventListener("pointerup", (e) => {
     pressedHoverRect = null;
     phase = "locked";
     dragMode = null;
-    notifyWorkState();
     renderUi();
     if (sessionMode === "instant-ocr" && sel && sel.physW >= 12 && sel.physH >= 12) {
       finishWithAction("ocr");
@@ -2045,7 +2194,6 @@ window.addEventListener("pointerup", (e) => {
     dragMode = null;
     pressedHoverRect = null;
     if (sel) sel = snapRectToPhys(sel);
-    notifyWorkState();
     renderUi();
     if (sessionMode === "instant-ocr" && sel && sel.physW >= 12 && sel.physH >= 12) {
       finishWithAction("ocr");
@@ -2217,7 +2365,6 @@ document.getElementById("btn-txt-outline").addEventListener("click", (e) => {
 
 document.getElementById("btn-undo").addEventListener("click", () => undoAnnotation());
 document.getElementById("btn-redo").addEventListener("click", () => redoAnnotation());
-document.getElementById("btn-continue-snip").addEventListener("click", () => continueCaptureFromCurrent());
 document.getElementById("btn-ocr").addEventListener("click", () => finishWithAction("ocr"));
 document.getElementById("btn-pin-ocr").addEventListener("click", () => finishWithAction("pin-ocr"));
 document.getElementById("btn-ocr-search").addEventListener("click", () => finishWithAction("ocr-search"));
@@ -2239,33 +2386,10 @@ document.getElementById("btn-save").addEventListener("click", () => finishWithAc
 document.getElementById("btn-copy").addEventListener("click", () => finishWithAction("copy"));
 
 function undoAnnotation() {
-  if (actions.length > 0) {
-    redoStack.push(actions.pop());
-    invalidateCommittedAnno();
-    redrawAnnotations();
-    return;
-  }
-  if (bakeUndoStack.length > 0) {
-    const snap = bakeUndoStack.pop();
-    bgCtx.save();
-    bgCtx.setTransform(1, 0, 0, 1, 0, 0);
-    bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
-    bgCtx.drawImage(snap.canvas, 0, 0);
-    bgCtx.restore();
-    hasDirectSlotPixels = false;
-    cachedBgData = null;
-    invalidateBlurCache();
-    sel = snap.sel;
-    actions = snap.actions;
-    counterSeq = snap.counterSeq;
-    redoStack = [];
-    phase = "locked";
-    invalidateCommittedAnno();
-    notifyWorkState();
-    redrawAnnotations();
-    renderUi();
-    showSnipToast("已撤销至上一层标注", 1000);
-  }
+  if (actions.length === 0) return;
+  redoStack.push(actions.pop());
+  invalidateCommittedAnno();
+  redrawAnnotations();
 }
 
 function redoAnnotation() {
@@ -2329,7 +2453,7 @@ window.addEventListener("keydown", (e) => {
   if (!textEditor.classList.contains("hidden") || document.activeElement === cpHexInput) return;
 
   if (e.key === "Escape") {
-    ipcRenderer.send("snipper-cancel");
+    ipcRenderer.send("snipper-cancel", { forceCloseAll: Boolean(e.shiftKey) });
     return;
   }
 
@@ -2371,7 +2495,6 @@ window.addEventListener("keydown", (e) => {
     isPressingDetect = false;
     sel = snapRectToPhys({ x: 0, y: 0, w: viewCssW, h: viewCssH });
     phase = "locked";
-    notifyWorkState();
     renderUi();
     return;
   }
@@ -2405,7 +2528,6 @@ window.addEventListener("keydown", (e) => {
     else historyIdx = Math.min(historyRects.length - 1, historyIdx + 1);
     sel = clampRectToScreen(historyRects[historyIdx]);
     phase = "locked";
-    notifyWorkState();
     renderUi();
     return;
   }

@@ -3,6 +3,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { pathToFileURL } = require("url");
 const http = require("http");
 const { execFileSync } = require("child_process");
 const electron = require("electron");
@@ -50,11 +51,13 @@ let studioWin = null;
 let prefsWin = null;
 let isQuitting = false;
 
-// Resident Singleton Snipper Pool
+// Resident Singleton Snipper Pool + LIFO Nested Session Stack
 const residentSnippers = new Map();
+const MAX_SNIP_STACK_DEPTH = 4;
+const snipperSessionStack = []; // [{ sessionId, mode, cursorDisplayId }]
 let snipperActive = false;
 let snipperStarting = false;
-let snipperHasWork = false;
+let snipperSuspendedForStudio = false;
 let snipperHideTimer = null;
 let delayedSnipTimer = null;
 let restoreStudioOnCancel = false;
@@ -354,6 +357,12 @@ function createStudioWindow() {
       e.preventDefault();
       detachAllSearchViews();
       studioWin.hide();
+      if (snipperSuspendedForStudio && snipperActive) {
+        snipperSuspendedForStudio = false;
+        setTimeout(() => {
+          resumeSuspendedSnippers(`已返回第 ${snipperSessionStack.length + 1} 层截屏`);
+        }, 45);
+      }
     }
   });
 
@@ -669,33 +678,236 @@ async function prewarmResidentSnipperPool() {
   }
 }
 
+function suspendSnippersForExternalUi() {
+  const parkItems = [];
+  for (const entry of residentSnippers.values()) {
+    if (entry.win && !entry.win.isDestroyed()) {
+      try { entry.win.setIgnoreMouseEvents(true); } catch {}
+      if (entry.lastPhysBounds) {
+        parkItems.push({ win: entry.win, physBounds: entry.lastPhysBounds });
+      }
+    }
+  }
+  if (parkItems.length > 0) {
+    screenDaemon.atomicParkSnippers(parkItems);
+  }
+}
+
+async function resumeSuspendedSnippers(toastMsg = "") {
+  if (!snipperActive) return;
+  const items = [];
+  let focusWin = null;
+  for (const [dispId, entry] of residentSnippers.entries()) {
+    if (entry.win && !entry.win.isDestroyed() && entry.lastPhysBounds) {
+      try { entry.win.setIgnoreMouseEvents(false); } catch {}
+      items.push({ win: entry.win, physBounds: entry.lastPhysBounds });
+      if (dispId === activeCursorDisplayId || !focusWin) focusWin = entry.win;
+      if (toastMsg) {
+        entry.win.webContents.send("snipper-toast", { msg: toastMsg, durationMs: 1300 });
+      }
+    }
+  }
+  if (items.length === 0) return;
+  await screenDaemon.atomicShowSnippers(focusWin, items);
+  const allWins = items.map((x) => x.win);
+  try { app.focus({ steal: true }); } catch {}
+  if (focusWin && !focusWin.isDestroyed()) {
+    try {
+      focusWin.setAlwaysOnTop(true, "screen-saver", 1);
+      focusWin.focus();
+      focusWin.moveTop();
+    } catch {}
+  }
+  screenDaemon.reassertTopmostSnippers(allWins);
+}
+
+async function popNestedSnipSession({ toastMsg = "", resumeFromPark = false, keepParked = false } = {}) {
+  if (snipperSessionStack.length === 0) return false;
+  const prev = snipperSessionStack.pop();
+  activeSessionId = prev.sessionId;
+  activeSessionMode = prev.mode;
+  activeCursorDisplayId = prev.cursorDisplayId;
+  const restoredDepth = snipperSessionStack.length + 1;
+
+  for (const { win } of residentSnippers.values()) {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send("snipper-pop-session", {
+        expectedSessionId: prev.sessionId,
+        layerDepth: restoredDepth,
+        toastMsg
+      });
+    }
+  }
+
+  if (keepParked) {
+    return true;
+  }
+  if (resumeFromPark) {
+    await resumeSuspendedSnippers("");
+  } else {
+    const allWins = [];
+    let focusWin = null;
+    for (const [dispId, entry] of residentSnippers.entries()) {
+      if (entry.win && !entry.win.isDestroyed()) {
+        allWins.push(entry.win);
+        if (dispId === activeCursorDisplayId || !focusWin) focusWin = entry.win;
+      }
+    }
+    try { app.focus({ steal: true }); } catch {}
+    if (focusWin && !focusWin.isDestroyed()) {
+      try {
+        focusWin.setAlwaysOnTop(true, "screen-saver", 1);
+        focusWin.focus();
+        focusWin.moveTop();
+      } catch {}
+    }
+    screenDaemon.reassertTopmostSnippers(allWins);
+  }
+  return true;
+}
+
+function writeBgraToBmp64(filePath, w, h, bgraBuf) {
+  const pixelBytes = w * h * 4;
+  const totalBytes = 64 + pixelBytes;
+  const hdr = Buffer.alloc(64);
+  hdr.write("BM", 0, "ascii");
+  hdr.writeUInt32LE(totalBytes, 2);
+  hdr.writeUInt32LE(64, 10);
+  hdr.writeUInt32LE(40, 14);
+  hdr.writeInt32LE(w, 18);
+  hdr.writeInt32LE(-h, 22);
+  hdr.writeUInt16LE(1, 26);
+  hdr.writeUInt16LE(32, 28);
+  hdr.writeUInt32LE(0, 30);
+  hdr.writeUInt32LE(pixelBytes, 34);
+  hdr.writeInt32LE(3780, 38);
+  hdr.writeInt32LE(3780, 42);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const fd = fs.openSync(filePath, "w");
+  try {
+    fs.writeSync(fd, hdr, 0, 64, 0);
+    fs.writeSync(fd, bgraBuf, 0, pixelBytes, 64);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return totalBytes;
+}
+
+async function captureAllResidentSnipperPages() {
+  const map = new Map();
+  const tasks = [];
+  for (const [dispId, entry] of residentSnippers.entries()) {
+    if (!entry || !entry.win || entry.win.isDestroyed()) continue;
+    tasks.push(
+      entry.win.webContents
+        .capturePage()
+        .then((img) => {
+          if (img && !img.isEmpty()) map.set(dispId, img);
+        })
+        .catch(() => {})
+    );
+  }
+  await Promise.all(tasks);
+  return map;
+}
+
+function applyNestedSnipperPagesToDisplays(displays, pagesMap, layerDepth) {
+  fs.mkdirSync(SNAP_DIR, { recursive: true });
+  displays.forEach((disp, idx) => {
+    const img = pagesMap.get(disp.id);
+    if (!img || img.isEmpty()) return;
+    const sf = disp.scaleFactor || 1;
+    const physW = disp.physBounds?.width || Math.round(disp.bounds.width * sf);
+    const physH = disp.physBounds?.height || Math.round(disp.bounds.height * sf);
+    try {
+      const sfs = typeof img.getScaleFactors === "function" ? img.getScaleFactors() : [];
+      const capSf = sfs.length > 0 ? Math.max(...sfs) : sf;
+      const bitmap = capSf !== 1 ? img.toBitmap({ scaleFactor: capSf }) : img.toBitmap();
+      const totalPixels = Math.floor(bitmap.length / 4);
+      const dipSz = img.getSize();
+
+      const candWidths = [
+        physW,
+        Math.round(dipSz.width * capSf),
+        Math.floor(dipSz.width * capSf),
+        Math.ceil(dipSz.width * capSf),
+        dipSz.width
+      ].filter((w, i, arr) => w > 0 && arr.indexOf(w) === i);
+
+      let bmW = 0;
+      let bmH = 0;
+      for (const cw of candWidths) {
+        if (totalPixels % cw === 0) {
+          const ch = totalPixels / cw;
+          if (ch >= Math.min(physH, dipSz.height) - 2 && ch <= Math.max(physH, Math.ceil(dipSz.height * capSf)) + 4) {
+            bmW = cw;
+            bmH = ch;
+            break;
+          }
+        }
+      }
+
+      if (bmW > 0 && bmH > 0) {
+        const outW = Math.min(bmW, physW);
+        const outH = Math.min(bmH, physH);
+        const bmpPath = path.join(SNAP_DIR, `nested_mon_${idx}_L${layerDepth}.bmp`);
+        let finalBuf = bitmap;
+        if (outW !== bmW) {
+          finalBuf = Buffer.allocUnsafe(outW * outH * 4);
+          const srcStride = bmW * 4;
+          const dstStride = outW * 4;
+          for (let y = 0; y < outH; y++) {
+            bitmap.copy(finalBuf, y * dstStride, y * srcStride, y * srcStride + dstStride);
+          }
+        }
+        const totalBytes = writeBgraToBmp64(bmpPath, outW, outH, finalBuf);
+        if (outW === physW && outH === physH) {
+          disp.rawBmpPath = bmpPath;
+          disp.rawBmpBytes = totalBytes;
+          disp.imageSrc = null;
+        } else {
+          disp.rawBmpPath = null;
+          disp.rawBmpBytes = 0;
+          disp.imageSrc = `${pathToFileURL(bmpPath).href}?t=${Date.now()}`;
+        }
+        return;
+      }
+
+      // Ultimate fallback if bitmap stride couldn't be determined
+      const pngPath = path.join(SNAP_DIR, `nested_mon_${idx}_L${layerDepth}.png`);
+      fs.writeFileSync(pngPath, img.toPNG());
+      disp.rawBmpPath = null;
+      disp.rawBmpBytes = 0;
+      disp.imageSrc = `${pathToFileURL(pngPath).href}?t=${Date.now()}`;
+    } catch {}
+  });
+}
+
 async function startSnipSession(mode = "normal") {
   if (snipperStarting) return { ok: false, busy: true };
   if (delayedSnipTimer) {
     clearTimeout(delayedSnipTimer);
     delayedSnipTimer = null;
   }
-  if (snipperActive) {
-    // If the user has already locked a selection or drawn annotations, pressing F1 / clicking Capture again
-    // bakes their drawn annotations cleanly onto the base layer and lets them continue cropping/annotating on top!
-    if (snipperHasWork) {
-      let continued = false;
-      for (const { win } of residentSnippers.values()) {
-        if (win && !win.isDestroyed()) {
-          win.webContents.send("snipper-continue-capture", { sessionId: activeSessionId, mode });
-          continued = true;
-        }
-      }
-      if (continued) {
-        snipperHasWork = false;
-        return { ok: true, continuedFromAnnotations: true };
+  const wasSuspendedForStudio = snipperSuspendedForStudio;
+
+  // F1 / Tray / Re-launch ALWAYS pushes a new WYSIWYG nested screenshot layer on top of any active layer!
+  // Esc / Right-Click / Finish pops one layer at a time so prior screenshot layers remain intact.
+  const isNestedPush = snipperActive;
+  if (isNestedPush && snipperSessionStack.length + 1 >= MAX_SNIP_STACK_DEPTH) {
+    for (const { win } of residentSnippers.values()) {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send("snipper-toast", {
+          msg: `已达最大嵌套层数 (${MAX_SNIP_STACK_DEPTH} 层)，按 Esc 逐层退出`,
+          durationMs: 1400
+        });
       }
     }
-    hideSnipperSession();
-    return { ok: true, toggledOff: true };
+    return { ok: false, maxDepthReached: true, layerDepth: snipperSessionStack.length + 1 };
   }
+  snipperSuspendedForStudio = false;
 
-  if (snipperHideTimer) {
+  if (!isNestedPush && snipperHideTimer) {
     clearTimeout(snipperHideTimer);
     snipperHideTimer = null;
     const quickPark = [];
@@ -710,10 +922,32 @@ async function startSnipSession(mode = "normal") {
   snipperStarting = true;
   const tStart = performance.now();
   try {
-    // 1. Sub-10ms RAM-mapped BitBlt + top-level window rects while Snipper is parked off-screen!
-    const snapshot = await captureAllDisplaysSnapshot({ fast: true });
+    // 1. Capture live screen BEFORE touching any window:
+    //    - Layer 1 (or when suspended for Studio): RAM-mapped GDI BitBlt (SRCCOPY|CAPTUREBLT) captures desktop + Start Menu / Context Menu / Taskbar.
+    //    - Layer 2+ (live nested push over visible Snipper): Chromium Viz capturePage() captures 100% WYSIWYG DirectComposition Layer N
+    //      (bgCanvas + annotations + dark mask + blue border + PaintBar + SubBar + Magnifier) at exact 1:1 physical pixels!
+    const nextLayerDepth = isNestedPush ? snipperSessionStack.length + 2 : 1;
+    const nestedCapturePromise = isNestedPush && !wasSuspendedForStudio
+      ? captureAllResidentSnipperPages()
+      : Promise.resolve(null);
+    const [snapshot, nestedPagesMap] = await Promise.all([
+      captureAllDisplaysSnapshot({ fast: true }),
+      nestedCapturePromise
+    ]);
+    if (nestedPagesMap && nestedPagesMap.size > 0) {
+      applyNestedSnipperPagesToDisplays(snapshot.displays, nestedPagesMap, nextLayerDepth);
+    }
     const captureMs = Math.round(performance.now() - tStart);
-    const sessionId = `snip_${Date.now()}`;
+
+    if (isNestedPush) {
+      snipperSessionStack.push({
+        sessionId: activeSessionId,
+        mode: activeSessionMode,
+        cursorDisplayId: activeCursorDisplayId
+      });
+    }
+    const layerDepth = snipperSessionStack.length + 1;
+    const sessionId = `snip_${Date.now()}_L${layerDepth}`;
     activeSessionId = sessionId;
     activeSessionMode = mode;
 
@@ -789,7 +1023,7 @@ async function startSnipSession(mode = "normal") {
     }
     activeCursorDisplayId = cursorEntry ? cursorEntry.disp.id : null;
 
-    // 2. Pre-render screenshot + subtle mask + blue selection box while parked off-screen
+    // 2. Render frame (Layer 1 while parked off-screen; Layer 2+ saves Layer N state onto rendererSessionStack atomically!)
     let timedOutCount = 0;
     const resolvedTheme = getResolvedTheme();
     const commitPromises = entries.map(({ disp, entry }) => {
@@ -806,7 +1040,7 @@ async function startSnipSession(mode = "normal") {
           timedOutCount++;
           pendingFrameCommits.delete(key);
           resolve();
-        }, 120);
+        }, 160);
         pendingFrameCommits.set(key, () => {
           clearTimeout(safetyTimer);
           pendingFrameCommits.delete(key);
@@ -816,6 +1050,8 @@ async function startSnipSession(mode = "normal") {
         win.webContents.send("snipper-prepare", {
           sessionId,
           mode,
+          pushNested: isNestedPush,
+          layerDepth,
           display: disp,
           cursorLocal: cursorInside ? cursorLocalForActive : null,
           historyRects: dispHistory,
@@ -828,24 +1064,20 @@ async function startSnipSession(mode = "normal") {
     await Promise.all(commitPromises);
     if (activeSessionId !== sessionId) return { ok: false, canceled: true };
 
-    // 3. Atomic single-VSync Win32 DeferWindowPos teleport onto all monitors + AttachThreadInput focus!
-    // ZERO ShowWindow animation, ZERO fade/zoom, selection box ALREADY drawn on Frame 0!
+    // 3. Ensure Snippers are on-screen, focused (via Electron's RegisterHotKey foreground token), and strictly above Taskbar/Start Menu!
+    const allSnipperWins = entries.map(({ entry }) => entry.win).filter((w) => w && !w.isDestroyed());
     for (const { entry } of entries) {
       if (entry.win && !entry.win.isDestroyed()) {
         try { entry.win.setIgnoreMouseEvents(false); } catch {}
       }
     }
-    await screenDaemon.atomicShowSnippers(
-      cursorEntry ? cursorEntry.entry.win : null,
-      entries.map(({ disp, entry }) => ({ win: entry.win, physBounds: disp.physBounds }))
-    );
+    if (!isNestedPush || wasSuspendedForStudio) {
+      await screenDaemon.atomicShowSnippers(
+        cursorEntry ? cursorEntry.entry.win : null,
+        entries.map(({ disp, entry }) => ({ win: entry.win, physBounds: disp.physBounds }))
+      );
+    }
 
-    // CRITICAL for Windows 10/11 Start Menu, Context Menu & Taskbar (Shell_TrayWnd):
-    // Electron's own process owns the RegisterHotKey / Tray foreground activation token!
-    // Capture (BitBlt SRCCOPY|CAPTUREBLT) has ALREADY frozen the open Start Menu & Taskbar pixels above.
-    // Now steal foreground from Electron main process so live Start Menu dismisses beneath our frozen canvas
-    // and re-assert HWND_TOPMOST on every Snipper strictly ABOVE Shell_TrayWnd!
-    const allSnipperWins = entries.map(({ entry }) => entry.win).filter((w) => w && !w.isDestroyed());
     try { app.focus({ steal: true }); } catch {}
     if (cursorEntry && cursorEntry.entry.win && !cursorEntry.entry.win.isDestroyed()) {
       try {
@@ -862,27 +1094,28 @@ async function startSnipSession(mode = "normal") {
     }, 24);
 
     snipperActive = true;
-    snipperHasWork = false;
     const totalShowMs = Math.round(performance.now() - tStart);
 
-    // 4. Kick off async child-control enumeration in background (ThreadedWindowDetector equivalent)
-    const asyncChildrenPromise = fetchAsyncChildWindowsForDisplays(snapshot.displays)
-      .then((childRes) => {
-        if (!childRes || activeSessionId !== sessionId || !snipperActive) return 0;
-        for (const { disp, entry } of entries) {
-          const nextWins = childRes.byDisplayId.get(disp.id);
-          if (nextWins && entry.win && !entry.win.isDestroyed()) {
-            entry.win.webContents.send("snipper-update-windows", {
-              sessionId,
-              localWindows: nextWins
-            });
-          }
-        }
-        return childRes.elapsedMs || 0;
-      })
-      .catch(() => 0);
+    // 4. Kick off async child-control enumeration in background ONLY for Layer 1 (Layer 2+ snaps cleanly to Layer N's UI/selection!)
+    const asyncChildrenPromise = isNestedPush
+      ? Promise.resolve(0)
+      : fetchAsyncChildWindowsForDisplays(snapshot.displays)
+          .then((childRes) => {
+            if (!childRes || activeSessionId !== sessionId || !snipperActive) return 0;
+            for (const { disp, entry } of entries) {
+              const nextWins = childRes.byDisplayId.get(disp.id);
+              if (nextWins && entry.win && !entry.win.isDestroyed()) {
+                entry.win.webContents.send("snipper-update-windows", {
+                  sessionId,
+                  localWindows: nextWins
+                });
+              }
+            }
+            return childRes.elapsedMs || 0;
+          })
+          .catch(() => 0);
 
-    return { ok: true, captureMs, nativeMs: snapshot.elapsedMs, totalShowMs, timedOutCount, asyncChildrenPromise };
+    return { ok: true, nested: isNestedPush, layerDepth, captureMs, nativeMs: snapshot.elapsedMs, totalShowMs, timedOutCount, asyncChildrenPromise };
   } finally {
     snipperStarting = false;
   }
@@ -902,7 +1135,8 @@ function startDelayedSnipSession(delayMs = 3000, mode = "normal") {
 
 function hideSnipperSession() {
   snipperActive = false;
-  snipperHasWork = false;
+  snipperSuspendedForStudio = false;
+  snipperSessionStack.length = 0;
   activeSessionId = "";
   activeCursorDisplayId = null;
   if (snipperHideTimer) {
@@ -1557,11 +1791,6 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.on("snipper-work-state", (_e, { sessionId, hasWork }) => {
-    if (!snipperActive || activeSessionId !== sessionId) return;
-    snipperHasWork = Boolean(hasWork);
-  });
-
   ipcMain.on("snipper-save-tool-presets", (_e, toolPresets) => {
     if (!toolPresets || typeof toolPresets !== "object") return;
     config.snip = { ...(config.snip || {}), toolPresets: { ...(config.snip?.toolPresets || {}), ...toolPresets } };
@@ -1570,7 +1799,13 @@ function setupIpcHandlers() {
     } catch {}
   });
 
-  ipcMain.on("snipper-cancel", () => {
+  ipcMain.on("snipper-cancel", (_e, opts) => {
+    const forceCloseAll = Boolean(opts && opts.forceCloseAll);
+    if (!forceCloseAll && snipperSessionStack.length > 0) {
+      const targetLayer = snipperSessionStack.length;
+      popNestedSnipSession({ toastMsg: `已返回第 ${targetLayer} 层截屏` });
+      return;
+    }
     hideSnipperSession();
     if (restoreStudioOnCancel) {
       restoreStudioOnCancel = false;
@@ -1579,14 +1814,18 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle("snipper-copy-text", async (_e, text) => {
-    restoreStudioOnCancel = false;
     await writeClipboardText(text);
+    if (snipperSessionStack.length > 0) {
+      const targetLayer = snipperSessionStack.length;
+      await popNestedSnipSession({ toastMsg: `已复制 ${text} · 已返回第 ${targetLayer} 层` });
+      return { ok: true, poppedToLayer: targetLayer };
+    }
+    restoreStudioOnCancel = false;
     hideSnipperSession();
     return { ok: true };
   });
 
   ipcMain.handle("snipper-finish", async (_e, payload) => {
-    restoreStudioOnCancel = false;
     const screenX = (payload.displayBounds?.x || 0) + Math.round(payload.rect.x);
     const screenY = (payload.displayBounds?.y || 0) + Math.round(payload.rect.y);
 
@@ -1601,18 +1840,47 @@ function setupIpcHandlers() {
       dataUrl: payload.imageDataUrl
     });
 
-    hideSnipperSession();
+    const hasParentLayer = snipperSessionStack.length > 0;
+    const finishedLayer = snipperSessionStack.length + 1;
+    const parentLayer = snipperSessionStack.length;
 
     if (payload.action === "copy") {
       await writeClipboardDataUrlPng(payload.imageDataUrl);
+      if (hasParentLayer) {
+        await popNestedSnipSession({ toastMsg: `已复制第 ${finishedLayer} 层截图 · 已返回第 ${parentLayer} 层` });
+        return { ok: true, poppedToLayer: parentLayer };
+      }
+      restoreStudioOnCancel = false;
+      hideSnipperSession();
       return { ok: true };
     }
 
     if (payload.action === "save") {
+      if (hasParentLayer) {
+        if (config.general?.quickSaveWithoutDialog) {
+          const saveRes = await savePngDataUrl(payload.imageDataUrl, "Hcut");
+          await popNestedSnipSession({ toastMsg: `已保存第 ${finishedLayer} 层 · 已返回第 ${parentLayer} 层` });
+          return { ...saveRes, poppedToLayer: parentLayer };
+        }
+        // Temporarily park Snipper while native OS Save-As dialog is visible, then restore Layer N immediately!
+        suspendSnippersForExternalUi();
+        const saveRes = await savePngDataUrl(payload.imageDataUrl, "Hcut");
+        await popNestedSnipSession({
+          toastMsg: saveRes?.ok ? `已保存第 ${finishedLayer} 层 · 已返回第 ${parentLayer} 层` : `已返回第 ${parentLayer} 层`,
+          resumeFromPark: true
+        });
+        return { ...saveRes, poppedToLayer: parentLayer };
+      }
+      restoreStudioOnCancel = false;
+      hideSnipperSession();
       return await savePngDataUrl(payload.imageDataUrl, "Hcut");
     }
 
     if (payload.action === "pin" || payload.action === "pin-ocr") {
+      if (!hasParentLayer) {
+        restoreStudioOnCancel = false;
+        hideSnipperSession();
+      }
       createPinWindow({
         kind: "image",
         imageDataUrl: payload.imageDataUrl,
@@ -1625,10 +1893,23 @@ function setupIpcHandlers() {
         exactOrigin: true,
         autoOcr: payload.action === "pin-ocr"
       });
+      if (hasParentLayer) {
+        await popNestedSnipSession({ toastMsg: `已贴图（退出当前层后可见）· 已返回第 ${parentLayer} 层` });
+        return { ok: true, poppedToLayer: parentLayer };
+      }
       return { ok: true };
     }
 
     if (payload.action === "ocr" || payload.action === "ocr-search") {
+      if (hasParentLayer) {
+        // Pop top layer into suspended parent layer while Studio takes focus; closing Studio brings Layer N right back!
+        suspendSnippersForExternalUi();
+        await popNestedSnipSession({ toastMsg: "", keepParked: true });
+        snipperSuspendedForStudio = true;
+      } else {
+        restoreStudioOnCancel = false;
+        hideSnipperSession();
+      }
       sendStudioPayload({
         mode: payload.action === "ocr-search" ? "image-ocr-search" : "image-ocr",
         imageDataUrl: payload.imageDataUrl,
@@ -1639,6 +1920,14 @@ function setupIpcHandlers() {
     }
 
     if (payload.action === "image-search") {
+      if (hasParentLayer) {
+        suspendSnippersForExternalUi();
+        await popNestedSnipSession({ toastMsg: "", keepParked: true });
+        snipperSuspendedForStudio = true;
+      } else {
+        restoreStudioOnCancel = false;
+        hideSnipperSession();
+      }
       await writeClipboardDataUrlPng(payload.imageDataUrl);
       const vEngine = payload.visualEngine || "google_lens";
       const prep = ensureDragSearchPngSync(payload.imageDataUrl);
@@ -1654,6 +1943,8 @@ function setupIpcHandlers() {
       return { ok: true };
     }
 
+    restoreStudioOnCancel = false;
+    hideSnipperSession();
     return { ok: true };
   });
 
@@ -2315,16 +2606,17 @@ function startTestControlServer(port) {
         }
         if (req.url === "/test-v110-features") {
           const snipRes = await startSnipSession("normal");
-          await new Promise((r) => setTimeout(r, 80));
+          await new Promise((r) => setTimeout(r, 90));
           const firstEntry = Array.from(residentSnippers.values())[0];
           const winHwnd = firstEntry ? screenDaemon.getHwndString(firstEntry.win) : null;
-          let suite = null;
+          let layer1Setup = null;
           if (firstEntry && firstEntry.win && !firstEntry.win.isDestroyed()) {
-            suite = await firstEntry.win.webContents.executeJavaScript(`(() => {
+            layer1Setup = await firstEntry.win.webContents.executeJavaScript(`(() => {
               const hasTaskbarInWindows = localWindows.some((w) => w.cls === "Shell_TrayWnd" || w.cls === "SecondaryTrayWnd");
               const bodyHasSnipActive = document.body.classList.contains("snip-active");
+              const extraBtnRemoved = !document.getElementById("btn-continue-snip");
 
-              // 1. Test edge drag starting right at x=0 (left edge of Windows screen!)
+              // 1. Edge drag from x=0
               phase = "detecting";
               isPressingDetect = false;
               manualDepthLocked = false;
@@ -2333,7 +2625,7 @@ function startTestControlServer(port) {
               window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 240, clientY: 420, bubbles: true }));
               const edgeDragOk = phase === "locked" && sel && sel.physX0 === 0 && Math.round(sel.w) === 240 && Math.round(sel.h) === 220;
 
-              // 2. Test 2-preset 细框/粗框 and 细笔/粗笔 switching
+              // 2. Presets 细框/粗框 & 细笔/粗笔
               activeGroup = "shapes";
               updateToolButtons();
               const shapeThinLbl = lblPresetThin.textContent;
@@ -2352,7 +2644,7 @@ function startTestControlServer(port) {
               btnPresetThick.click();
               const penThickW = groupWidths.pen;
 
-              // 3. Test border-clamped complete rectangle (drag 120px ABOVE sel.y=200 -> y1 MUST clamp to sel.y + w/2!)
+              // 3. Border-clamped complete rectangle drawn on Layer 1
               activeGroup = "shapes";
               updateToolButtons();
               btnPresetThick.click(); // 5px bold frame
@@ -2368,38 +2660,90 @@ function startTestControlServer(port) {
                 Math.abs(rectAct.y1 - expectedTop) < 0.05 &&
                 Math.abs(rectAct.x1 - expectedRight) < 0.05;
 
-              // 4. Test continuous layered screenshot (bake red rect into bgCanvas & continue snipping!)
-              const bakedOk = continueCaptureFromCurrent();
-              const phaseAfterBake = phase;
-              const bakeDepth = bakeUndoStack.length;
-              // Sample pixel right along the baked top border of the red box on bgCanvas!
-              const samplePx = Math.round(120 * scaleX);
+              const samplePx = Math.round(80 * scaleX);
               const samplePy = Math.round((200 + 2.5) * scaleY);
-              const bakedRgb = getBgPixelRgb(samplePx, samplePy);
-              const bakedPixelIsRed = bakedRgb[0] > 200 && bakedRgb[1] < 40 && bakedRgb[2] < 40;
-
-              // Undo across bake boundary
-              undoAnnotation();
-              const undoRestoredLocked = phase === "locked" && actions.length === 1 && bakeUndoStack.length === 0;
-
+              const l1BgAtRect = getBgPixelRgb(samplePx, samplePy);
+              const l1AnnoAtRect = Array.from(annoCtx.getImageData(samplePx, samplePy, 1, 1).data);
+              const l1BgAtDim = getBgPixelRgb(Math.round(500 * scaleX), Math.round(500 * scaleY));
+              const layer1SessionId = sessionId;
               return {
                 hasTaskbarInWindows,
                 bodyHasSnipActive,
+                extraBtnRemoved,
                 edgeDragOk,
                 presets: { shapeThinLbl, shapeThickLbl, shapeThinW, shapeThickW, penThinLbl, penThickLbl, penThinW, penThickW },
                 borderClampOk,
-                bakedOk,
-                phaseAfterBake,
-                bakeDepth,
-                bakedRgb,
-                bakedPixelIsRed,
-                undoRestoredLocked
+                layer1SessionId,
+                l1BgAtRect,
+                l1AnnoAtRect,
+                l1BgAtDim
               };
             })()`);
           }
-          // Keep Snipper visible for 120ms if caller wants to inspect HWND Z-order, or hide immediately if hide=true
+
+          // 4. Re-invoke Hcut (F1 / Tray / App launch) WHILE Layer 1 is open -> MUST push WYSIWYG Layer 2!
+          await new Promise((r) => setTimeout(r, 80));
+          const nestedRes = await startSnipSession("normal");
+          await new Promise((r) => setTimeout(r, 80));
+          let layer2Check = null;
+          if (firstEntry && firstEntry.win && !firstEntry.win.isDestroyed()) {
+            layer2Check = await firstEntry.win.webContents.executeJavaScript(`(() => {
+              const stackLen = rendererSessionStack.length;
+              const depth = currentLayerDepth;
+              const hasParentSelSnap = localWindows.some((w) => w.cls === "hcut-parent-sel");
+              const hasParentUiSnap = localWindows.some((w) => w.cls === "hcut-ui");
+              // Check WYSIWYG capture:
+              // - (80, 202.5): Layer 1's live drawn 5px red border (away from white 'n' handle at x=120!)
+              // - (120, 200): Layer 1's white top-center resize handle
+              // - (500, 500): Layer 1's dark mask overlay outside sel
+              const samplePx = Math.round(80 * scaleX);
+              const samplePy = Math.round((200 + 2.5) * scaleY);
+              const l2Rgb = getBgPixelRgb(samplePx, samplePy);
+              const l2HandleRgb = getBgPixelRgb(Math.round(120 * scaleX), Math.round(200 * scaleY));
+              const l2AtDim = getBgPixelRgb(Math.round(500 * scaleX), Math.round(500 * scaleY));
+              const l2CapturedLayer1RedRect = l2Rgb[0] > 180 && l2Rgb[1] < 60 && l2Rgb[2] < 60;
+              const l2CapturedLayer1Handle = l2HandleRgb[0] > 220 && l2HandleRgb[1] > 220 && l2HandleRgb[2] > 220;
+              return { stackLen, depth, phase, hasDirectSlotPixels, hasParentSelSnap, hasParentUiSnap, l2Rgb, l2HandleRgb, l2AtDim, l2CapturedLayer1RedRect, l2CapturedLayer1Handle };
+            })()`);
+          }
+
+          // 5. Exit Layer 2 via Esc (pop) -> MUST stay snipperActive=true and restore Layer 1 intact!
+          await popNestedSnipSession({ toastMsg: "已返回第 1 层截屏" });
+          await new Promise((r) => setTimeout(r, 60));
+          let afterPopCheck = null;
+          if (firstEntry && firstEntry.win && !firstEntry.win.isDestroyed()) {
+            afterPopCheck = await firstEntry.win.webContents.executeJavaScript(`(() => {
+              return {
+                restoredSessionId: sessionId,
+                restoredDepth: currentLayerDepth,
+                restoredStackLen: rendererSessionStack.length,
+                restoredPhase: phase,
+                restoredSelW: sel ? Math.round(sel.w) : 0,
+                restoredActionsCount: actions.length,
+                restoredActiveGroup: activeGroup,
+                paintbarVisible: !paintbar.classList.contains("hidden"),
+                subbarVisible: !subbar.classList.contains("hidden")
+              };
+            })()`);
+          }
+
+          const snipperStillActiveAfterPop = snipperActive;
+          const mainStackLenAfterPop = snipperSessionStack.length;
+
           if (parsed.hide !== false) hideSnipperSession();
-          res.end(JSON.stringify({ ok: true, snipRes: { captureMs: snipRes.captureMs, nativeMs: snipRes.nativeMs, totalShowMs: snipRes.totalShowMs }, winHwnd, suite }));
+          res.end(
+            JSON.stringify({
+              ok: true,
+              snipRes: { captureMs: snipRes.captureMs, nativeMs: snipRes.nativeMs, totalShowMs: snipRes.totalShowMs },
+              nestedRes: { ok: nestedRes.ok, nested: nestedRes.nested, layerDepth: nestedRes.layerDepth, totalShowMs: nestedRes.totalShowMs },
+              winHwnd,
+              layer1Setup,
+              layer2Check,
+              afterPopCheck,
+              snipperStillActiveAfterPop,
+              mainStackLenAfterPop
+            })
+          );
           return;
         }
         if (req.url === "/hide-snip") {
