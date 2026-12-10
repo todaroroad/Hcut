@@ -11,6 +11,7 @@ const PANE_TITLES = {
 };
 
 let cfg = null;
+let defaultAiPrompt = "";
 
 function applyTheme(resolved) {
   document.documentElement.dataset.theme = resolved === "dark" ? "dark" : "light";
@@ -81,6 +82,7 @@ function renderHotkeyStatuses(hkStatus) {
 async function init() {
   const state = await ipcRenderer.invoke("prefs-get-state");
   cfg = state.config;
+  defaultAiPrompt = state.defaultAiTranslatePrompt || cfg?.search?.aiTranslatePrompt || "";
   applyTheme(state.resolvedTheme || "light");
 
   // General & Save
@@ -154,7 +156,16 @@ async function init() {
   }
   sSel.value = cfg.search.defaultSearchEngine || "bing";
   tSel.value = cfg.search.defaultTranslateEngine || "google_ai_tr";
+  document.getElementById("cfg-aiTranslatePrompt").value = cfg.search.aiTranslatePrompt || defaultAiPrompt;
 }
+
+document.getElementById("btn-reset-ai-prompt").addEventListener("click", () => {
+  const promptEl = document.getElementById("cfg-aiTranslatePrompt");
+  promptEl.value = defaultAiPrompt;
+  if (cfg && cfg.search) {
+    cfg.search.aiTranslatePrompt = defaultAiPrompt;
+  }
+});
 
 ipcRenderer.on("prefs-hotkey-status", (_e, hk) => renderHotkeyStatuses(hk));
 
@@ -195,6 +206,9 @@ document.getElementById("btn-save").addEventListener("click", async () => {
   cfg.search.openInBuiltinTab = document.getElementById("cfg-openInBuiltinTab").checked;
   cfg.search.defaultSearchEngine = document.getElementById("cfg-defaultSearchEngine").value;
   cfg.search.defaultTranslateEngine = document.getElementById("cfg-defaultTranslateEngine").value;
+  const promptInputVal = document.getElementById("cfg-aiTranslatePrompt").value.trim();
+  cfg.search.aiTranslatePrompt = promptInputVal || defaultAiPrompt;
+  document.getElementById("cfg-aiTranslatePrompt").value = cfg.search.aiTranslatePrompt;
   cfg.ocr.autoCopyOcrText = document.getElementById("cfg-autoCopyOcrText").checked;
   cfg.ocr.autoRemoveNewlines = document.getElementById("cfg-autoRemoveNewlines").checked;
 

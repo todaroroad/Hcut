@@ -333,9 +333,26 @@
             <div class="setting-row">
               <div class="row-info">
                 <div class="row-title">默认词典 / 翻译引擎</div>
-                <div class="row-desc">识别外文短词（中文占比 &lt; 20%）时智能分流至此引擎</div>
+                <div class="row-desc">F2 剪贴板翻译及识别外文短词（中文占比 &lt; 20%）时默认调用此引擎</div>
               </div>
               <select id="cfg-defaultTranslateEngine" class="ap-select"></select>
+            </div>
+
+            <div class="setting-row row-col">
+              <div class="row-col-head">
+                <div class="row-info">
+                  <div class="row-title">Google AI 翻译提示词</div>
+                  <div class="row-desc">调用「Google AI 翻译」时自动包裹待译原文；可选用 {{text}} 指定原文插入位置，不写则默认附在末尾</div>
+                </div>
+                <button class="ap-sec-btn ap-mini-btn" id="btn-reset-ai-prompt" type="button">恢复默认</button>
+              </div>
+              <textarea
+                id="cfg-aiTranslatePrompt"
+                class="ap-textarea"
+                rows="6"
+                spellcheck="false"
+                aria-label="Google AI 翻译提示词"
+              ></textarea>
             </div>
 
             <div class="setting-row">

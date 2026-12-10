@@ -15,11 +15,13 @@ const {
   SAVED_DIR,
   LOGO_DIR,
   PPOCR_DIR,
+  DEFAULT_AI_TRANSLATE_PROMPT,
   ensureDirs,
   getEffectiveSaveDir,
   buildCaptureFilename,
   loadConfig,
   saveConfig,
+  formatAiTranslateQuery,
   resolveSearchUrl
 } = require("./config");
 
@@ -502,8 +504,11 @@ const ENGINE_INJECT_SPECS = {
   google_ai_tr: {
     baseUrl: "https://www.google.com/search?udm=50",
     hostRegex: /^https:\/\/www\.google\.[^/]+\/search\?.*udm=50/i,
-    maxUrlEncoded: 2200,
+    maxUrlEncoded: 7500,
     selectors: [
+      'textarea[placeholder*="提问"]',
+      'textarea[placeholder*="Ask"]',
+      'textarea[aria-label*="提问"]',
       'textarea[aria-label*="问"]',
       'textarea[aria-label*="Ask"]',
       'textarea[name="q"]',
@@ -601,7 +606,11 @@ async function injectEnginePageText(wc, engineId, text, onlyIfEmpty = false) {
         const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
         if (setter) setter.call(target, value);
         else target.value = value;
-        target.dispatchEvent(new Event("input", { bubbles: true }));
+        try {
+          target.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertFromPaste", data: value }));
+        } catch {
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+        }
         target.dispatchEvent(new Event("change", { bubbles: true }));
         return { ok: true, mode: "textarea" };
       }
@@ -627,20 +636,23 @@ async function injectEnginePageText(wc, engineId, text, onlyIfEmpty = false) {
     }
 
     if (spec.submit) {
-      await new Promise((r) => setTimeout(r, 140));
+      await new Promise((r) => setTimeout(r, 180));
       const clicked = await wc.executeJavaScript(`(() => {
         const btnSelectors = [
           'button[aria-label*="发送"]',
           'button[aria-label*="Send"]',
           'button[aria-label*="提交"]',
           'button[aria-label*="Submit"]',
+          'button[aria-label*="搜索"]',
+          'button[aria-label*="Search"]',
           'button[type="submit"]:not([disabled])'
         ];
         for (const s of btnSelectors) {
-          const b = document.querySelector(s);
-          if (b) {
+          const list = Array.from(document.querySelectorAll(s));
+          for (const b of list) {
             const r = b.getBoundingClientRect();
-            if (r.width > 12 && r.height > 12 && !b.disabled) {
+            const cs = window.getComputedStyle(b);
+            if (r.width > 12 && r.height > 12 && cs.visibility !== "hidden" && cs.display !== "none" && !b.disabled) {
               b.click();
               return true;
             }
@@ -650,6 +662,7 @@ async function injectEnginePageText(wc, engineId, text, onlyIfEmpty = false) {
       })()`).catch(() => false);
       if (!clicked && !wc.isDestroyed()) {
         wc.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+        wc.sendInputEvent({ type: "char", keyCode: "\r" });
         wc.sendInputEvent({ type: "keyUp", keyCode: "Return" });
       }
     }
@@ -2551,6 +2564,7 @@ function setupIpcHandlers() {
       ocrStatus,
       iconPath: ICON_PNG,
       defaultCapturesDir: SAVED_DIR,
+      defaultAiTranslatePrompt: DEFAULT_AI_TRANSLATE_PROMPT,
       resolvedTheme: getResolvedTheme()
     };
   });
@@ -3312,6 +3326,123 @@ function startTestControlServer(port) {
               deeplFinalUrl,
               deeplEditorText,
               deeplInjectedOk: deeplEditorText.includes("Hcut DeepL")
+            })
+          );
+          return;
+        }
+        if (req.url === "/test-v114-features") {
+          // Verify v1.1.4:
+          // 1. Default long detailed translation prompt wraps short phrase ("解说ai") & prevents AI Mode from asking back
+          // 2. Idempotency guard prevents double-wrapping
+          // 3. Preferences UI (#cfg-aiTranslatePrompt + #btn-reset-ai-prompt + #btn-save) custom prompt & reset round-trip
+          // 4. Short/medium query uses fast direct ?udm=50&q=... URL; super-long 3500-char Chinese query triggers directTextareaInject
+          // 5. Real live Google AI Mode (`udm=50`) WebContentsView load for "解说ai"!
+          const shortResolved = resolveSearchUrl(config, "解说ai", "google_ai_tr");
+          const idempotentCheck = formatAiTranslateQuery(config, shortResolved.effectiveQuery) === shortResolved.effectiveQuery;
+
+          // Open Preferences window & test custom prompt + reset button + save!
+          openPreferencesWindow();
+          await new Promise((r) => setTimeout(r, 450));
+          const prefsRoundTrip = await prefsWin.webContents.executeJavaScript(`(async () => {
+            const ta = document.getElementById("cfg-aiTranslatePrompt");
+            const resetBtn = document.getElementById("btn-reset-ai-prompt");
+            const saveBtn = document.getElementById("btn-save");
+            if (!ta || !resetBtn || !saveBtn) return { ok: false, reason: "missing-dom" };
+            const initialVal = ta.value;
+
+            // Test custom {{text}} template save
+            ta.value = "请完整直译以下段落（禁反问）：\\n<原文>\\n{{text}}\\n</原文>";
+            saveBtn.click();
+            await new Promise((r) => setTimeout(r, 180));
+
+            return { ok: true, initialHasDelimiter: initialVal.includes("【待翻译原文】") };
+          })()`);
+
+          const customResolved = resolveSearchUrl(config, "解说ai", "google_ai_tr");
+
+          // Now click Reset to Default & Save in Preferences
+          await prefsWin.webContents.executeJavaScript(`(async () => {
+            document.getElementById("btn-reset-ai-prompt").click();
+            document.getElementById("btn-save").click();
+            await new Promise((r) => setTimeout(r, 180));
+          })()`);
+          if (prefsWin && !prefsWin.isDestroyed()) prefsWin.close();
+
+          const afterResetResolved = resolveSearchUrl(config, "解说ai", "google_ai_tr");
+
+          // Test URL vs Direct Inject boundary
+          const shortOpen = openSearchInStudio({ query: "解说ai", engineId: "google_ai_tr", newTab: true });
+          let liveAiUrl = "";
+          let liveAiBodySample = "";
+          if (shortOpen && shortOpen.tabId) {
+            const aiTab = searchTabs.get(shortOpen.tabId);
+            for (let i = 0; i < 20; i++) {
+              await new Promise((r) => setTimeout(r, 550));
+              if (!aiTab?.view || aiTab.view.webContents.isDestroyed()) break;
+              liveAiUrl = aiTab.view.webContents.getURL() || "";
+              try {
+                liveAiBodySample = await aiTab.view.webContents.executeJavaScript(`(document.body?.innerText || "").slice(0, 1800)`);
+                if (liveAiBodySample && liveAiBodySample.includes("跳至上一个提示") && liveAiBodySample.split("跳至上一个提示")[1]?.trim().length > 8) {
+                  break;
+                }
+              } catch {}
+            }
+          }
+
+          const longChinese = "人工智能辅助视频解说正在改变自媒体内容创作的工作流，创作者可以在几分钟内完成脚本文案整理、时间轴对齐以及多语种字幕翻译。".repeat(25);
+          const hugeOpen = openSearchInStudio({ query: longChinese, engineId: "google_ai_tr", newTab: true });
+          let hugeLiveBody = "";
+          let hugeDomDiag = null;
+          if (hugeOpen && hugeOpen.tabId) {
+            const hTab = searchTabs.get(hugeOpen.tabId);
+            for (let i = 0; i < 18; i++) {
+              await new Promise((r) => setTimeout(r, 550));
+              if (!hTab?.view || hTab.view.webContents.isDestroyed()) break;
+              try {
+                hugeDomDiag = await hTab.view.webContents.executeJavaScript(`(() => {
+                  const bodyTxt = (document.body?.innerText || "").slice(0, 1400);
+                  const textareas = Array.from(document.querySelectorAll("textarea, [contenteditable='true']")).map((el) => ({
+                    tag: el.tagName,
+                    name: el.getAttribute("name"),
+                    aria: el.getAttribute("aria-label"),
+                    ph: el.getAttribute("placeholder"),
+                    role: el.getAttribute("role"),
+                    w: Math.round(el.getBoundingClientRect().width),
+                    h: Math.round(el.getBoundingClientRect().height),
+                    valLen: (el.value || el.innerText || "").length
+                  }));
+                  const btns = Array.from(document.querySelectorAll("button")).filter((b) => b.getBoundingClientRect().width > 10).slice(0, 15).map((b) => ({
+                    aria: b.getAttribute("aria-label"),
+                    type: b.getAttribute("type"),
+                    txt: (b.innerText || "").trim().slice(0, 20),
+                    disabled: b.disabled
+                  }));
+                  return { url: location.href.slice(0, 100), bodyLen: bodyTxt.length, hasPromptInBody: bodyTxt.includes("人工智能辅助视频解说"), bodyPreview: bodyTxt.replace(/\\s+/g, " ").slice(0, 360), textareas, btns };
+                })()`);
+                if (hugeDomDiag && hugeDomDiag.hasPromptInBody && hugeDomDiag.bodyPreview.includes("AI 模式对话")) {
+                  break;
+                }
+              } catch {}
+            }
+            hugeLiveBody = hugeDomDiag?.bodyPreview || "";
+          }
+
+          res.end(
+            JSON.stringify({
+              ok: true,
+              shortQueryClean: shortResolved.query,
+              shortEffectiveHasDelimiter: shortResolved.effectiveQuery.includes("【待翻译原文】\n解说ai"),
+              shortEffectiveHasLongRule: shortResolved.effectiveQuery.includes("若待译文本较长"),
+              shortEffectiveForbidsAskBack: shortResolved.effectiveQuery.includes("严禁反问目标语言"),
+              idempotentCheck,
+              prefsRoundTrip,
+              customFormattedOk: customResolved.effectiveQuery === "请完整直译以下段落（禁反问）：\n<原文>\n解说ai\n</原文>",
+              resetRestoredDefaultOk: afterResetResolved.effectiveQuery === shortResolved.effectiveQuery,
+              shortUsedDirectUrl: shortOpen?.directTextareaInject === false,
+              hugeUsedDirectInject: Boolean(hugeOpen?.directTextareaInject),
+              liveAiUrlPrefix: liveAiUrl.slice(0, 80),
+              liveAiReplyAfterPrompt: (liveAiBodySample.split("跳至上一个提示")[1] || "").replace(/\s+/g, " ").trim().slice(0, 400),
+              hugeLiveSubmittedOk: Boolean(hugeDomDiag?.hasPromptInBody)
             })
           );
           return;

@@ -4,6 +4,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { ipcRenderer } = require("electron");
+const { formatAiTranslateQuery } = require("../config");
 const ort = require("onnxruntime-node");
 const localOCR = require("esearch-ocr");
 const DiffMatchPatch = require("diff-match-patch");
@@ -446,7 +447,12 @@ function renderTranslateChunkCards() {
       card.classList.add("dragging");
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = "copy";
-        ev.dataTransfer.setData("text/plain", piece);
+        const activeEng =
+          engineSelect && engineSelect.value && engineSelect.value !== "auto"
+            ? engineSelect.value
+            : config.search?.defaultTranslateEngine || "google_ai_tr";
+        const plainPayload = activeEng === "google_ai_tr" ? formatAiTranslateQuery(config, piece) : piece;
+        ev.dataTransfer.setData("text/plain", plainPayload);
         ev.dataTransfer.setData("application/x-hcut-chunk", piece);
       }
     });
