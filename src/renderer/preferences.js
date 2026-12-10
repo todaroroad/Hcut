@@ -153,7 +153,7 @@ async function init() {
     tSel.appendChild(o2);
   }
   sSel.value = cfg.search.defaultSearchEngine || "bing";
-  tSel.value = cfg.search.defaultTranslateEngine || "bing_dict";
+  tSel.value = cfg.search.defaultTranslateEngine || "google_ai_tr";
 }
 
 ipcRenderer.on("prefs-hotkey-status", (_e, hk) => renderHotkeyStatuses(hk));

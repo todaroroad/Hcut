@@ -489,28 +489,177 @@ function syncActiveSearchTabBounds() {
   } catch {}
 }
 
-async function injectGoogleTranslateText(wc, text) {
+const ENGINE_INJECT_SPECS = {
+  google_tr: {
+    baseUrl: "https://translate.google.com/?sl=auto&tl=zh-CN&op=translate",
+    hostRegex: /^https:\/\/translate\.google\./i,
+    maxUrlEncoded: 3200,
+    selectors: ['textarea[aria-label]', 'textarea.er8xn', 'textarea'],
+    submit: false,
+    verifyEmptyFallback: false,
+    inPlaceReuse: true
+  },
+  google_ai_tr: {
+    baseUrl: "https://www.google.com/search?udm=50",
+    hostRegex: /^https:\/\/www\.google\.[^/]+\/search\?.*udm=50/i,
+    maxUrlEncoded: 2200,
+    selectors: [
+      'textarea[aria-label*="问"]',
+      'textarea[aria-label*="Ask"]',
+      'textarea[name="q"]',
+      'div[contenteditable="true"][role="textbox"]',
+      'textarea'
+    ],
+    submit: true,
+    verifyEmptyFallback: false,
+    inPlaceReuse: false
+  },
+  deepl: {
+    baseUrl: "https://www.deepl.com/zh/translator#auto/zh-hans/",
+    hostRegex: /^https:\/\/www\.deepl\.com\/.*translator/i,
+    maxUrlEncoded: 2200,
+    selectors: [
+      'd-textarea[data-testid="translator-source-input"] [contenteditable="true"]',
+      '[data-testid="translator-source-input"] [contenteditable="true"]',
+      '[data-testid="translator-source-input"] textarea',
+      'div[contenteditable="true"][role="textbox"]'
+    ],
+    submit: false,
+    verifyEmptyFallback: true,
+    inPlaceReuse: true
+  },
+  baidu_tr: {
+    baseUrl: "https://fanyi.baidu.com/mtpe-individual/transText?lang=auto2zh",
+    hostRegex: /^https:\/\/fanyi\.baidu\.com\//i,
+    maxUrlEncoded: 2600,
+    selectors: ['[contenteditable="true"]', 'textarea'],
+    submit: false,
+    verifyEmptyFallback: true,
+    inPlaceReuse: true
+  },
+  bing_dict: {
+    baseUrl: "https://www.bing.com/translator?from=auto&to=zh-Hans",
+    hostRegex: /^https:\/\/(www|cn)\.bing\.com\/translator/i,
+    maxUrlEncoded: 2200,
+    selectors: ['#tta_input_ta', 'textarea'],
+    submit: false,
+    verifyEmptyFallback: true,
+    inPlaceReuse: true
+  }
+};
+
+async function injectEnginePageText(wc, engineId, text, onlyIfEmpty = false) {
   if (!wc || wc.isDestroyed()) return false;
+  const spec = ENGINE_INJECT_SPECS[engineId];
+  if (!spec) return false;
+  const valStr = String(text || "");
   try {
-    const ok = await wc.executeJavaScript(`(() => {
-      const value = ${JSON.stringify(String(text || ""))};
-      const ta = document.querySelector('textarea[aria-label], textarea.er8xn, textarea');
-      if (!ta) return false;
-      ta.focus();
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-      if (setter) setter.call(ta, value);
-      else ta.value = value;
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      ta.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
+    const prep = await wc.executeJavaScript(`(() => {
+      const selectors = ${JSON.stringify(spec.selectors)};
+      const value = ${JSON.stringify(valStr)};
+      const onlyIfEmpty = ${Boolean(onlyIfEmpty)};
+      const probe = value.trim().slice(0, 14);
+
+      function deepQueryAll(root, sel, out) {
+        try {
+          root.querySelectorAll(sel).forEach((el) => out.push(el));
+        } catch {}
+        try {
+          root.querySelectorAll("*").forEach((el) => {
+            if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, out);
+          });
+        } catch {}
+      }
+
+      function pickVisible(sel) {
+        const list = [];
+        deepQueryAll(document, sel, list);
+        const vis = list.filter((el) => {
+          const r = el.getBoundingClientRect();
+          const cs = window.getComputedStyle(el);
+          return r.width > 40 && r.height > 16 && cs.visibility !== "hidden" && cs.display !== "none" && !el.disabled;
+        });
+        return vis.length > 0 ? vis[0] : null;
+      }
+
+      let target = null;
+      for (const s of selectors) {
+        target = pickVisible(s);
+        if (target) break;
+      }
+      if (!target) return { ok: false, reason: "not-found" };
+
+      const isTextControl = target.tagName === "TEXTAREA" || target.tagName === "INPUT";
+      const curText = (isTextControl ? target.value : target.innerText || target.textContent || "").trim();
+      if (onlyIfEmpty && probe && curText.includes(probe)) {
+        return { ok: true, alreadyFilled: true };
+      }
+
+      target.focus();
+      if (isTextControl) {
+        const proto = target.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(target, value);
+        else target.value = value;
+        target.dispatchEvent(new Event("input", { bubbles: true }));
+        target.dispatchEvent(new Event("change", { bubbles: true }));
+        return { ok: true, mode: "textarea" };
+      }
+
+      // Contenteditable (DeepL d-textarea / Baidu / rich box): clear then let Chromium insertText commit natively!
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand("selectAll", false, null);
+        document.execCommand("delete", false, null);
+      } catch {}
+      return { ok: true, mode: "contenteditable" };
     })()`);
-    return Boolean(ok);
+
+    if (!prep || !prep.ok) return false;
+    if (prep.alreadyFilled) return true;
+
+    if (prep.mode === "contenteditable") {
+      await wc.insertText(valStr);
+    }
+
+    if (spec.submit) {
+      await new Promise((r) => setTimeout(r, 140));
+      const clicked = await wc.executeJavaScript(`(() => {
+        const btnSelectors = [
+          'button[aria-label*="发送"]',
+          'button[aria-label*="Send"]',
+          'button[aria-label*="提交"]',
+          'button[aria-label*="Submit"]',
+          'button[type="submit"]:not([disabled])'
+        ];
+        for (const s of btnSelectors) {
+          const b = document.querySelector(s);
+          if (b) {
+            const r = b.getBoundingClientRect();
+            if (r.width > 12 && r.height > 12 && !b.disabled) {
+              b.click();
+              return true;
+            }
+          }
+        }
+        return false;
+      })()`).catch(() => false);
+      if (!clicked && !wc.isDestroyed()) {
+        wc.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+        wc.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+      }
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
-function scheduleGoogleTranslateInjection(tab, text) {
+function scheduleEngineTextInjection(tab, engineId, text, onlyIfEmpty = false) {
   const seq = (tab.gtInjectSeq || 0) + 1;
   tab.gtInjectSeq = seq;
   const wc = tab.view?.webContents;
@@ -518,29 +667,29 @@ function scheduleGoogleTranslateInjection(tab, text) {
 
   const attempt = async (retriesLeft) => {
     if (tab.gtInjectSeq !== seq || wc.isDestroyed()) return;
-    const ok = await injectGoogleTranslateText(wc, text);
+    const ok = await injectEnginePageText(wc, engineId, text, onlyIfEmpty);
     if (!ok && retriesLeft > 0) {
-      setTimeout(() => attempt(retriesLeft - 1), 450);
+      setTimeout(() => attempt(retriesLeft - 1), 520);
     }
   };
 
   wc.once("did-finish-load", () => {
-    setTimeout(() => attempt(4), 260);
+    const initialDelay = onlyIfEmpty ? 850 : 320;
+    setTimeout(() => attempt(5), initialDelay);
   });
 }
 
 function openSearchInStudio({ query, engineId = null, forceType = null, newTab = false, directUrl = null, titlePrefix = "" }) {
   const resolved = directUrl
-    ? { url: directUrl, engineName: titlePrefix || "网页", engineId: "direct", query: query || directUrl }
+    ? { url: directUrl, engineName: titlePrefix || "网页", engineId: "direct", query: query || directUrl, effectiveQuery: query || directUrl }
     : resolveSearchUrl(config, query, engineId, forceType);
   if (!resolved) return null;
 
-  const isGoogleTranslate = resolved.engineId === "google_tr";
-  const encodedQueryLen = encodeURIComponent(String(resolved.query || "")).length;
-  const needsDirectTextareaInject = isGoogleTranslate && encodedQueryLen > 3200;
-  const targetNavUrl = needsDirectTextareaInject
-    ? "https://translate.google.com/?sl=auto&tl=zh-CN&op=translate"
-    : resolved.url;
+  const effectiveText = resolved.effectiveQuery || resolved.query || "";
+  const spec = ENGINE_INJECT_SPECS[resolved.engineId] || null;
+  const encodedQueryLen = encodeURIComponent(String(effectiveText)).length;
+  const needsDirectInject = Boolean(spec && encodedQueryLen > spec.maxUrlEncoded);
+  const targetNavUrl = needsDirectInject ? spec.baseUrl : resolved.url;
 
   if (!config.search.openInBuiltinTab && !TEST_PORT) {
     shell.openExternal(targetNavUrl);
@@ -606,15 +755,17 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
   syncActiveSearchTabBounds();
 
   const curUrl = tab.view?.webContents && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() || "" : "";
-  const alreadyOnGoogleTranslate = isGoogleTranslate && !newTab && /^https:\/\/translate\.google\./i.test(curUrl);
-  if (alreadyOnGoogleTranslate) {
+  const canInPlaceReuse = Boolean(spec && spec.inPlaceReuse && !newTab && spec.hostRegex.test(curUrl));
+  if (canInPlaceReuse) {
     tab.gtInjectSeq = (tab.gtInjectSeq || 0) + 1;
     const seq = tab.gtInjectSeq;
-    injectGoogleTranslateText(tab.view.webContents, resolved.query).then((ok) => {
+    injectEnginePageText(tab.view.webContents, resolved.engineId, effectiveText, false).then((ok) => {
       if (!ok && tab.gtInjectSeq === seq && tab.view && !tab.view.webContents.isDestroyed()) {
         tab.url = targetNavUrl;
         tab.loading = true;
-        if (needsDirectTextareaInject) scheduleGoogleTranslateInjection(tab, resolved.query);
+        if (needsDirectInject || spec.verifyEmptyFallback) {
+          scheduleEngineTextInjection(tab, resolved.engineId, effectiveText, !needsDirectInject);
+        }
         tab.view.webContents.loadURL(targetNavUrl).catch(() => {});
         broadcastTabsToStudio();
       }
@@ -625,12 +776,12 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
 
   tab.url = targetNavUrl;
   tab.loading = true;
-  if (needsDirectTextareaInject) {
-    scheduleGoogleTranslateInjection(tab, resolved.query);
+  if (spec && (needsDirectInject || spec.verifyEmptyFallback)) {
+    scheduleEngineTextInjection(tab, resolved.engineId, effectiveText, !needsDirectInject);
   }
   tab.view.webContents.loadURL(targetNavUrl).catch(() => {});
   broadcastTabsToStudio();
-  return { mode: "builtin", tabId: tab.id, directTextareaInject: needsDirectTextareaInject, ...resolved };
+  return { mode: "builtin", tabId: tab.id, directTextareaInject: needsDirectInject, ...resolved };
 }
 
 /* =========================================================================
@@ -1517,7 +1668,7 @@ async function triggerGlobalSelectSearch(explicitText = null) {
 }
 
 /* =========================================================================
- * 5b. Global Clipboard Google Translate with Auto-Chunking (F2)
+ * 5b. Global Clipboard AI Translate with Optional Auto-Chunking (F2)
  * ========================================================================= */
 async function triggerClipboardTranslate(explicitText = null) {
   if (snipperActive) {
@@ -1529,14 +1680,15 @@ async function triggerClipboardTranslate(explicitText = null) {
     }
   }
 
+  const preferredEngineId = config.search?.defaultTranslateEngine || "google_ai_tr";
   const clipText = explicitText !== null ? String(explicitText).trim() : (await readClipboardText()).trim();
   if (clipText) {
     sendStudioPayload({
       mode: "clipboard-translate",
       text: clipText,
-      preferredEngineId: "google_tr"
+      preferredEngineId
     });
-    return { ok: true, kind: "text", length: clipText.length };
+    return { ok: true, kind: "text", length: clipText.length, preferredEngineId };
   }
 
   const clipImg = await readClipboardImageDataUrl();
@@ -1544,17 +1696,17 @@ async function triggerClipboardTranslate(explicitText = null) {
     sendStudioPayload({
       mode: "image-ocr-translate",
       imageDataUrl: clipImg,
-      preferredEngineId: "google_tr"
+      preferredEngineId
     });
-    return { ok: true, kind: "image-ocr" };
+    return { ok: true, kind: "image-ocr", preferredEngineId };
   }
 
   sendStudioPayload({
     mode: "clipboard-translate",
     text: "",
-    preferredEngineId: "google_tr"
+    preferredEngineId
   });
-  return { ok: true, kind: "empty" };
+  return { ok: true, kind: "empty", preferredEngineId };
 }
 
 /* =========================================================================
@@ -1613,7 +1765,7 @@ function refreshTrayMenu() {
       ]
     },
     {
-      label: `剪贴板谷歌翻译 (${hkLabel("clipTranslate")})`,
+      label: `剪贴板 AI 翻译 (${hkLabel("clipTranslate")})`,
       click: () => triggerClipboardTranslate()
     },
     {
@@ -2320,6 +2472,13 @@ function setupIpcHandlers() {
     const next = getResolvedTheme() === "dark" ? "light" : "dark";
     config = saveConfig({ ...config, general: { ...config.general, theme: next } });
     applyThemePreference(next);
+  });
+
+  ipcMain.on("studio-save-auto-chunk", (_e, enabled) => {
+    config = saveConfig({
+      ...config,
+      search: { ...(config.search || {}), autoChunkTranslate: Boolean(enabled) }
+    });
   });
 
   ipcMain.on("studio-pin-current-image", (_e, { imageDataUrl }) => {
@@ -3036,6 +3195,123 @@ function startTestControlServer(port) {
               snipperClosedAfterL1Copy,
               f2Res,
               studioCheck
+            })
+          );
+          return;
+        }
+        if (req.url === "/test-v113-features") {
+          // Verify v1.1.3:
+          // 1. Migrated engines (google_ai_tr, deepl zh-hans, baidu_tr transText, bing_dict translator, zhihu login-free)
+          // 2. Google AI Translate prompt formatting (<text>\n\n翻译这一段) & F2 defaulting to google_ai_tr
+          // 3. Auto-chunk toggle ON/OFF, chunk copy button writing exact chunk to OS clipboard, chunk draggable=true
+          // 4. Real live DeepL WebContentsView load + DOM/hash injection verification!
+          const engMap = {};
+          for (const e of config.search?.engines || []) engMap[e.id] = e.url;
+          const aiResolved = resolveSearchUrl(config, "Hello Hcut", "google_ai_tr");
+          const deeplResolved = resolveSearchUrl(config, "A/B | test", "deepl");
+          const zhihuResolved = resolveSearchUrl(config, "Electron", "zhihu");
+
+          const samplePara = "这是一段用于测试自动分段开关、单块复制与拖拽的真实段落。This verifies Google AI Mode translation and chunk controls in Hcut.\n\n";
+          let longText = "";
+          while (longText.length < 10500) longText += `[第${Math.floor(longText.length / samplePara.length) + 1}段] ${samplePara}`;
+          await writeClipboardText(longText);
+
+          // Ensure autoChunkTranslate is enabled for initial F2 check
+          config = saveConfig({ ...config, search: { ...(config.search || {}), autoChunkTranslate: true } });
+          const f2Res = await triggerClipboardTranslate();
+          await new Promise((r) => setTimeout(r, 350));
+
+          const studioChunkCheck = await studioWin.webContents.executeJavaScript(`(async () => {
+            const engineVal = document.getElementById("engine-select")?.value || "";
+            const autoChunkCheckedInit = Boolean(document.getElementById("chk-auto-chunk")?.checked);
+            const chunkPanelVisibleOn = !document.getElementById("chunk-panel")?.classList.contains("hidden");
+            const cards = Array.from(document.querySelectorAll("#chunk-list .chunk-item"));
+            const chunkCountOn = cards.length;
+            const firstCardDraggable = cards[0]?.getAttribute("draggable") === "true";
+
+            // Click copy button on Chunk #2!
+            const copyBtn2 = cards[1]?.querySelector(".chunk-copy-btn");
+            const hasCopyBtn = Boolean(copyBtn2);
+            if (copyBtn2) copyBtn2.click();
+            await new Promise((r) => setTimeout(r, 120));
+
+            // Toggle auto-chunk OFF -> should merge into full 10.5k text & hide chunk panel!
+            const chk = document.getElementById("chk-auto-chunk");
+            chk.checked = false;
+            chk.dispatchEvent(new Event("change", { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 120));
+            const chunkPanelHiddenOff = document.getElementById("chunk-panel")?.classList.contains("hidden");
+            const editorLenOff = (document.getElementById("ocr-editor")?.value || "").length;
+
+            // Toggle auto-chunk back ON -> should re-split immediately!
+            chk.checked = true;
+            chk.dispatchEvent(new Event("change", { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 120));
+            const chunkPanelVisibleBackOn = !document.getElementById("chunk-panel")?.classList.contains("hidden");
+            const chunkCountBackOn = document.querySelectorAll("#chunk-list .chunk-item").length;
+
+            return {
+              engineVal,
+              autoChunkCheckedInit,
+              chunkPanelVisibleOn,
+              chunkCountOn,
+              firstCardDraggable,
+              hasCopyBtn,
+              chunkPanelHiddenOff,
+              editorLenOff,
+              chunkPanelVisibleBackOn,
+              chunkCountBackOn,
+              chunk2ExpectedPrefix: translateChunks[1]?.slice(0, 30) || ""
+            };
+          })()`);
+
+          const clipboardAfterChunk2Copy = (await readClipboardText()).slice(0, 30);
+
+          // Live DeepL test inside real Chromium WebContentsView!
+          const deeplProbeText = "Hello world from Hcut DeepL test.";
+          const deeplOpen = openSearchInStudio({ query: deeplProbeText, engineId: "deepl", newTab: true });
+          let deeplEditorText = "";
+          let deeplFinalUrl = "";
+          if (deeplOpen && deeplOpen.tabId) {
+            const dTab = searchTabs.get(deeplOpen.tabId);
+            for (let i = 0; i < 16; i++) {
+              await new Promise((r) => setTimeout(r, 500));
+              if (!dTab?.view || dTab.view.webContents.isDestroyed()) break;
+              deeplFinalUrl = dTab.view.webContents.getURL() || "";
+              try {
+                deeplEditorText = await dTab.view.webContents.executeJavaScript(`(() => {
+                  const sels = [
+                    'd-textarea[data-testid="translator-source-input"] [contenteditable="true"]',
+                    '[data-testid="translator-source-input"] [contenteditable="true"]',
+                    'div[contenteditable="true"][role="textbox"]'
+                  ];
+                  for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (el && (el.innerText || el.textContent || "").trim()) {
+                      return (el.innerText || el.textContent || "").trim();
+                    }
+                  }
+                  return "";
+                })()`);
+                if (deeplEditorText.includes("Hcut DeepL")) break;
+              } catch {}
+            }
+          }
+
+          res.end(
+            JSON.stringify({
+              ok: true,
+              engMap,
+              aiResolved,
+              deeplResolved,
+              zhihuResolved,
+              f2Res,
+              studioChunkCheck,
+              clipboardAfterChunk2Copy,
+              chunk2CopyMatched: Boolean(studioChunkCheck.chunk2ExpectedPrefix && clipboardAfterChunk2Copy === studioChunkCheck.chunk2ExpectedPrefix),
+              deeplFinalUrl,
+              deeplEditorText,
+              deeplInjectedOk: deeplEditorText.includes("Hcut DeepL")
             })
           );
           return;

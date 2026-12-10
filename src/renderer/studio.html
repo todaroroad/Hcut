@@ -159,6 +159,13 @@
               </svg>
               <span>删换行</span>
             </button>
+            <label class="auto-chunk-toggle" title="开启后超长文本自动拆成多块，可点选、复制或直接拖到右侧搜索/翻译框；关闭后保留整段直发">
+              <span>自动分段</span>
+              <span class="apple-switch apple-switch-xs">
+                <input type="checkbox" id="chk-auto-chunk" checked />
+                <span class="apple-switch-track"><span class="apple-switch-thumb"></span></span>
+              </span>
+            </label>
           </div>
 
           <div class="card-actions">
@@ -179,11 +186,11 @@
             </button>
           </div>
         </div>
-        <!-- Auto-Chunked Long-Text Translate Navigator (shown automatically when text exceeds Google Translate limit) -->
-        <div id="chunk-panel" class="chunk-panel hidden" aria-label="超长文本自动分块">
+        <!-- Auto-Chunked Long-Text Translate Navigator (shown when Auto-Chunk is ON and text exceeds limit) -->
+        <div id="chunk-panel" class="chunk-panel hidden" aria-label="超长文本自动分段">
           <div class="chunk-bar">
             <div class="chunk-bar-left">
-              <span class="chunk-title">超长文本自动分块</span>
+              <span class="chunk-title">长文分段 · 可拖拽或复制</span>
               <span id="chunk-summary" class="chunk-badge">1 / 1 块</span>
             </div>
             <div class="chunk-bar-actions">
@@ -193,10 +200,10 @@
               <button class="ap-ghost-btn chunk-nav-btn" id="btn-chunk-next" title="下一块" aria-label="下一块">
                 <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 3.5 10.5 8 6 12.5"/></svg>
               </button>
-              <button class="ap-ghost-btn" id="btn-chunk-close" title="收起分块列表并恢复显示完整原文">看全文</button>
+              <button class="ap-ghost-btn" id="btn-chunk-close" title="关闭分段并合并为完整原文">合为全文</button>
             </div>
           </div>
-          <div id="chunk-list" class="chunk-list" role="listbox" aria-label="分块列表"></div>
+          <div id="chunk-list" class="chunk-list" role="listbox" aria-label="分段列表"></div>
         </div>
         <textarea id="ocr-editor" spellcheck="false" placeholder="识别结果与全局选中文本将呈现在此。在上方原图或此处拖选任意词句，即可触发右侧多引擎即时搜索或翻译..."></textarea>
       </div>

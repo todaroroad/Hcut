@@ -61,11 +61,12 @@ const DEFAULT_ENGINES = [
   { id: "google", name: "Google", type: "search", url: "https://www.google.com/search?q=%s" },
   { id: "baidu", name: "百度", type: "search", url: "https://www.baidu.com/s?wd=%s" },
   { id: "github", name: "GitHub", type: "search", url: "https://github.com/search?q=%s" },
-  { id: "zhihu", name: "知乎", type: "search", url: "https://www.zhihu.com/search?type=content&q=%s" },
-  { id: "bing_dict", name: "必应翻译", type: "translate", url: "https://cn.bing.com/dict/search?q=%s" },
-  { id: "deepl", name: "DeepL", type: "translate", url: "https://www.deepl.com/translator#auto/zh/%s" },
+  { id: "zhihu", name: "知乎", type: "search", url: "https://www.bing.com/search?q=site%3Azhihu.com+%s" },
+  { id: "google_ai_tr", name: "Google AI 翻译", type: "translate", url: "https://www.google.com/search?udm=50&q=%s" },
   { id: "google_tr", name: "Google 翻译", type: "translate", url: "https://translate.google.com/?sl=auto&tl=zh-CN&text=%s&op=translate" },
-  { id: "baidu_tr", name: "百度翻译", type: "translate", url: "https://fanyi.baidu.com/#auto/zh/%s" }
+  { id: "deepl", name: "DeepL", type: "translate", url: "https://www.deepl.com/zh/translator#auto/zh-hans/%s" },
+  { id: "bing_dict", name: "必应翻译", type: "translate", url: "https://www.bing.com/translator?text=%s&from=auto&to=zh-Hans" },
+  { id: "baidu_tr", name: "百度翻译", type: "translate", url: "https://fanyi.baidu.com/mtpe-individual/transText?query=%s&lang=auto2zh" }
 ];
 
 const DEFAULT_CONFIG = {
@@ -104,8 +105,10 @@ const DEFAULT_CONFIG = {
   search: {
     autoSelectSearch: true,
     openInBuiltinTab: true,
+    autoChunkTranslate: true,
     defaultSearchEngine: "bing",
-    defaultTranslateEngine: "bing_dict",
+    defaultTranslateEngine: "google_ai_tr",
+    enginesVersion: 3,
     engines: DEFAULT_ENGINES
   }
 };
@@ -149,18 +152,70 @@ function deepMerge(base, extra) {
   return out;
 }
 
+function migrateLegacyEngines(merged) {
+  let dirty = false;
+  if (!Array.isArray(merged.search.engines) || merged.search.engines.length === 0) {
+    merged.search.engines = DEFAULT_ENGINES.map((e) => ({ ...e }));
+    merged.search.enginesVersion = 2;
+    return true;
+  }
+
+  const LEGACY_URL_UPGRADES = {
+    deepl: {
+      oldPattern: /^https:\/\/www\.deepl\.com\/translator#auto\/zh\/%s$/i,
+      nextUrl: "https://www.deepl.com/zh/translator#auto/zh-hans/%s"
+    },
+    baidu_tr: {
+      oldPattern: /^https:\/\/fanyi\.baidu\.com\/#auto\/zh\/%s$/i,
+      nextUrl: "https://fanyi.baidu.com/mtpe-individual/transText?query=%s&lang=auto2zh"
+    },
+    bing_dict: {
+      oldPattern: /^https:\/\/cn\.bing\.com\/dict\/search\?q=%s$/i,
+      nextUrl: "https://www.bing.com/translator?text=%s&from=auto&to=zh-Hans"
+    },
+    zhihu: {
+      oldPattern: /^https:\/\/www\.zhihu\.com\/search\?type=content&q=%s$/i,
+      nextUrl: "https://www.bing.com/search?q=site%3Azhihu.com+%s"
+    }
+  };
+
+  for (const eng of merged.search.engines) {
+    const up = LEGACY_URL_UPGRADES[eng.id];
+    if (up && up.oldPattern.test(String(eng.url || ""))) {
+      eng.url = up.nextUrl;
+      dirty = true;
+    }
+  }
+
+  if (!merged.search.engines.some((e) => e.id === "google_ai_tr")) {
+    const aiDef = DEFAULT_ENGINES.find((e) => e.id === "google_ai_tr");
+    const trIdx = merged.search.engines.findIndex((e) => e.type === "translate");
+    if (trIdx >= 0) merged.search.engines.splice(trIdx, 0, { ...aiDef });
+    else merged.search.engines.push({ ...aiDef });
+    dirty = true;
+  }
+
+  if ((merged.search.enginesVersion || 0) < 3) {
+    merged.search.defaultTranslateEngine = "google_ai_tr";
+    merged.search.enginesVersion = 3;
+    dirty = true;
+  }
+  return dirty;
+}
+
 function loadConfig() {
   ensureDirs();
   try {
     if (fs.existsSync(CONFIG_PATH)) {
       const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+      const hadVersion = raw?.search?.enginesVersion || 0;
       const merged = deepMerge(DEFAULT_CONFIG, raw);
-      if (!Array.isArray(merged.search.engines) || merged.search.engines.length === 0) {
-        merged.search.engines = DEFAULT_ENGINES;
-      }
+      merged.search.enginesVersion = hadVersion;
+      const migrated = migrateLegacyEngines(merged);
       if (!merged.general.defaultSaveDir) {
         merged.general.defaultSaveDir = SAVED_DIR;
       }
+      if (migrated) saveConfig(merged);
       return merged;
     }
   } catch {}
@@ -209,11 +264,27 @@ function resolveSearchUrl(cfg, query, preferredEngineId = null, forceType = null
   }
 
   const tpl = engine ? engine.url : "https://cn.bing.com/search?q=%s";
+  const engId = engine ? engine.id : "bing";
+
+  // Engine-specific formatting:
+  // - Google AI Translate (`google_ai_tr`): append "\n\n翻译这一段" prompt automatically!
+  // - DeepL (`deepl`): escape '/' and '|' in hash route as '\/' and '\|' before percent-encoding!
+  let effectiveQuery = clean;
+  let encodedForUrl = encodeURIComponent(clean);
+  if (engId === "google_ai_tr") {
+    effectiveQuery = /翻译这一段\s*$/.test(clean) ? clean : `${clean}\n\n翻译这一段`;
+    encodedForUrl = encodeURIComponent(effectiveQuery);
+  } else if (engId === "deepl") {
+    const escapedForDeepL = clean.replace(/\\/g, "\\\\").replace(/\//g, "\\/").replace(/\|/g, "\\|");
+    encodedForUrl = encodeURIComponent(escapedForDeepL);
+  }
+
   return {
-    url: tpl.replace("%s", encodeURIComponent(clean)),
+    url: tpl.replace("%s", encodedForUrl),
     engineName: engine ? engine.name : "必应",
-    engineId: engine ? engine.id : "bing",
-    query: clean
+    engineId: engId,
+    query: clean,
+    effectiveQuery
   };
 }
 

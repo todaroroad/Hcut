@@ -43,8 +43,10 @@ const chunkList = document.getElementById("chunk-list");
 const btnChunkPrev = document.getElementById("btn-chunk-prev");
 const btnChunkNext = document.getElementById("btn-chunk-next");
 const btnChunkClose = document.getElementById("btn-chunk-close");
+const chkAutoChunk = document.getElementById("chk-auto-chunk");
 
-const GOOGLE_TR_CHUNK_LIMIT = 4200;
+const TRANSLATE_CHUNK_LIMIT = 4200;
+const TRANSLATE_ENGINE_IDS = new Set(["google_ai_tr", "google_tr", "deepl", "baidu_tr", "bing_dict"]);
 
 let ocrRunner = null;
 let ocrInitPromise = null;
@@ -54,6 +56,7 @@ let currentLines = [];
 let currentParagraphs = [];
 let paragraphMode = true;
 let autoSelectSearch = true;
+let autoChunkEnabled = true;
 let selectedEngineId = "auto";
 let activeSelectionText = "";
 let hasActiveTab = false;
@@ -178,6 +181,8 @@ ipcRenderer.on("run-headless-ocr", async (_e, { reqId, imageDataUrl }) => {
 function applyConfigToUi() {
   autoSelectSearch = config.search?.autoSelectSearch !== false;
   chkAutoSearch.checked = autoSelectSearch;
+  autoChunkEnabled = config.search?.autoChunkTranslate !== false;
+  if (chkAutoChunk) chkAutoChunk.checked = autoChunkEnabled;
 
   const engines = config.search?.engines || [];
   engineSelect.innerHTML = `<option value="auto">智能分流</option>`;
@@ -213,7 +218,7 @@ ipcRenderer.on("studio-load-task", async (_e, payload) => {
   }
 
   if (payload.mode === "clipboard-translate") {
-    const targetEngine = payload.preferredEngineId || "google_tr";
+    const targetEngine = payload.preferredEngineId || config.search?.defaultTranslateEngine || "google_ai_tr";
     handleTranslateTextPipeline(payload.text || "", {
       engineId: targetEngine,
       focusTextMode: true
@@ -244,7 +249,7 @@ ipcRenderer.on("studio-load-task", async (_e, payload) => {
   }
 });
 
-function splitTextIntoTranslateChunks(rawText, maxChars = GOOGLE_TR_CHUNK_LIMIT) {
+function splitTextIntoTranslateChunks(rawText, maxChars = TRANSLATE_CHUNK_LIMIT) {
   const normalized = String(rawText || "").replace(/\r\n/g, "\n").trim();
   if (!normalized) return [];
   if (normalized.length <= maxChars) return [normalized];
@@ -358,7 +363,7 @@ function selectTranslateChunk(idx, dispatchTranslate = true) {
 
   if (dispatchTranslate && chunkText) {
     triggerSearch(chunkText, {
-      engineId: selectedEngineId && selectedEngineId !== "auto" ? selectedEngineId : "google_tr",
+      engineId: selectedEngineId && selectedEngineId !== "auto" ? selectedEngineId : (config.search?.defaultTranslateEngine || "google_ai_tr"),
       newTab: false
     });
   }
@@ -368,38 +373,93 @@ function renderTranslateChunkCards() {
   if (!chunkList) return;
   chunkList.innerHTML = "";
   translateChunks.forEach((piece, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "chunk-item";
-    btn.dataset.chunkIdx = String(idx);
-    btn.setAttribute("role", "option");
-    btn.setAttribute("aria-selected", "false");
+    const card = document.createElement("div");
+    card.className = "chunk-item";
+    card.dataset.chunkIdx = String(idx);
+    card.setAttribute("role", "option");
+    card.setAttribute("tabindex", "0");
+    card.setAttribute("aria-selected", "false");
+    card.setAttribute("draggable", "true");
+    card.title = "点击直接翻译该段；按住可直接拖到右侧搜索/翻译框中";
 
     const head = document.createElement("div");
     head.className = "chunk-item-head";
+
+    const leftMeta = document.createElement("div");
+    leftMeta.className = "chunk-item-left";
+
+    const grip = document.createElement("span");
+    grip.className = "chunk-grip";
+    grip.setAttribute("aria-hidden", "true");
+    grip.innerHTML = `<svg viewBox="0 0 12 16" width="10" height="12" fill="currentColor"><circle cx="3.5" cy="4" r="1.15"/><circle cx="8.5" cy="4" r="1.15"/><circle cx="3.5" cy="8" r="1.15"/><circle cx="8.5" cy="8" r="1.15"/><circle cx="3.5" cy="12" r="1.15"/><circle cx="8.5" cy="12" r="1.15"/></svg>`;
 
     const pill = document.createElement("span");
     pill.className = "chunk-idx-pill";
     pill.textContent = `第 ${idx + 1} 块`;
 
+    leftMeta.append(grip, pill);
+
+    const rightMeta = document.createElement("div");
+    rightMeta.className = "chunk-item-right";
+
     const meta = document.createElement("span");
     meta.className = "chunk-item-meta";
-    meta.textContent = `${piece.length.toLocaleString()} 字符`;
+    meta.textContent = `${piece.length.toLocaleString()} 字`;
 
-    head.append(pill, meta);
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "chunk-copy-btn";
+    copyBtn.setAttribute("draggable", "false");
+    copyBtn.title = `复制第 ${idx + 1} 块全文`;
+    const copyIconSvg = `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="8.5" height="9" rx="1.5"/><path d="M3.5 11H3a1.5 1.5 0 01-1.5-1.5V3A1.5 1.5 0 013 1.5h6.5A1.5 1.5 0 0111 3v.5"/></svg>`;
+    copyBtn.innerHTML = `${copyIconSvg}<span>复制</span>`;
+    copyBtn.addEventListener("mousedown", (ev) => ev.stopPropagation());
+    copyBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      await ipcRenderer.invoke("clipboard-write-text", piece);
+      copyBtn.classList.add("copied");
+      const span = copyBtn.querySelector("span");
+      if (span) span.textContent = "已复制";
+      setTimeout(() => {
+        copyBtn.classList.remove("copied");
+        if (span) span.textContent = "复制";
+      }, 1100);
+    });
+
+    rightMeta.append(meta, copyBtn);
+    head.append(leftMeta, rightMeta);
 
     const preview = document.createElement("div");
     preview.className = "chunk-item-preview";
     preview.textContent = piece.replace(/\s+/g, " ").slice(0, 140);
 
-    btn.append(head, preview);
-    btn.addEventListener("click", () => selectTranslateChunk(idx, true));
-    chunkList.appendChild(btn);
+    card.append(head, preview);
+
+    card.addEventListener("click", () => selectTranslateChunk(idx, true));
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        selectTranslateChunk(idx, true);
+      }
+    });
+    card.addEventListener("dragstart", (ev) => {
+      card.classList.add("dragging");
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "copy";
+        ev.dataTransfer.setData("text/plain", piece);
+        ev.dataTransfer.setData("application/x-hcut-chunk", piece);
+      }
+    });
+    card.addEventListener("dragend", () => {
+      card.classList.remove("dragging");
+    });
+
+    chunkList.appendChild(card);
   });
 }
 
-function handleTranslateTextPipeline(rawText, { engineId = "google_tr", focusTextMode = false } = {}) {
-  const targetEngine = engineId || "google_tr";
+function handleTranslateTextPipeline(rawText, { engineId = null, focusTextMode = false, dispatchFirst = true } = {}) {
+  const targetEngine = engineId || config.search?.defaultTranslateEngine || "google_ai_tr";
   selectedEngineId = targetEngine;
   if (engineSelect) engineSelect.value = targetEngine;
   lastAutoSearchedText = "";
@@ -408,26 +468,52 @@ function handleTranslateTextPipeline(rawText, { engineId = "google_tr", focusTex
     leftPane.classList.toggle("translate-text-mode", !currentImageDataUrl);
   }
 
-  const chunks = splitTextIntoTranslateChunks(rawText, GOOGLE_TR_CHUNK_LIMIT);
+  const normalized = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  const chunks = autoChunkEnabled ? splitTextIntoTranslateChunks(normalized, TRANSLATE_CHUNK_LIMIT) : (normalized ? [normalized] : []);
   if (chunks.length <= 1) {
     clearTranslateChunks(false);
     const single = chunks[0] || "";
     ocrEditor.value = single;
     updateCharCount();
     manualSearchInput.value = single.replace(/\s*\n+\s*/g, " ");
-    if (single) {
+    if (dispatchFirst && single) {
       triggerSearch(single, { engineId: targetEngine, newTab: false });
-    } else {
+    } else if (!single) {
       manualSearchInput.focus();
     }
     return;
   }
 
-  fullChunkSourceText = String(rawText || "");
+  fullChunkSourceText = normalized;
   translateChunks = chunks;
   renderTranslateChunkCards();
   chunkPanel.classList.remove("hidden");
-  selectTranslateChunk(0, true);
+  selectTranslateChunk(0, dispatchFirst);
+}
+
+if (chkAutoChunk) {
+  chkAutoChunk.addEventListener("change", () => {
+    autoChunkEnabled = chkAutoChunk.checked;
+    ipcRenderer.send("studio-save-auto-chunk", autoChunkEnabled);
+    if (!autoChunkEnabled) {
+      if (translateChunks.length > 1) {
+        const mergedFull = fullChunkSourceText;
+        clearTranslateChunks(true);
+        if (mergedFull) {
+          manualSearchInput.value = mergedFull.replace(/\s*\n+\s*/g, " ");
+        }
+      }
+    } else {
+      const cur = ocrEditor.value.trim();
+      if (cur.length > TRANSLATE_CHUNK_LIMIT) {
+        handleTranslateTextPipeline(cur, {
+          engineId: selectedEngineId && selectedEngineId !== "auto" ? selectedEngineId : (config.search?.defaultTranslateEngine || "google_ai_tr"),
+          focusTextMode: false,
+          dispatchFirst: false
+        });
+      }
+    }
+  });
 }
 
 if (btnChunkPrev) {
@@ -443,7 +529,14 @@ if (btnChunkNext) {
   });
 }
 if (btnChunkClose) {
-  btnChunkClose.addEventListener("click", () => clearTranslateChunks(true));
+  btnChunkClose.addEventListener("click", () => {
+    autoChunkEnabled = false;
+    if (chkAutoChunk) chkAutoChunk.checked = false;
+    ipcRenderer.send("studio-save-auto-chunk", false);
+    const mergedFull = fullChunkSourceText;
+    clearTranslateChunks(true);
+    if (mergedFull) manualSearchInput.value = mergedFull.replace(/\s*\n+\s*/g, " ");
+  });
 }
 
 async function loadImageAndRecognize(imageDataUrl, opts = {}) {
@@ -486,7 +579,7 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
 
     if (opts.translateAllWithChunks && txt.trim()) {
       handleTranslateTextPipeline(txt, {
-        engineId: opts.preferredEngineId || "google_tr",
+        engineId: opts.preferredEngineId || config.search?.defaultTranslateEngine || "google_ai_tr",
         focusTextMode: false
       });
     } else if (opts.initialQuery) {
@@ -752,9 +845,12 @@ window.addEventListener("keyup", (e) => {
 });
 window.addEventListener("blur", () => imgStage.classList.remove("alt-drag-mode"));
 
-// Drop onto Right Pane when no tab is open yet (#browser-placeholder) -> automatically opens visual search & uploads!
+// Drop onto Right Pane when no tab is open yet (#browser-placeholder):
+// - Image files -> visual search & upload
+// - Dragged chunk text -> immediately translate / search in right pane!
 rightPane.addEventListener("dragover", (e) => {
-  if (e.dataTransfer?.types?.includes("Files")) {
+  const types = e.dataTransfer?.types || [];
+  if (types.includes("Files") || types.includes("application/x-hcut-chunk") || types.includes("text/plain")) {
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
     rightPane.classList.add("drop-ready");
@@ -768,13 +864,20 @@ rightPane.addEventListener("dragleave", (e) => {
 rightPane.addEventListener("drop", (e) => {
   rightPane.classList.remove("drop-ready");
   const file = e.dataTransfer?.files?.[0];
-  if (!file || !file.type.startsWith("image/")) return;
-  e.preventDefault();
-  const vEngine = visualEngineSelect ? visualEngineSelect.value : "google_lens";
-  if (file.path) {
-    ipcRenderer.send("studio-visual-search-file", { filePath: file.path, visualEngine: vEngine });
-  } else if (currentImageDataUrl) {
-    ipcRenderer.send("studio-visual-search", { imageDataUrl: currentImageDataUrl, visualEngine: vEngine });
+  if (file && file.type.startsWith("image/")) {
+    e.preventDefault();
+    const vEngine = visualEngineSelect ? visualEngineSelect.value : "google_lens";
+    if (file.path) {
+      ipcRenderer.send("studio-visual-search-file", { filePath: file.path, visualEngine: vEngine });
+    } else if (currentImageDataUrl) {
+      ipcRenderer.send("studio-visual-search", { imageDataUrl: currentImageDataUrl, visualEngine: vEngine });
+    }
+    return;
+  }
+  const droppedText = (e.dataTransfer?.getData("application/x-hcut-chunk") || e.dataTransfer?.getData("text/plain") || "").trim();
+  if (droppedText) {
+    e.preventDefault();
+    triggerSearch(droppedText, { newTab: false });
   }
 });
 
@@ -811,8 +914,8 @@ engineSelect.addEventListener("change", () => {
 function executeManualSearch(newTab = false) {
   const val = manualSearchInput.value.trim();
   if (!val) return;
-  if (engineSelect.value === "google_tr" && val.length > GOOGLE_TR_CHUNK_LIMIT) {
-    handleTranslateTextPipeline(val, { engineId: "google_tr", focusTextMode: false });
+  if (autoChunkEnabled && TRANSLATE_ENGINE_IDS.has(engineSelect.value) && val.length > TRANSLATE_CHUNK_LIMIT) {
+    handleTranslateTextPipeline(val, { engineId: engineSelect.value, focusTextMode: false });
     return;
   }
   triggerSearch(val, { newTab });
@@ -853,11 +956,16 @@ document.getElementById("btn-clean-breaks").addEventListener("click", () => {
 document.getElementById("btn-search-all").addEventListener("click", () => {
   const full = ocrEditor.value.trim();
   if (!full) return;
-  if (engineSelect.value === "google_tr" && full.length > GOOGLE_TR_CHUNK_LIMIT) {
-    handleTranslateTextPipeline(full, { engineId: "google_tr", focusTextMode: false });
+  const eng = engineSelect.value;
+  if (TRANSLATE_ENGINE_IDS.has(eng)) {
+    if (autoChunkEnabled && full.length > TRANSLATE_CHUNK_LIMIT) {
+      handleTranslateTextPipeline(full, { engineId: eng, focusTextMode: false });
+      return;
+    }
+    triggerSearch(full, { engineId: eng, newTab: false });
     return;
   }
-  const q = engineSelect.value === "google_tr" ? full : smartCleanNewlines(full).slice(0, 180);
+  const q = smartCleanNewlines(full).slice(0, 180);
   if (q) triggerSearch(q, { newTab: false });
 });
 document.getElementById("btn-copy-all").addEventListener("click", async () => {
