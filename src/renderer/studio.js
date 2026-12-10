@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { ipcRenderer } = require("electron");
 const ort = require("onnxruntime-node");
@@ -78,6 +79,7 @@ async function ensureOcrInitialized() {
     const recPath = path.join(ppocrDir, "ppocr6_small_rec.onnx");
     const dicPath = path.join(ppocrDir, "dic.txt");
 
+    const cpuThreads = Math.min(4, Math.max(2, Math.floor((os.cpus()?.length || 4) / 2)));
     const runner = await localOCR.init({
       det: { input: detPath, ratio: 0.75 },
       rec: {
@@ -86,7 +88,12 @@ async function ensureOcrInitialized() {
         optimize: { space: false }
       },
       ort,
-      ortOption: { executionProviders: [{ name: "cpu" }] }
+      ortOption: {
+        executionProviders: [{ name: "cpu" }],
+        intraOpNumThreads: cpuThreads,
+        interOpNumThreads: 1,
+        graphOptimizationLevel: "all"
+      }
     });
 
     const warmCanvas = document.createElement("canvas");
@@ -493,9 +500,20 @@ function startNativeImageDrag(e) {
 ocrImg.addEventListener("dragstart", startNativeImageDrag);
 imgDragChip.addEventListener("dragstart", startNativeImageDrag);
 
-// Hold Alt to drag image from anywhere (even directly over dense OCR text lines)
+// Hold Alt to drag image from anywhere (even directly over dense OCR text lines) + Studio productivity shortcuts
 window.addEventListener("keydown", (e) => {
   if (e.key === "Alt") imgStage.classList.add("alt-drag-mode");
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    manualSearchInput.focus();
+    manualSearchInput.select();
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w" && hasActiveTab) {
+    e.preventDefault();
+    const activeEl = tabStrip.querySelector(".b-tab.active");
+    if (activeEl && activeEl.dataset.tabId) {
+      ipcRenderer.send("browser-close-tab", activeEl.dataset.tabId);
+    }
+  }
 });
 window.addEventListener("keyup", (e) => {
   if (e.key === "Alt") imgStage.classList.remove("alt-drag-mode");
@@ -666,32 +684,54 @@ ipcRenderer.on("studio-ensure-browser-open", (_e, { query }) => {
 });
 
 ipcRenderer.on("browser-tabs-updated", (_e, { activeTabId, tabs }) => {
-  hasActiveTab = Array.isArray(tabs) && tabs.length > 0 && Boolean(activeTabId);
+  const nextTabs = Array.isArray(tabs) ? tabs : [];
+  hasActiveTab = nextTabs.length > 0 && Boolean(activeTabId);
   browserPlaceholder.classList.toggle("hidden", hasActiveTab);
-  tabStrip.innerHTML = "";
 
-  for (const t of tabs || []) {
-    const el = document.createElement("div");
-    el.className = "b-tab" + (t.id === activeTabId ? " active" : "");
-    el.setAttribute("role", "tab");
-    el.setAttribute("aria-selected", t.id === activeTabId ? "true" : "false");
+  // In-place node reuse (zero hover flicker & scroll jitter when updating tab titles/states)
+  const existingMap = new Map();
+  for (const child of Array.from(tabStrip.children)) {
+    if (child.dataset && child.dataset.tabId) existingMap.set(child.dataset.tabId, child);
+  }
+  const seenIds = new Set();
 
-    const titleSpan = document.createElement("span");
-    titleSpan.className = "b-tab-title";
-    titleSpan.textContent = t.title || t.engineName;
+  for (const t of nextTabs) {
+    seenIds.add(t.id);
+    let el = existingMap.get(t.id);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "b-tab";
+      el.dataset.tabId = t.id;
+      el.setAttribute("role", "tab");
 
-    const closeSpan = document.createElement("span");
-    closeSpan.className = "b-tab-close";
-    closeSpan.setAttribute("aria-label", "关闭标签页");
-    closeSpan.innerHTML = `<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>`;
-    closeSpan.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      ipcRenderer.send("browser-close-tab", t.id);
-    });
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "b-tab-title";
 
-    el.addEventListener("click", () => ipcRenderer.send("browser-switch-tab", t.id));
-    el.append(titleSpan, closeSpan);
-    tabStrip.appendChild(el);
+      const closeSpan = document.createElement("span");
+      closeSpan.className = "b-tab-close";
+      closeSpan.setAttribute("aria-label", "关闭标签页");
+      closeSpan.innerHTML = `<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>`;
+      closeSpan.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        ipcRenderer.send("browser-close-tab", t.id);
+      });
+
+      el.addEventListener("click", () => ipcRenderer.send("browser-switch-tab", t.id));
+      el.append(titleSpan, closeSpan);
+      tabStrip.appendChild(el);
+    }
+    const isActive = t.id === activeTabId;
+    el.classList.toggle("active", isActive);
+    el.setAttribute("aria-selected", isActive ? "true" : "false");
+    const titleSpan = el.querySelector(".b-tab-title");
+    const nextTitle = t.title || t.engineName;
+    if (titleSpan && titleSpan.textContent !== nextTitle) {
+      titleSpan.textContent = nextTitle;
+    }
+  }
+
+  for (const [id, el] of existingMap.entries()) {
+    if (!seenIds.has(id)) el.remove();
   }
 
   reportBrowserSlotBounds();

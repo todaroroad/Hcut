@@ -7,6 +7,30 @@ html, body {
   cursor: crosshair;
 }
 
+/* Prevent Windows transparent HWND edge hit-test click-through (alpha=0) while Snipper is active */
+body.snip-active {
+  background: rgba(0, 0, 0, 0.004);
+}
+
+#snip-toast {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.86);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28), inset 0 0 0 0.5px rgba(255, 255, 255, 0.22);
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 canvas {
   position: fixed;
   left: 0;
@@ -137,8 +161,7 @@ canvas {
 }
 
 /* Wheel-adjustable red corner dot */
-.sp-btn.has-wheel.active::after,
-#wheel-size-btn::after {
+.sp-btn.has-wheel.active::after {
   content: "";
   position: absolute;
   right: 3px;
@@ -247,26 +270,63 @@ canvas {
   cursor: default;
 }
 
-#wheel-size-btn {
-  position: relative;
-  width: 28px;
-  height: 28px;
-  border: none;
+/* Calibrated 2-Preset Fine / Bold Segmented Pill (细框/粗框 · 细笔/粗笔) */
+#size-preset-group {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 2px;
+  gap: 2px;
   border-radius: 7px;
-  background: var(--accent);
+  background: var(--bg-surface-secondary);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+}
+
+.size-preset-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  margin-right: 3px;
-  cursor: ns-resize;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease, transform 90ms ease;
+}
+.size-preset-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+.size-preset-btn:active {
+  transform: scale(0.95);
+}
+.size-preset-btn.active {
+  background: var(--accent);
+  color: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(0, 122, 255, 0.28);
 }
 
-#wheel-size-dot {
-  display: block;
-  width: 4px;
-  height: 4px;
+.preset-dot {
+  display: inline-block;
   border-radius: 50%;
-  background: #FFFFFF;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.preset-dot-thin {
+  width: 3.5px;
+  height: 3.5px;
+}
+.preset-dot-thick {
+  width: 7.5px;
+  height: 7.5px;
 }
 
 .sub-section {

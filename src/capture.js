@@ -169,6 +169,21 @@ class NativeScreenDaemon {
     return this.sendNoReply(`snippark_nr|${spec}`);
   }
 
+  reassertTopmostSnippers(wins) {
+    const spec = (wins || [])
+      .map((win) => this.getHwndString(win))
+      .filter(Boolean)
+      .join(";");
+    if (!spec) return false;
+    return this.sendNoReply(`retop_nr|${spec}`);
+  }
+
+  nudgeWindowPhysical(browserWindow, dx, dy) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return false;
+    return this.sendNoReply(`nudge_nr|${hwndVal}|${Math.round(dx)}|${Math.round(dy)}`);
+  }
+
   setWindowPhysicalBounds(browserWindow, physRect) {
     const hwndVal = this.getHwndString(browserWindow);
     if (!hwndVal || !physRect) return Promise.resolve({ ok: false });

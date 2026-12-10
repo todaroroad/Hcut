@@ -4,9 +4,17 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using Accessibility;
+
+[assembly: AssemblyTitle("Hcut Native Helper")]
+[assembly: AssemblyDescription("Hcut Native Screen Capture & Window Engine")]
+[assembly: AssemblyProduct("Hcut")]
+[assembly: AssemblyCompany("Hcut")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 class NativeScreen {
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -37,6 +45,8 @@ class NativeScreen {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
     [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
@@ -179,14 +189,19 @@ class NativeScreen {
     const int GWL_EXSTYLE = -20;
     const int WS_POPUP = unchecked((int)0x80000000);
     const int WS_CAPTION = 0x00C00000;
+    const int WS_BORDER = 0x00800000;
+    const int WS_DLGFRAME = 0x00400000;
     const int WS_THICKFRAME = 0x00040000;
     const int WS_SYSMENU = 0x00080000;
     const int WS_MINIMIZEBOX = 0x00020000;
     const int WS_MAXIMIZEBOX = 0x00010000;
     const int WS_EX_TRANSPARENT = 0x00000020;
     const int WS_EX_TOOLWINDOW = 0x00000080;
+    const int WS_EX_WINDOWEDGE = 0x00000100;
+    const int WS_EX_CLIENTEDGE = 0x00000200;
     const int WS_EX_NOACTIVATE = 0x08000000;
     const int SRCCOPY = 0x00CC0020;
+    const int CAPTUREBLT = 0x40000000;
 
     static void EnablePerMonitorDpiV2() {
         try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
@@ -312,8 +327,11 @@ class NativeScreen {
     static MonitorCaptureSlot CaptureMonitorFast(int idx, MonitorDesc m, string outDir, IntPtr hdcScreen) {
         var slot = EnsureSlot(idx, m.W, m.H, outDir, hdcScreen);
         if (slot == null) return null;
-        if (!BitBlt(slot.HdcMem, 0, 0, m.W, m.H, hdcScreen, m.X, m.Y, SRCCOPY)) {
-            return null;
+        // Include CAPTUREBLT so layered/acrylic Windows Start Menus, popup menus, tooltips, tray flyouts & Paster pins are captured faithfully!
+        if (!BitBlt(slot.HdcMem, 0, 0, m.W, m.H, hdcScreen, m.X, m.Y, SRCCOPY | CAPTUREBLT)) {
+            if (!BitBlt(slot.HdcMem, 0, 0, m.W, m.H, hdcScreen, m.X, m.Y, SRCCOPY)) {
+                return null;
+            }
         }
         GdiFlush();
         if (!slot.DirectMappedSection) {
@@ -336,7 +354,6 @@ class NativeScreen {
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                if (ignorePid != 0 && pid == ignorePid) return true;
 
                 int cloaked = 0;
                 if (DwmGetWindowCloaked(hWnd, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return true;
@@ -344,14 +361,27 @@ class NativeScreen {
                 int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
                 if ((exStyle & WS_EX_TRANSPARENT) != 0) return true;
 
+                var sbTitle = new StringBuilder(256);
+                GetWindowText(hWnd, sbTitle, 256);
+                string topTitle = sbTitle.ToString();
+
+                // Skip our own Snipper overlays, but ALLOW snapping to visible Paster pins so layered captures work seamlessly!
+                if (ignorePid != 0 && pid == ignorePid) {
+                    if (topTitle != "Paster - Hcut") return true;
+                }
+                if (topTitle.Contains("Snipper - Hcut") || topTitle.Contains("SnipastePlus")) return true;
+
                 var sbClass = new StringBuilder(128);
                 GetClassName(hWnd, sbClass, 128);
                 string cls = sbClass.ToString();
-                if (cls == "Windows.UI.Core.CoreWindow" ||
-                    cls == "Shell_TrayWnd" ||
-                    cls == "SecondaryTrayWnd" ||
-                    cls == "TopLevelWindowForOverflowXamlIsland" ||
-                    cls == "XamlExplorerHostIslandWindow") return true;
+                if (cls == "Windows.UI.Core.CoreWindow") {
+                    // Keep visible Windows Start Menu / Search / Quick Settings / Notification flyouts,
+                    // skip invisible text-input hosts and blank shell overlays.
+                    if (topTitle == "Windows Input Experience" ||
+                        topTitle == "Microsoft Text Input Application" ||
+                        topTitle == "Windows Shell Experience Host" ||
+                        string.IsNullOrEmpty(topTitle)) return true;
+                }
 
                 RECT topRect;
                 if (DwmGetWindowFrame(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out topRect, 16) != 0) {
@@ -360,11 +390,6 @@ class NativeScreen {
                 int tw = topRect.Right - topRect.Left;
                 int th = topRect.Bottom - topRect.Top;
                 if (tw < 12 || th < 12) return true;
-
-                var sbTitle = new StringBuilder(256);
-                GetWindowText(hWnd, sbTitle, 256);
-                string topTitle = sbTitle.ToString();
-                if (topTitle.Contains("Hcut") || topTitle.Contains("SnipastePlus")) return true;
 
                 int currentTopZ = zOrder++;
                 var item = new CachedHwnd { Hwnd = hWnd, Bounds = topRect, TopZ = currentTopZ, Title = topTitle, Cls = cls, Depth = 0 };
@@ -601,11 +626,12 @@ class NativeScreen {
         try {
             IntPtr hwnd = new IntPtr(hwndVal);
             int style = GetWindowLong(hwnd, GWL_STYLE);
-            int newStyle = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
+            int newStyle = (style & ~(WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
             SetWindowLong(hwnd, GWL_STYLE, newStyle);
 
             int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
-            SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW);
+            int newEx = (exStyle & ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE)) | WS_EX_TOOLWINDOW;
+            SetWindowLong(hwnd, GWL_EXSTYLE, newEx);
 
             int disable = 1;
             DwmSetIntAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, 4);
@@ -641,8 +667,9 @@ class NativeScreen {
                 int hh = int.Parse(f[4]);
 
                 int ex = GetWindowLong(h, GWL_EXSTYLE);
-                if ((ex & WS_EX_NOACTIVATE) != 0) {
-                    SetWindowLong(h, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+                int clearedEx = ex & ~(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+                if (clearedEx != ex) {
+                    SetWindowLong(h, GWL_EXSTYLE, clearedEx);
                 }
 
                 RECT cur;
@@ -659,6 +686,7 @@ class NativeScreen {
 
             if (focusHwndVal != 0) {
                 IntPtr focusHwnd = new IntPtr(focusHwndVal);
+                try { AllowSetForegroundWindow(-1); } catch {}
                 IntPtr fg = GetForegroundWindow();
                 uint dstTid;
                 uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dstTid) : 0;
@@ -667,9 +695,18 @@ class NativeScreen {
                 if (fgTid != 0 && fgTid != curTid) {
                     attached = AttachThreadInput(curTid, fgTid, true);
                 }
+                BringWindowToTop(focusHwnd);
                 SetForegroundWindow(focusHwnd);
                 SetFocus(focusHwnd);
                 if (attached) AttachThreadInput(curTid, fgTid, false);
+            }
+
+            // Re-assert HWND_TOPMOST on every Snipper strictly AFTER foreground switch so Shell_TrayWnd (Taskbar) stays below!
+            foreach (var item in entries) {
+                var f = item.Split(',');
+                if (f.Length < 1) continue;
+                IntPtr h = new IntPtr(long.Parse(f[0]));
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             return "{\"ok\":true}";
         } catch (Exception ex) {
@@ -705,6 +742,31 @@ class NativeScreen {
             }
             if (hdwp != IntPtr.Zero) EndDeferWindowPos(hdwp);
         } catch {}
+    }
+
+    static void ReassertTopmostNoReply(string spec) {
+        try {
+            var entries = (spec ?? "").Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var item in entries) {
+                long hv;
+                if (long.TryParse(item, out hv) && hv != 0) {
+                    IntPtr h = new IntPtr(hv);
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    BringWindowToTop(h);
+                }
+            }
+        } catch {}
+    }
+
+    static bool NudgeWindowPhysical(long hwndVal, int dx, int dy) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            RECT r;
+            if (!GetWindowRect(hwnd, out r)) return false;
+            return SetWindowPos(hwnd, IntPtr.Zero, r.Left + dx, r.Top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } catch {
+            return false;
+        }
     }
 
     static string FlushDwmSync() {
@@ -908,6 +970,12 @@ class NativeScreen {
             } else if (line.StartsWith("snippark_nr|")) {
                 var parts = line.Split('|');
                 if (parts.Length >= 2) AtomicParkSnippersNoReply(parts[1]);
+            } else if (line.StartsWith("retop_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 2) ReassertTopmostNoReply(parts[1]);
+            } else if (line.StartsWith("nudge_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 4) NudgeWindowPhysical(long.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]));
             } else if (line == "sendcopy") {
                 Console.WriteLine(SendCopyShortcutJson());
                 Console.Out.Flush();

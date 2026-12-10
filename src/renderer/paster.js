@@ -179,6 +179,13 @@ function finishDrag(wasClickCandidate = false) {
 pinFrame.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
   if (e.target.closest("#hover-bar") || e.target.closest("#sel-bar")) return;
+  if (e.altKey && pinData?.kind === "image" && pinData?.imageDataUrl) {
+    // Alt+Drag drags the pinned screenshot out as a native PNG file into WeChat / Browser / Google Lens / Explorer!
+    e.preventDefault();
+    ipcRenderer.send("pin-start-drag-file", { imageDataUrl: pinData.imageDataUrl });
+    showHud("拖出为 PNG 文件");
+    return;
+  }
   if (!spaceHeld && (e.target.classList.contains("ocr-box") || e.target.id === "pin-text-card" || e.target.id === "color-label")) {
     return;
   }
@@ -466,6 +473,18 @@ window.addEventListener("keydown", async (e) => {
     ipcRenderer.send("pin-close");
   } else if (e.key.toLowerCase() === "o" && !e.ctrlKey) {
     toggleLiveOcr();
+  } else if (e.key === "0") {
+    rotation = 0;
+    flipX = 1;
+    flipY = 1;
+    isThumbnail = false;
+    applyZoom(1.0, true);
+  } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+    e.preventDefault();
+    const step = e.shiftKey ? 10 : 1;
+    const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+    const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+    ipcRenderer.send("pin-nudge", { dx, dy });
   } else if (e.key === "1") {
     rotation = (rotation + 270) % 360;
     updateTransform();

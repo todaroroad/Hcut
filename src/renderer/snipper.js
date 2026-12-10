@@ -21,8 +21,11 @@ const magColor = document.getElementById("mag-color");
 
 const paintbar = document.getElementById("paintbar");
 const subbar = document.getElementById("subbar");
-const wheelSizeBtn = document.getElementById("wheel-size-btn");
-const wheelSizeDot = document.getElementById("wheel-size-dot");
+const snipToast = document.getElementById("snip-toast");
+const btnPresetThin = document.getElementById("btn-preset-thin");
+const btnPresetThick = document.getElementById("btn-preset-thick");
+const lblPresetThin = document.getElementById("lbl-preset-thin");
+const lblPresetThick = document.getElementById("lbl-preset-thick");
 const activeColorBtn = document.getElementById("active-color-btn");
 const customColorPopover = document.getElementById("custom-color-popover");
 const cpSvWrap = document.getElementById("cp-sv-wrap");
@@ -88,6 +91,46 @@ let msaaDebounceTimer = null;
 let uiRafId = 0;
 let annoRafId = 0;
 let lastAppliedCursor = "crosshair";
+let lastReportedWork = false;
+let toastTimer = null;
+let idleMemoryTimer = null;
+
+// O(1) Offscreen Static Annotation Cache + Real GPU Gaussian Blur Caches + Multi-Layer Bake Stack
+const committedAnnoCanvas = document.createElement("canvas");
+const committedAnnoCtx = committedAnnoCanvas.getContext("2d");
+let committedDirty = true;
+let blurCacheCanvas = null;
+let blurCacheRadius = 0;
+let blurMaskCanvas = null;
+let bakeUndoStack = [];
+
+function showSnipToast(msg, durationMs = 1150) {
+  if (!snipToast) return;
+  snipToast.textContent = msg;
+  snipToast.classList.remove("hidden");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
+    snipToast.classList.add("hidden");
+  }, durationMs);
+}
+
+function notifyWorkState() {
+  const hasWork = Boolean(phase === "locked" && sel);
+  if (hasWork !== lastReportedWork && sessionId) {
+    lastReportedWork = hasWork;
+    ipcRenderer.send("snipper-work-state", { sessionId, hasWork });
+  }
+}
+
+function invalidateCommittedAnno() {
+  committedDirty = true;
+}
+
+function invalidateBlurCache() {
+  blurCacheCanvas = null;
+  blurCacheRadius = 0;
+}
 
 function setCanvasCursor(c) {
   if (c !== lastAppliedCursor) {
@@ -131,15 +174,38 @@ let textBold = true;
 let textItalic = false;
 let textOutline = false;
 
+// Calibrated 2-preset Fine / Bold ratios per tool (~1 : 2.5 visual balance)
+const TOOL_WIDTH_PRESETS = {
+  shapes:    { thin: 2,   thick: 5,   thinLabel: "细框", thickLabel: "粗框" },
+  pen:       { thin: 2.5, thick: 6.5, thinLabel: "细笔", thickLabel: "粗笔" },
+  linestrip: { thin: 2.5, thick: 5.5, thinLabel: "细",   thickLabel: "粗" },
+  marker:    { thin: 10,  thick: 20,  thinLabel: "细笔", thickLabel: "粗笔" },
+  mosaic:    { thin: 12,  thick: 26,  thinLabel: "细",   thickLabel: "粗", thinStrength: 8, thickStrength: 16 },
+  text:      { thin: 16,  thick: 26,  thinLabel: "小字", thickLabel: "大字" },
+  counter:   { thin: 3,   thick: 6.5, thinLabel: "小",   thickLabel: "大" },
+  eraser:    { thin: 12,  thick: 28,  thinLabel: "细",   thickLabel: "粗" }
+};
+
+const groupPresetMode = {
+  shapes: "thin",
+  linestrip: "thin",
+  pen: "thin",
+  marker: "thin",
+  mosaic: "thin",
+  text: "thin",
+  counter: "thin",
+  eraser: "thin"
+};
+
 const groupWidths = {
-  shapes: 3,
-  linestrip: 3,
-  pen: 3,
-  marker: 14,
-  mosaic: 16,
-  text: 18,
-  counter: 4,
-  eraser: 16
+  shapes: TOOL_WIDTH_PRESETS.shapes.thin,
+  linestrip: TOOL_WIDTH_PRESETS.linestrip.thin,
+  pen: TOOL_WIDTH_PRESETS.pen.thin,
+  marker: TOOL_WIDTH_PRESETS.marker.thin,
+  mosaic: TOOL_WIDTH_PRESETS.mosaic.thin,
+  text: TOOL_WIDTH_PRESETS.text.thin,
+  counter: TOOL_WIDTH_PRESETS.counter.thin,
+  eraser: TOOL_WIDTH_PRESETS.eraser.thin
 };
 let strokeColor = "#FF3B30";
 let counterSeq = 1;
@@ -147,6 +213,26 @@ let actions = [];
 let redoStack = [];
 let draftAction = null;
 let pendingTextPos = null;
+
+function applyToolPreset(group, mode, persist = false) {
+  const spec = TOOL_WIDTH_PRESETS[group];
+  if (!spec) return;
+  const normalized = mode === "thick" ? "thick" : "thin";
+  groupPresetMode[group] = normalized;
+  groupWidths[group] = spec[normalized];
+  if (group === "mosaic") {
+    mosaicStrength = normalized === "thick" ? spec.thickStrength : spec.thinStrength;
+    const slider = document.getElementById("mosaic-slider");
+    if (slider) slider.value = String(mosaicStrength);
+  }
+  if (group === "text" && !textEditor.classList.contains("hidden")) {
+    textEditor.style.fontSize = `${groupWidths.text}px`;
+  }
+  updatePresetButtons();
+  if (persist) {
+    ipcRenderer.send("snipper-save-tool-presets", { [group]: normalized });
+  }
+}
 
 function applyTheme(resolved) {
   document.documentElement.dataset.theme = resolved === "dark" ? "dark" : "light";
@@ -347,6 +433,8 @@ ipcRenderer.on("snipper-reset", () => {
   if (uiRafId) { cancelAnimationFrame(uiRafId); uiRafId = 0; }
   if (annoRafId) { cancelAnimationFrame(annoRafId); annoRafId = 0; }
   if (msaaDebounceTimer) { clearTimeout(msaaDebounceTimer); msaaDebounceTimer = null; }
+  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+  document.body.classList.remove("snip-active");
   sel = null;
   hoverWin = null;
   isPressingDetect = false;
@@ -360,22 +448,42 @@ ipcRenderer.on("snipper-reset", () => {
   actions = [];
   redoStack = [];
   draftAction = null;
+  bakeUndoStack = [];
+  lastReportedWork = false;
   hasCursor = false;
   latestAccRect = null;
   cachedBgData = null;
   hasDirectSlotPixels = false;
+  invalidateCommittedAnno();
+  invalidateBlurCache();
   paintbar.classList.add("hidden");
   subbar.classList.add("hidden");
   customColorPopover.classList.add("hidden");
   sizeBadge.classList.add("hidden");
   magnifier.classList.add("hidden");
   textEditor.classList.add("hidden");
+  if (snipToast) snipToast.classList.add("hidden");
 
   // Clear all 3 canvases to 100% transparent rgba(0,0,0,0) AND flush Skia + compositor so DirectComposition swapchain NEVER retains a stale magnifier!
   bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
   annoCtx.clearRect(0, 0, viewCssW + 4, viewCssH + 4);
   uiCtx.clearRect(0, 0, viewCssW + 4, viewCssH + 4);
   try { uiCtx.getImageData(0, 0, 1, 1); } catch {}
+
+  // Trim large idle RAM buffers after 15s of inactivity so background footprint stays minimal!
+  if (idleMemoryTimer) clearTimeout(idleMemoryTimer);
+  idleMemoryTimer = setTimeout(() => {
+    idleMemoryTimer = null;
+    if (document.body.classList.contains("snip-active")) return;
+    slotBuf = null;
+    cachedBgData = null;
+    blurCacheCanvas = null;
+    blurMaskCanvas = null;
+    bakeUndoStack = [];
+    committedAnnoCanvas.width = 1;
+    committedAnnoCanvas.height = 1;
+    committedDirty = true;
+  }, 15000);
 });
 
 ipcRenderer.on("snipper-cursor-left-display", () => {
@@ -407,6 +515,8 @@ ipcRenderer.on("snipper-update-windows", (_e, payload) => {
 });
 
 ipcRenderer.on("snipper-prepare", async (_e, payload) => {
+  if (idleMemoryTimer) { clearTimeout(idleMemoryTimer); idleMemoryTimer = null; }
+  document.body.classList.add("snip-active");
   sessionId = payload.sessionId;
   sessionMode = payload.mode || "normal";
   displayInfo = payload.display;
@@ -417,6 +527,12 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   historyRects = Array.isArray(payload.historyRects) ? payload.historyRects : [];
   historyIdx = historyRects.length;
   useHexColor = Boolean(config.snip?.hexColorDefault);
+
+  // Restore saved 细/粗 presets per tool
+  const savedPresets = config.snip?.toolPresets || {};
+  for (const g of Object.keys(TOOL_WIDTH_PRESETS)) {
+    applyToolPreset(g, savedPresets[g] === "thick" ? "thick" : "thin", false);
+  }
 
   sel = null;
   hoverWin = null;
@@ -431,12 +547,17 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   actions = [];
   redoStack = [];
   draftAction = null;
+  bakeUndoStack = [];
+  lastReportedWork = false;
   counterSeq = 1;
   latestAccRect = null;
   cachedBgData = null;
   hasDirectSlotPixels = false;
+  invalidateCommittedAnno();
+  invalidateBlurCache();
   candidateDepthIdx = 0;
   customColorPopover.classList.add("hidden");
+  if (snipToast) snipToast.classList.add("hidden");
   updateToolButtons();
 
   const physW = displayInfo.physBounds?.width || Math.round(displayInfo.bounds.width * sf);
@@ -518,8 +639,7 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   // Force synchronous Skia GPU command-buffer flush before frame commit
   try { uiCtx.getImageData(0, 0, 1, 1); } catch {}
 
-  // Wait 2 genuine rAFs while parked at 1px un-occluded edge so DirectComposition's FRONT buffer
-  // has 100% committed the rendered frame (with magnifier at exact cursor) BEFORE teleporting onto (0, 0)!
+  // Wait 1 rAF (with 24ms safety cap) after synchronous Skia GPU flush so DirectComposition commits Frame 0 in ~8-16ms instead of stalling 80ms!
   let committed = false;
   const finishCommit = () => {
     if (committed) return;
@@ -529,12 +649,10 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
       displayId: displayInfo.id
     });
   };
-  const safetyId = setTimeout(finishCommit, 80);
+  const safetyId = setTimeout(finishCommit, 24);
   requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      clearTimeout(safetyId);
-      finishCommit();
-    });
+    clearTimeout(safetyId);
+    finishCommit();
   });
 });
 
@@ -552,12 +670,91 @@ ipcRenderer.on("snipper-clear-other-selection", () => {
   redoStack = [];
   activeGroup = null;
   hasCursor = false;
+  invalidateCommittedAnno();
   paintbar.classList.add("hidden");
   subbar.classList.add("hidden");
   sizeBadge.classList.add("hidden");
   magnifier.classList.add("hidden");
   redrawAnnotations();
   renderUi();
+});
+
+// Continuous layered screenshot: bake drawn annotations cleanly onto bgCanvas and continue cropping/annotating on top!
+function continueCaptureFromCurrent() {
+  commitTextEditor();
+  if (!sel && actions.length === 0) return false;
+
+  const bakedSel = sel ? snapRectToPhys(sel) : null;
+  if (bakedSel && actions.length > 0) {
+    // Save pre-bake backup for Ctrl+Z undo across bake boundary (capped at 4 layers)
+    const backup = document.createElement("canvas");
+    backup.width = bgCanvas.width;
+    backup.height = bgCanvas.height;
+    backup.getContext("2d").drawImage(bgCanvas, 0, 0);
+    bakeUndoStack.push({
+      canvas: backup,
+      sel: { ...bakedSel },
+      actions: actions.slice(),
+      counterSeq
+    });
+    if (bakeUndoStack.length > 4) bakeUndoStack.shift();
+
+    // Ensure annoCanvas is completely fresh & bake ONLY the selection interior cleanly into bgCanvas
+    draftAction = null;
+    committedDirty = true;
+    redrawAnnotations();
+    bgCtx.save();
+    bgCtx.setTransform(1, 0, 0, 1, 0, 0);
+    bgCtx.imageSmoothingEnabled = false;
+    bgCtx.drawImage(
+      annoCanvas,
+      bakedSel.physX0, bakedSel.physY0, bakedSel.physW, bakedSel.physH,
+      bakedSel.physX0, bakedSel.physY0, bakedSel.physW, bakedSel.physH
+    );
+    bgCtx.restore();
+
+    // Invalidate stale RAM BMP & blur cache so magnifier/mosaic read the freshly baked annotated pixels!
+    hasDirectSlotPixels = false;
+    cachedBgData = null;
+    invalidateBlurCache();
+  }
+
+  // Keep the baked rect as a high-priority snap candidate so user can either re-click it or drag any sub/wider region!
+  if (bakedSel) {
+    localWindows = [
+      { z: -1, depth: 0, x: bakedSel.x, y: bakedSel.y, w: bakedSel.w, h: bakedSel.h, title: "已标注区域", cls: "hcut-baked" },
+      ...localWindows.filter((w) => !rectsMatchWithin1Px(w, bakedSel))
+    ];
+  }
+
+  sel = null;
+  actions = [];
+  redoStack = [];
+  draftAction = null;
+  dragMode = null;
+  origSel = null;
+  isPressingDetect = false;
+  pressedHoverRect = null;
+  manualDepthLocked = false;
+  activeGroup = null;
+  phase = "detecting";
+  invalidateCommittedAnno();
+  updateToolButtons();
+  notifyWorkState();
+  redrawAnnotations();
+  if (hasCursor) {
+    rebuildCandidateChain(mousePos.x, mousePos.y);
+  }
+  renderUi();
+  showSnipToast(bakedSel && bakeUndoStack.length > 0 ? "已保留标注，可继续框选截取" : "已重置选区，可继续框选截取", 1400);
+  return true;
+}
+
+ipcRenderer.on("snipper-continue-capture", (_e, payload) => {
+  if (!payload || payload.sessionId !== sessionId) return;
+  if (phase === "locked" && sel) {
+    continueCaptureFromCurrent();
+  }
 });
 
 function drawFallbackDesktop(w, h) {
@@ -726,15 +923,18 @@ function getHandlePoints(r) {
 function hitTestHandle(r, mx, my) {
   // 1. Check 8 circular control handles first (priority on small selections)
   for (const h of getHandlePoints(r)) {
-    if (Math.hypot(mx - h.x, my - h.y) <= 8) return h;
+    if (Math.hypot(mx - h.x, my - h.y) <= 8.5) return h;
   }
-  // 2. Also allow grabbing anywhere along the 4 edges within +-5px (1:1 Snipaste MaskItem border resize!)
-  const pad = 5;
-  if (mx >= r.x - pad && mx <= r.x + r.w + pad && my >= r.y - pad && my <= r.y + r.h + pad) {
-    const nearW = Math.abs(mx - r.x) <= pad;
-    const nearE = Math.abs(mx - (r.x + r.w)) <= pad;
-    const nearN = Math.abs(my - r.y) <= pad;
-    const nearS = Math.abs(my - (r.y + r.h)) <= pad;
+  // 2. Also allow grabbing anywhere along the 4 edges (wider 8px grab zone when touching screen boundary!)
+  const padW = r.x <= 2 ? 8 : 5;
+  const padE = r.x + r.w >= viewCssW - 2 ? 8 : 5;
+  const padN = r.y <= 2 ? 8 : 5;
+  const padS = r.y + r.h >= viewCssH - 2 ? 8 : 5;
+  if (mx >= r.x - padW && mx <= r.x + r.w + padE && my >= r.y - padN && my <= r.y + r.h + padS) {
+    const nearW = Math.abs(mx - r.x) <= padW;
+    const nearE = Math.abs(mx - (r.x + r.w)) <= padE;
+    const nearN = Math.abs(my - r.y) <= padN;
+    const nearS = Math.abs(my - (r.y + r.h)) <= padS;
     if (nearN && nearW) return { id: "nw", cursor: "nwse-resize" };
     if (nearN && nearE) return { id: "ne", cursor: "nesw-resize" };
     if (nearS && nearW) return { id: "sw", cursor: "nesw-resize" };
@@ -747,8 +947,27 @@ function hitTestHandle(r, mx, my) {
   return null;
 }
 
-function pointInRect(r, mx, my) {
-  return r && mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+function pointInRect(r, mx, my, expand = 0) {
+  return r && mx >= r.x - expand && mx <= r.x + r.w + expand && my >= r.y - expand && my <= r.y + r.h + expand;
+}
+
+// Strictly clamp any drawing coordinate inside the active screenshot selection (inset by stroke half-width so borders auto-complete cleanly!)
+function clampPointToSelection(x, y, padX = 0, padY = padX) {
+  if (!sel) return { x: Math.max(0, Math.min(viewCssW, x)), y: Math.max(0, Math.min(viewCssH, y)) };
+  const px = Math.max(0, Math.min(sel.w / 2, padX));
+  const py = Math.max(0, Math.min(sel.h / 2, padY));
+  return {
+    x: Math.max(sel.x + px, Math.min(sel.x + sel.w - px, x)),
+    y: Math.max(sel.y + py, Math.min(sel.y + sel.h - py, y))
+  };
+}
+
+function getActionClampPad(act) {
+  if (!act) return 0;
+  if (act.tool === "rect" || act.tool === "ellipse") return act.fill ? 0 : (act.width || 2) / 2;
+  if (act.tool === "linestrip") return Math.max(1.5, (act.width || 2.5) * 0.55);
+  if (act.tool === "pen") return (act.width || 2.5) / 2;
+  return 0;
 }
 
 function drawRoundRectPath(ctx, x, y, w, h, r) {
@@ -1039,15 +1258,21 @@ function positionPaintBar() {
 }
 
 function getCurrentWidth() {
-  return groupWidths[activeGroup] || 3;
+  return groupWidths[activeGroup] || 2.5;
 }
 
-function updateWheelDot() {
-  const w = getCurrentWidth();
-  const d = Math.max(3, Math.min(18, Math.round(w)));
-  wheelSizeDot.style.width = `${d}px`;
-  wheelSizeDot.style.height = `${d}px`;
-  wheelSizeBtn.title = `当前粗细: ${w}px (滚动鼠标滚轮调节)`;
+function updatePresetButtons() {
+  const spec = TOOL_WIDTH_PRESETS[activeGroup];
+  if (!spec || !btnPresetThin || !btnPresetThick) return;
+  const curW = getCurrentWidth();
+  lblPresetThin.textContent = spec.thinLabel;
+  lblPresetThick.textContent = spec.thickLabel;
+  const isThin = Math.abs(curW - spec.thin) < 0.05;
+  const isThick = Math.abs(curW - spec.thick) < 0.05;
+  btnPresetThin.classList.toggle("active", isThin);
+  btnPresetThick.classList.toggle("active", isThick);
+  btnPresetThin.title = `${spec.thinLabel} (${spec.thin}px · 快捷键 1，滚轮可微调)`;
+  btnPresetThick.title = `${spec.thickLabel} (${spec.thick}px · 快捷键 2，滚轮可微调)`;
 }
 
 function updateToolButtons() {
@@ -1061,8 +1286,29 @@ function updateToolButtons() {
   document.getElementById("sub-text").classList.toggle("hidden", activeGroup !== "text");
   document.getElementById("color-board").classList.toggle("hidden", activeGroup === "mosaic" || activeGroup === "eraser");
 
-  updateWheelDot();
+  updatePresetButtons();
   positionPaintBar();
+}
+
+function ensureCommittedLayerSynced() {
+  const targetW = annoCanvas.width;
+  const targetH = annoCanvas.height;
+  if (committedAnnoCanvas.width !== targetW || committedAnnoCanvas.height !== targetH) {
+    committedAnnoCanvas.width = targetW;
+    committedAnnoCanvas.height = targetH;
+    committedDirty = true;
+  }
+  if (!committedDirty) return;
+  committedDirty = false;
+  committedAnnoCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+  committedAnnoCtx.clearRect(0, 0, viewCssW + 2, viewCssH + 2);
+  if (!sel || actions.length === 0) return;
+  committedAnnoCtx.save();
+  committedAnnoCtx.beginPath();
+  committedAnnoCtx.rect(sel.x, sel.y, sel.w, sel.h);
+  committedAnnoCtx.clip();
+  for (const act of actions) drawOneAction(committedAnnoCtx, act);
+  committedAnnoCtx.restore();
 }
 
 function redrawAnnotations() {
@@ -1072,19 +1318,35 @@ function redrawAnnotations() {
   }
   const W = viewCssW;
   const H = viewCssH;
+  annoCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   annoCtx.clearRect(0, 0, W + 2, H + 2);
-  if (!sel) return;
+  if (!sel) {
+    document.getElementById("btn-undo").disabled = actions.length === 0 && bakeUndoStack.length === 0;
+    document.getElementById("btn-redo").disabled = redoStack.length === 0;
+    return;
+  }
 
-  annoCtx.save();
-  annoCtx.beginPath();
-  annoCtx.rect(sel.x, sel.y, sel.w, sel.h);
-  annoCtx.clip();
+  ensureCommittedLayerSynced();
 
-  const all = draftAction ? [...actions, draftAction] : actions;
-  for (const act of all) drawOneAction(annoCtx, act);
-  annoCtx.restore();
+  // O(1) GPU blit of all completed static annotations (0.05ms even with 100+ strokes & mosaics!)
+  if (actions.length > 0) {
+    annoCtx.save();
+    annoCtx.setTransform(1, 0, 0, 1, 0, 0);
+    annoCtx.drawImage(committedAnnoCanvas, 0, 0);
+    annoCtx.restore();
+  }
 
-  document.getElementById("btn-undo").disabled = actions.length === 0;
+  // Draw ONLY the active in-progress stroke on top, clipped cleanly inside sel
+  if (draftAction) {
+    annoCtx.save();
+    annoCtx.beginPath();
+    annoCtx.rect(sel.x, sel.y, sel.w, sel.h);
+    annoCtx.clip();
+    drawOneAction(annoCtx, draftAction);
+    annoCtx.restore();
+  }
+
+  document.getElementById("btn-undo").disabled = actions.length === 0 && bakeUndoStack.length === 0;
   document.getElementById("btn-redo").disabled = redoStack.length === 0;
 }
 
@@ -1295,8 +1557,66 @@ function drawSnipasteTaperedLinestrip(ctx, pts, color, width, style) {
   }
 }
 
+function ensureGaussianBlurCache(radiusPx) {
+  const r = Math.max(4, Math.min(24, Math.round(radiusPx)));
+  if (blurCacheCanvas && blurCacheRadius === r && blurCacheCanvas.width > 0) {
+    return blurCacheCanvas;
+  }
+  // Downscale 2x -> GPU blur -> upscale gives silky Apple frosted blur at ~2ms cost!
+  const scale = 0.5;
+  const bw = Math.max(1, Math.round(bgCanvas.width * scale));
+  const bh = Math.max(1, Math.round(bgCanvas.height * scale));
+  const c = document.createElement("canvas");
+  c.width = bw;
+  c.height = bh;
+  const bctx = c.getContext("2d");
+  bctx.filter = `blur(${(r * scale * scaleX).toFixed(1)}px)`;
+  bctx.drawImage(bgCanvas, 0, 0, bw, bh);
+  bctx.filter = "none";
+  blurCacheCanvas = c;
+  blurCacheRadius = r;
+  return c;
+}
+
 function drawMosaicOrBlur(ctx, points, brushRadius, mode, strength) {
   if (!points || points.length === 0) return;
+  if (mode === "blur") {
+    const blurred = ensureGaussianBlurCache(Math.max(5, (strength || 12) * 0.75));
+    if (!blurMaskCanvas || blurMaskCanvas.width !== annoCanvas.width || blurMaskCanvas.height !== annoCanvas.height) {
+      blurMaskCanvas = document.createElement("canvas");
+      blurMaskCanvas.width = annoCanvas.width;
+      blurMaskCanvas.height = annoCanvas.height;
+    }
+    const mctx = blurMaskCanvas.getContext("2d");
+    mctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+    mctx.clearRect(0, 0, viewCssW + 2, viewCssH + 2);
+    mctx.strokeStyle = "#000000";
+    mctx.lineWidth = Math.max(8, brushRadius * 2);
+    mctx.lineCap = "round";
+    mctx.lineJoin = "round";
+    mctx.beginPath();
+    mctx.moveTo(points[0].x, points[0].y);
+    if (points.length === 1) {
+      mctx.lineTo(points[0].x + 0.01, points[0].y + 0.01);
+    } else {
+      for (let i = 1; i < points.length; i++) mctx.lineTo(points[i].x, points[i].y);
+    }
+    mctx.stroke();
+
+    mctx.save();
+    mctx.globalCompositeOperation = "source-in";
+    mctx.setTransform(1, 0, 0, 1, 0, 0);
+    mctx.imageSmoothingEnabled = true;
+    mctx.drawImage(blurred, 0, 0, blurMaskCanvas.width, blurMaskCanvas.height);
+    mctx.restore();
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(blurMaskCanvas, 0, 0);
+    ctx.restore();
+    return;
+  }
+
   const blockDip = Math.max(4, strength || 12);
   const visited = new Set();
   for (const pt of points) {
@@ -1311,23 +1631,11 @@ function drawMosaicOrBlur(ctx, points, brushRadius, mode, strength) {
         visited.add(key);
         const bx = gx * blockDip;
         const by = gy * blockDip;
-        if (mode === "blur") {
-          let rSum = 0, gSum = 0, bSum = 0, cnt = 0;
-          for (const [ox, oy] of [[0.2, 0.2], [0.8, 0.2], [0.5, 0.5], [0.2, 0.8], [0.8, 0.8]]) {
-            const spx = Math.round((bx + blockDip * ox) * scaleX);
-            const spy = Math.round((by + blockDip * oy) * scaleY);
-            const [r, g, b] = getBgPixelRgb(spx, spy);
-            rSum += r; gSum += g; bSum += b; cnt++;
-          }
-          ctx.fillStyle = `rgb(${Math.round(rSum / cnt)}, ${Math.round(gSum / cnt)}, ${Math.round(bSum / cnt)})`;
-          ctx.fillRect(bx, by, blockDip + 0.5, blockDip + 0.5);
-        } else {
-          const spx = Math.round((bx + blockDip / 2) * scaleX);
-          const spy = Math.round((by + blockDip / 2) * scaleY);
-          const [r, g, b] = getBgPixelRgb(spx, spy);
-          ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
-          ctx.fillRect(bx, by, blockDip + 0.4, blockDip + 0.4);
-        }
+        const spx = Math.round((bx + blockDip / 2) * scaleX);
+        const spy = Math.round((by + blockDip / 2) * scaleY);
+        const [r, g, b] = getBgPixelRgb(spx, spy);
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+        ctx.fillRect(bx, by, blockDip + 0.4, blockDip + 0.4);
       }
     }
   }
@@ -1349,6 +1657,7 @@ function commitTextEditor() {
       outline: textOutline
     });
     redoStack = [];
+    invalidateCommittedAnno();
   }
   textEditor.value = "";
   textEditor.classList.add("hidden");
@@ -1356,16 +1665,36 @@ function commitTextEditor() {
   redrawAnnotations();
 }
 
-uiCanvas.addEventListener("pointerdown", (e) => {
+function isSnipUiChromeTarget(target) {
+  if (!target || typeof target.closest !== "function") return false;
+  return Boolean(
+    target.closest("#paintbar") ||
+    target.closest("#subbar") ||
+    target.closest("#custom-color-popover") ||
+    target.closest("#img-search-dropdown") ||
+    target.closest("#arrow-style-list") ||
+    target.closest("#text-editor")
+  );
+}
+
+// Listen on window (NOT just uiCanvas) so outermost 0px/1px screen edges on fractional DPI monitors ALWAYS start dragging!
+window.addEventListener("pointerdown", (e) => {
+  if (isSnipUiChromeTarget(e.target)) return;
   imgSearchDropdown.classList.add("hidden");
   arrowStyleList.classList.add("hidden");
   customColorPopover.classList.add("hidden");
+
+  const mx = Math.max(0, Math.min(viewCssW, e.clientX));
+  const my = Math.max(0, Math.min(viewCssH, e.clientY));
 
   if (e.button === 2) {
     e.preventDefault();
     commitTextEditor();
     if (draftAction && draftAction.tool === "linestrip" && polylineMode) {
-      if (draftAction.points.length >= 2) actions.push(draftAction);
+      if (draftAction.points.length >= 2) {
+        actions.push(draftAction);
+        invalidateCommittedAnno();
+      }
       draftAction = null;
       dragMode = null;
       redrawAnnotations();
@@ -1376,9 +1705,11 @@ uiCanvas.addEventListener("pointerdown", (e) => {
       actions = [];
       redoStack = [];
       activeGroup = null;
+      invalidateCommittedAnno();
       updateToolButtons();
       phase = "detecting";
-      rebuildCandidateChain(e.clientX, e.clientY);
+      notifyWorkState();
+      rebuildCandidateChain(mx, my);
       redrawAnnotations();
       renderUi();
     } else {
@@ -1389,8 +1720,6 @@ uiCanvas.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
   try { uiCanvas.setPointerCapture(e.pointerId); } catch {}
 
-  const mx = e.clientX;
-  const my = e.clientY;
   mousePos = { x: mx, y: my };
   hasCursor = true;
 
@@ -1403,7 +1732,7 @@ uiCanvas.addEventListener("pointerdown", (e) => {
 
   if (phase === "detecting") {
     // Snipaste exact click-vs-drag state machine: freeze hoverWin on mousedown;
-    // only collapse into rubber-band selection if cursor intentionally drags >= 6 physical pixels!
+    // collapse into rubber-band selection if cursor intentionally drags >= 5 physical pixels!
     isPressingDetect = true;
     dragStart = { x: Math.round(mx * scaleX) / scaleX, y: Math.round(my * scaleY) / scaleY };
     pressedHoverRect = hoverWin
@@ -1414,8 +1743,10 @@ uiCanvas.addEventListener("pointerdown", (e) => {
   }
 
   if (phase === "locked" && sel) {
+    const insideSel = pointInRect(sel, mx, my, activeGroup ? 4 : 0);
     const h = hitTestHandle(sel, mx, my);
-    if (h && !draftAction) {
+    // Only hijack into selection edge resize when NO drawing tool is active, or cursor is strictly OUTSIDE sel!
+    if (h && !draftAction && (!activeGroup || !pointInRect(sel, mx, my))) {
       dragMode = h.id;
       dragStart = { x: mx, y: my };
       origSel = { ...sel };
@@ -1423,11 +1754,12 @@ uiCanvas.addEventListener("pointerdown", (e) => {
       return;
     }
 
-    if (activeGroup && pointInRect(sel, mx, my)) {
+    if (activeGroup && insideSel) {
       if (activeGroup === "text") {
-        pendingTextPos = { x: mx, y: my };
-        textEditor.style.left = `${mx}px`;
-        textEditor.style.top = `${my}px`;
+        const pt = clampPointToSelection(mx, my, 6, 6);
+        pendingTextPos = pt;
+        textEditor.style.left = `${pt.x}px`;
+        textEditor.style.top = `${pt.y}px`;
         textEditor.style.color = strokeColor;
         textEditor.style.fontWeight = textBold ? "700" : "400";
         textEditor.style.fontStyle = textItalic ? "italic" : "normal";
@@ -1437,21 +1769,26 @@ uiCanvas.addEventListener("pointerdown", (e) => {
         return;
       }
       if (activeGroup === "counter") {
-        actions.push({ tool: "counter", x: mx, y: my, num: counterSeq++, color: strokeColor, width: groupWidths.counter });
+        const radius = 10 + groupWidths.counter * 0.8;
+        const pt = clampPointToSelection(mx, my, radius + 1.5);
+        actions.push({ tool: "counter", x: pt.x, y: pt.y, num: counterSeq++, color: strokeColor, width: groupWidths.counter });
         redoStack = [];
+        invalidateCommittedAnno();
         redrawAnnotations();
         return;
       }
       if (activeGroup === "linestrip") {
+        const pad = Math.max(1.5, groupWidths.linestrip * 0.55);
+        const pt = clampPointToSelection(mx, my, pad);
         if (polylineMode && draftAction && draftAction.tool === "linestrip") {
-          draftAction.points.push({ x: mx, y: my });
+          draftAction.points.push(pt);
           redrawAnnotations();
           return;
         }
         dragMode = "draw";
         draftAction = {
           tool: "linestrip",
-          points: [{ x: mx, y: my }, { x: mx, y: my }],
+          points: [pt, { ...pt }],
           color: strokeColor,
           width: groupWidths.linestrip,
           arrowStyle
@@ -1461,25 +1798,32 @@ uiCanvas.addEventListener("pointerdown", (e) => {
       }
 
       dragMode = "draw";
-      dragStart = { x: mx, y: my };
       if (["pen", "marker", "mosaic", "eraser"].includes(activeGroup)) {
+        const w = getCurrentWidth();
+        const pad = activeGroup === "pen" ? w / 2 : 0;
+        const pt = clampPointToSelection(mx, my, pad);
+        dragStart = pt;
         draftAction = {
           tool: activeGroup,
-          points: [{ x: mx, y: my }],
+          points: [pt],
           color: strokeColor,
-          width: getCurrentWidth(),
+          width: w,
           mosaicMode,
           strength: mosaicStrength
         };
       } else if (activeGroup === "shapes") {
+        const w = groupWidths.shapes;
+        const pad = shapeFilled ? 0 : w / 2;
+        const pt = clampPointToSelection(mx, my, pad);
+        dragStart = pt;
         draftAction = {
           tool: shapeSubType,
-          x0: mx,
-          y0: my,
-          x1: mx,
-          y1: my,
+          x0: pt.x,
+          y0: pt.y,
+          x1: pt.x,
+          y1: pt.y,
           color: strokeColor,
-          width: groupWidths.shapes,
+          width: w,
           fill: shapeFilled,
           alpha: shapeSemiAlpha ? 0.45 : 1.0
         };
@@ -1499,6 +1843,7 @@ uiCanvas.addEventListener("pointerdown", (e) => {
         isPressingDetect = false;
         pressedHoverRect = null;
         phase = "selecting";
+        notifyWorkState();
         dragMode = "new";
         dragStart = { x: Math.round(mx * scaleX) / scaleX, y: Math.round(my * scaleY) / scaleY };
         sel = snapRectToPhys({ x: dragStart.x, y: dragStart.y, w: 1 / scaleX, h: 1 / scaleY });
@@ -1518,8 +1863,8 @@ for (const barEl of [paintbar, subbar, customColorPopover, imgSearchDropdown, ar
 }
 
 window.addEventListener("pointermove", (e) => {
-  const mx = e.clientX;
-  const my = e.clientY;
+  const mx = Math.max(0, Math.min(viewCssW, e.clientX));
+  const my = Math.max(0, Math.min(viewCssH, e.clientY));
   const wasInactive = !hasCursor;
   mousePos = { x: mx, y: my };
   hasCursor = true;
@@ -1529,7 +1874,7 @@ window.addEventListener("pointermove", (e) => {
 
   if (isPressingDetect && dragStart) {
     const distPhys = Math.hypot((mx - dragStart.x) * scaleX, (my - dragStart.y) * scaleY);
-    if (distPhys >= 6) {
+    if (distPhys >= 5) {
       isPressingDetect = false;
       phase = "selecting";
       dragMode = "new";
@@ -1586,27 +1931,55 @@ window.addEventListener("pointermove", (e) => {
         h: origSel.h
       })
     );
+    invalidateCommittedAnno();
     scheduleRenderUi();
     return;
   }
 
   if (draftAction && draftAction.tool === "linestrip" && (dragMode === "draw" || polylineMode)) {
-    draftAction.points[draftAction.points.length - 1] = { x: mx, y: my };
+    const pad = getActionClampPad(draftAction);
+    let target = clampPointToSelection(mx, my, pad);
+    if (e.shiftKey && draftAction.points.length >= 2) {
+      shiftUsedInAction = true;
+      const prev = draftAction.points[draftAction.points.length - 2];
+      const dx = target.x - prev.x;
+      const dy = target.y - prev.y;
+      const dist = Math.hypot(dx, dy);
+      const snappedAng = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+      target = clampPointToSelection(prev.x + Math.cos(snappedAng) * dist, prev.y + Math.sin(snappedAng) * dist, pad);
+    }
+    draftAction.points[draftAction.points.length - 1] = target;
     scheduleRedrawAnnotations();
     return;
   }
 
   if (dragMode === "draw" && draftAction) {
+    const pad = getActionClampPad(draftAction);
     if (draftAction.points) {
       const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
       if (coalesced && coalesced.length > 0) {
-        for (const ce of coalesced) draftAction.points.push({ x: ce.clientX, y: ce.clientY });
+        for (const ce of coalesced) {
+          draftAction.points.push(clampPointToSelection(ce.clientX, ce.clientY, pad));
+        }
       } else {
-        draftAction.points.push({ x: mx, y: my });
+        draftAction.points.push(clampPointToSelection(mx, my, pad));
       }
     } else {
-      draftAction.x1 = mx;
-      draftAction.y1 = my;
+      // Strictly clamp rect/ellipse inside selection bounds inset by strokeWidth/2 so dragging past any border auto-completes that border cleanly!
+      let target = clampPointToSelection(mx, my, pad);
+      if (e.shiftKey && sel) {
+        shiftUsedInAction = true;
+        const dx = target.x - draftAction.x0;
+        const dy = target.y - draftAction.y0;
+        const sx = dx >= 0 ? 1 : -1;
+        const sy = dy >= 0 ? 1 : -1;
+        const maxDx = sx > 0 ? (sel.x + sel.w - pad) - draftAction.x0 : draftAction.x0 - (sel.x + pad);
+        const maxDy = sy > 0 ? (sel.y + sel.h - pad) - draftAction.y0 : draftAction.y0 - (sel.y + pad);
+        const side = Math.max(0, Math.min(Math.max(Math.abs(dx), Math.abs(dy)), maxDx, maxDy));
+        target = { x: draftAction.x0 + sx * side, y: draftAction.y0 + sy * side };
+      }
+      draftAction.x1 = target.x;
+      draftAction.y1 = target.y;
     }
     scheduleRedrawAnnotations();
     return;
@@ -1625,7 +1998,9 @@ window.addEventListener("pointermove", (e) => {
     if (dragMode.includes("n")) y0 = origSel.y + dy;
     if (dragMode.includes("s")) y1 = origSel.y + origSel.h + dy;
     sel = snapRectToPhys(clampRectToScreen(normalizeRect(x0, y0, x1, y1)));
+    invalidateCommittedAnno();
     scheduleRenderUi();
+    if (actions.length > 0) scheduleRedrawAnnotations();
     return;
   }
 
@@ -1633,7 +2008,7 @@ window.addEventListener("pointermove", (e) => {
     const h = hitTestHandle(sel, mx, my);
     if (h && !activeGroup) setCanvasCursor(h.cursor);
     else if (h && activeGroup && !pointInRect(sel, mx, my)) setCanvasCursor(h.cursor);
-    else if (activeGroup) setCanvasCursor(pointInRect(sel, mx, my) ? (activeGroup === "text" ? "text" : "crosshair") : "default");
+    else if (activeGroup) setCanvasCursor(pointInRect(sel, mx, my, 4) ? (activeGroup === "text" ? "text" : "crosshair") : "default");
     else if (pointInRect(sel, mx, my)) setCanvasCursor("move");
     else setCanvasCursor("crosshair");
   }
@@ -1646,12 +2021,13 @@ window.addEventListener("pointerup", (e) => {
   if (e && e.button !== undefined && e.button !== 0) return;
 
   if (isPressingDetect) {
-    // Clean click without >= 6px drag -> lock detected window/element cleanly!
+    // Clean click without >= 5px drag -> lock detected window/element cleanly!
     isPressingDetect = false;
     sel = snapRectToPhys(clampRectToScreen(pressedHoverRect || hoverWin || { x: 0, y: 0, w: viewCssW, h: viewCssH }));
     pressedHoverRect = null;
     phase = "locked";
     dragMode = null;
+    notifyWorkState();
     renderUi();
     if (sessionMode === "instant-ocr" && sel && sel.physW >= 12 && sel.physH >= 12) {
       finishWithAction("ocr");
@@ -1669,6 +2045,7 @@ window.addEventListener("pointerup", (e) => {
     dragMode = null;
     pressedHoverRect = null;
     if (sel) sel = snapRectToPhys(sel);
+    notifyWorkState();
     renderUi();
     if (sessionMode === "instant-ocr" && sel && sel.physW >= 12 && sel.physH >= 12) {
       finishWithAction("ocr");
@@ -1687,6 +2064,7 @@ window.addEventListener("pointerup", (e) => {
     draftAction = null;
     redoStack = [];
     dragMode = null;
+    invalidateCommittedAnno();
     redrawAnnotations();
   } else if (dragMode) {
     dragMode = null;
@@ -1694,11 +2072,13 @@ window.addEventListener("pointerup", (e) => {
   }
 });
 
-uiCanvas.addEventListener("dblclick", (e) => {
+window.addEventListener("dblclick", (e) => {
+  if (isSnipUiChromeTarget(e.target)) return;
   if (draftAction && draftAction.tool === "linestrip" && polylineMode) {
     actions.push(draftAction);
     draftAction = null;
     redoStack = [];
+    invalidateCommittedAnno();
     redrawAnnotations();
     return;
   }
@@ -1721,11 +2101,12 @@ window.addEventListener(
       return;
     }
     if (activeGroup) {
-      const cur = groupWidths[activeGroup] || 3;
+      const cur = groupWidths[activeGroup] || 2.5;
+      const step = activeGroup === "text" || activeGroup === "marker" || activeGroup === "mosaic" || activeGroup === "eraser" ? 1 : 0.5;
       const maxW = activeGroup === "text" ? 64 : 36;
       const minW = activeGroup === "text" ? 11 : 1;
-      groupWidths[activeGroup] = Math.max(minW, Math.min(maxW, cur + dir));
-      updateWheelDot();
+      groupWidths[activeGroup] = Math.round(Math.max(minW, Math.min(maxW, cur + dir * step)) * 10) / 10;
+      updatePresetButtons();
       if (!textEditor.classList.contains("hidden") && activeGroup === "text") {
         textEditor.style.fontSize = `${groupWidths.text}px`;
       }
@@ -1735,6 +2116,19 @@ window.addEventListener(
 );
 
 window.addEventListener("contextmenu", (e) => e.preventDefault());
+
+btnPresetThin.addEventListener("click", () => {
+  if (!activeGroup) return;
+  applyToolPreset(activeGroup, "thin", true);
+  const spec = TOOL_WIDTH_PRESETS[activeGroup];
+  if (spec) showSnipToast(`已切换：${spec.thinLabel} (${spec.thin}px)`, 800);
+});
+btnPresetThick.addEventListener("click", () => {
+  if (!activeGroup) return;
+  applyToolPreset(activeGroup, "thick", true);
+  const spec = TOOL_WIDTH_PRESETS[activeGroup];
+  if (spec) showSnipToast(`已切换：${spec.thickLabel} (${spec.thick}px)`, 800);
+});
 
 document.querySelectorAll(".sp-btn[data-group]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -1823,6 +2217,7 @@ document.getElementById("btn-txt-outline").addEventListener("click", (e) => {
 
 document.getElementById("btn-undo").addEventListener("click", () => undoAnnotation());
 document.getElementById("btn-redo").addEventListener("click", () => redoAnnotation());
+document.getElementById("btn-continue-snip").addEventListener("click", () => continueCaptureFromCurrent());
 document.getElementById("btn-ocr").addEventListener("click", () => finishWithAction("ocr"));
 document.getElementById("btn-pin-ocr").addEventListener("click", () => finishWithAction("pin-ocr"));
 document.getElementById("btn-ocr-search").addEventListener("click", () => finishWithAction("ocr-search"));
@@ -1844,14 +2239,39 @@ document.getElementById("btn-save").addEventListener("click", () => finishWithAc
 document.getElementById("btn-copy").addEventListener("click", () => finishWithAction("copy"));
 
 function undoAnnotation() {
-  if (actions.length === 0) return;
-  redoStack.push(actions.pop());
-  redrawAnnotations();
+  if (actions.length > 0) {
+    redoStack.push(actions.pop());
+    invalidateCommittedAnno();
+    redrawAnnotations();
+    return;
+  }
+  if (bakeUndoStack.length > 0) {
+    const snap = bakeUndoStack.pop();
+    bgCtx.save();
+    bgCtx.setTransform(1, 0, 0, 1, 0, 0);
+    bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+    bgCtx.drawImage(snap.canvas, 0, 0);
+    bgCtx.restore();
+    hasDirectSlotPixels = false;
+    cachedBgData = null;
+    invalidateBlurCache();
+    sel = snap.sel;
+    actions = snap.actions;
+    counterSeq = snap.counterSeq;
+    redoStack = [];
+    phase = "locked";
+    invalidateCommittedAnno();
+    notifyWorkState();
+    redrawAnnotations();
+    renderUi();
+    showSnipToast("已撤销至上一层标注", 1000);
+  }
 }
 
 function redoAnnotation() {
   if (redoStack.length === 0) return;
   actions.push(redoStack.pop());
+  invalidateCommittedAnno();
   redrawAnnotations();
 }
 
@@ -1951,6 +2371,7 @@ window.addEventListener("keydown", (e) => {
     isPressingDetect = false;
     sel = snapRectToPhys({ x: 0, y: 0, w: viewCssW, h: viewCssH });
     phase = "locked";
+    notifyWorkState();
     renderUi();
     return;
   }
@@ -1984,6 +2405,7 @@ window.addEventListener("keydown", (e) => {
     else historyIdx = Math.min(historyRects.length - 1, historyIdx + 1);
     sel = clampRectToScreen(historyRects[historyIdx]);
     phase = "locked";
+    notifyWorkState();
     renderUi();
     return;
   }
@@ -2041,7 +2463,15 @@ window.addEventListener("keydown", (e) => {
 
   if (phase === "locked" && !e.ctrlKey && !e.altKey && !e.metaKey) {
     const k = e.key.toLowerCase();
-    if (k === "o") finishWithAction("ocr");
+    if (k === "1" && activeGroup && TOOL_WIDTH_PRESETS[activeGroup]) {
+      applyToolPreset(activeGroup, "thin", true);
+      const spec = TOOL_WIDTH_PRESETS[activeGroup];
+      showSnipToast(`已切换：${spec.thinLabel} (${spec.thin}px)`, 800);
+    } else if (k === "2" && activeGroup && TOOL_WIDTH_PRESETS[activeGroup]) {
+      applyToolPreset(activeGroup, "thick", true);
+      const spec = TOOL_WIDTH_PRESETS[activeGroup];
+      showSnipToast(`已切换：${spec.thickLabel} (${spec.thick}px)`, 800);
+    } else if (k === "o") finishWithAction("ocr");
     else if (k === "g") finishWithAction("pin-ocr");
     else if (k === "s") finishWithAction("ocr-search");
     else if (k === "r") { activeGroup = "shapes"; updateToolButtons(); }

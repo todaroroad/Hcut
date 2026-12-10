@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const http = require("http");
 const { execFileSync } = require("child_process");
@@ -53,7 +54,9 @@ let isQuitting = false;
 const residentSnippers = new Map();
 let snipperActive = false;
 let snipperStarting = false;
+let snipperHasWork = false;
 let snipperHideTimer = null;
+let delayedSnipTimer = null;
 let restoreStudioOnCancel = false;
 let studioSavedPos = null;
 let activeSessionId = "";
@@ -111,6 +114,11 @@ if (!TEST_PORT) {
 }
 
 function handleCliCommand(argv) {
+  if (argv.includes("--quit")) {
+    isQuitting = true;
+    app.quit();
+    return;
+  }
   if (argv.includes("--hidden")) return;
   if (argv.includes("--snip")) startSnipSession("normal");
   else if (argv.includes("--ocr")) startSnipSession("instant-ocr");
@@ -208,11 +216,14 @@ function readLaunchAtLoginRegistry() {
 function applyLaunchAtLogin(enabled) {
   const want = Boolean(enabled);
   const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+  // Disable Electron's default AUMID login item (com.hcut.desktop) so HKCU\Run keeps ONLY the single canonical "Hcut" key
   try {
-    app.setLoginItemSettings({
-      openAtLogin: want,
-      path: exePath,
-      args: ["--hidden"]
+    app.setLoginItemSettings({ openAtLogin: false });
+  } catch {}
+  try {
+    execFileSync("reg.exe", ["delete", RUN_REG_KEY, "/v", "com.hcut.desktop", "/f"], {
+      windowsHide: true,
+      stdio: "ignore"
     });
   } catch {}
 
@@ -660,7 +671,26 @@ async function prewarmResidentSnipperPool() {
 
 async function startSnipSession(mode = "normal") {
   if (snipperStarting) return { ok: false, busy: true };
+  if (delayedSnipTimer) {
+    clearTimeout(delayedSnipTimer);
+    delayedSnipTimer = null;
+  }
   if (snipperActive) {
+    // If the user has already locked a selection or drawn annotations, pressing F1 / clicking Capture again
+    // bakes their drawn annotations cleanly onto the base layer and lets them continue cropping/annotating on top!
+    if (snipperHasWork) {
+      let continued = false;
+      for (const { win } of residentSnippers.values()) {
+        if (win && !win.isDestroyed()) {
+          win.webContents.send("snipper-continue-capture", { sessionId: activeSessionId, mode });
+          continued = true;
+        }
+      }
+      if (continued) {
+        snipperHasWork = false;
+        return { ok: true, continuedFromAnnotations: true };
+      }
+    }
     hideSnipperSession();
     return { ok: true, toggledOff: true };
   }
@@ -810,7 +840,29 @@ async function startSnipSession(mode = "normal") {
       entries.map(({ disp, entry }) => ({ win: entry.win, physBounds: disp.physBounds }))
     );
 
+    // CRITICAL for Windows 10/11 Start Menu, Context Menu & Taskbar (Shell_TrayWnd):
+    // Electron's own process owns the RegisterHotKey / Tray foreground activation token!
+    // Capture (BitBlt SRCCOPY|CAPTUREBLT) has ALREADY frozen the open Start Menu & Taskbar pixels above.
+    // Now steal foreground from Electron main process so live Start Menu dismisses beneath our frozen canvas
+    // and re-assert HWND_TOPMOST on every Snipper strictly ABOVE Shell_TrayWnd!
+    const allSnipperWins = entries.map(({ entry }) => entry.win).filter((w) => w && !w.isDestroyed());
+    try { app.focus({ steal: true }); } catch {}
+    if (cursorEntry && cursorEntry.entry.win && !cursorEntry.entry.win.isDestroyed()) {
+      try {
+        cursorEntry.entry.win.setAlwaysOnTop(true, "screen-saver", 1);
+        cursorEntry.entry.win.focus();
+        cursorEntry.entry.win.moveTop();
+      } catch {}
+    }
+    screenDaemon.reassertTopmostSnippers(allSnipperWins);
+    setTimeout(() => {
+      if (snipperActive && activeSessionId === sessionId) {
+        screenDaemon.reassertTopmostSnippers(allSnipperWins);
+      }
+    }, 24);
+
     snipperActive = true;
+    snipperHasWork = false;
     const totalShowMs = Math.round(performance.now() - tStart);
 
     // 4. Kick off async child-control enumeration in background (ThreadedWindowDetector equivalent)
@@ -836,8 +888,21 @@ async function startSnipSession(mode = "normal") {
   }
 }
 
+function startDelayedSnipSession(delayMs = 3000, mode = "normal") {
+  if (delayedSnipTimer) {
+    clearTimeout(delayedSnipTimer);
+    delayedSnipTimer = null;
+  }
+  const wait = Math.max(500, Math.min(15000, Number(delayMs) || 3000));
+  delayedSnipTimer = setTimeout(() => {
+    delayedSnipTimer = null;
+    startSnipSession(mode);
+  }, wait);
+}
+
 function hideSnipperSession() {
   snipperActive = false;
+  snipperHasWork = false;
   activeSessionId = "";
   activeCursorDisplayId = null;
   if (snipperHideTimer) {
@@ -1185,12 +1250,19 @@ function hkLabel(action) {
 }
 
 function refreshTrayMenu() {
-  if (!tray) return;
+  if (!tray || tray.isDestroyed()) return;
   const curTheme = config.general?.theme || "light";
   const menu = Menu.buildFromTemplate([
     {
       label: `截屏 (${hkLabel("snip")})`,
       click: () => startSnipSession("normal")
+    },
+    {
+      label: "延时截屏",
+      submenu: [
+        { label: "3 秒后截屏（适合截取开始菜单 / 右键菜单）", click: () => startDelayedSnipSession(3000, "normal") },
+        { label: "5 秒后截屏", click: () => startDelayedSnipSession(5000, "normal") }
+      ]
     },
     {
       label: `贴图 (${hkLabel("paste")})`,
@@ -1293,10 +1365,71 @@ function refreshTrayMenu() {
 
 function setupTray() {
   try {
+    if (tray && !tray.isDestroyed()) {
+      refreshTrayMenu();
+      return;
+    }
     tray = new Tray(ICON_ICO);
     tray.on("click", () => startSnipSession("normal"));
     refreshTrayMenu();
   } catch {}
+}
+
+const MTOOLBOX_CONFIG_DIR = path.join(os.homedir(), ".config", "m-toolbox");
+const MTOOLBOX_TRAY_PREFS = path.join(MTOOLBOX_CONFIG_DIR, "tray-prefs.json");
+const MTOOLBOX_HUB_ALIVE = path.join(MTOOLBOX_CONFIG_DIR, "hub.alive");
+let mToolboxTrayTimer = null;
+let mToolboxPrefsMtimeMs = -1;
+let mToolboxPrefsSize = -1;
+let mToolboxPrefHide = false;
+
+function isMToolboxHubAlive() {
+  try {
+    if (!fs.existsSync(MTOOLBOX_HUB_ALIVE)) return false;
+    const pid = Number(fs.readFileSync(MTOOLBOX_HUB_ALIVE, "utf8").trim());
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function shouldShowHcutTray() {
+  if (!isMToolboxHubAlive()) return true;
+  try {
+    if (!fs.existsSync(MTOOLBOX_TRAY_PREFS)) {
+      mToolboxPrefsMtimeMs = -1;
+      mToolboxPrefsSize = -1;
+      mToolboxPrefHide = false;
+      return true;
+    }
+    const st = fs.statSync(MTOOLBOX_TRAY_PREFS);
+    if (st.mtimeMs !== mToolboxPrefsMtimeMs || st.size !== mToolboxPrefsSize) {
+      const raw = fs.readFileSync(MTOOLBOX_TRAY_PREFS, "utf8");
+      mToolboxPrefsMtimeMs = st.mtimeMs;
+      mToolboxPrefsSize = st.size;
+      const parsed = JSON.parse(raw);
+      mToolboxPrefHide = Boolean(parsed && parsed.hcut === false);
+    }
+    return !mToolboxPrefHide;
+  } catch {
+    return !mToolboxPrefHide;
+  }
+}
+
+function syncMToolboxTrayVisibility() {
+  if (isQuitting) return;
+  const wantVisible = shouldShowHcutTray();
+  const hasTray = Boolean(tray && !tray.isDestroyed());
+  if (wantVisible && !hasTray) {
+    setupTray();
+  } else if (!wantVisible && hasTray) {
+    try {
+      tray.destroy();
+    } catch {}
+    tray = null;
+  }
 }
 
 /* =========================================================================
@@ -1424,6 +1557,19 @@ function setupIpcHandlers() {
     }
   });
 
+  ipcMain.on("snipper-work-state", (_e, { sessionId, hasWork }) => {
+    if (!snipperActive || activeSessionId !== sessionId) return;
+    snipperHasWork = Boolean(hasWork);
+  });
+
+  ipcMain.on("snipper-save-tool-presets", (_e, toolPresets) => {
+    if (!toolPresets || typeof toolPresets !== "object") return;
+    config.snip = { ...(config.snip || {}), toolPresets: { ...(config.snip?.toolPresets || {}), ...toolPresets } };
+    try {
+      saveConfig(config);
+    } catch {}
+  });
+
   ipcMain.on("snipper-cancel", () => {
     hideSnipperSession();
     if (restoreStudioOnCancel) {
@@ -1547,6 +1693,20 @@ function setupIpcHandlers() {
       screenDaemon.endPinDrag(rec.win);
     }
     rec.dragState = null;
+  });
+
+  ipcMain.on("pin-nudge", (event, { dx, dy }) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec || !rec.win || rec.win.isDestroyed()) return;
+    screenDaemon.nudgeWindowPhysical(rec.win, Number(dx) || 0, Number(dy) || 0);
+  });
+
+  ipcMain.on("pin-start-drag-file", (event, { imageDataUrl }) => {
+    const prep = ensureDragSearchPngSync(imageDataUrl);
+    if (!prep || !prep.filePath || !prep.icon) return;
+    try {
+      event.sender.startDrag({ file: prep.filePath, icon: prep.icon });
+    } catch {}
   });
 
   ipcMain.on("pin-resize", async (event, { width, height, anchorCenter = false, restoreExactPhysSize = false }) => {
@@ -2153,6 +2313,100 @@ function startTestControlServer(port) {
           res.end(JSON.stringify({ ok: true, exactPinChecks }));
           return;
         }
+        if (req.url === "/test-v110-features") {
+          const snipRes = await startSnipSession("normal");
+          await new Promise((r) => setTimeout(r, 80));
+          const firstEntry = Array.from(residentSnippers.values())[0];
+          const winHwnd = firstEntry ? screenDaemon.getHwndString(firstEntry.win) : null;
+          let suite = null;
+          if (firstEntry && firstEntry.win && !firstEntry.win.isDestroyed()) {
+            suite = await firstEntry.win.webContents.executeJavaScript(`(() => {
+              const hasTaskbarInWindows = localWindows.some((w) => w.cls === "Shell_TrayWnd" || w.cls === "SecondaryTrayWnd");
+              const bodyHasSnipActive = document.body.classList.contains("snip-active");
+
+              // 1. Test edge drag starting right at x=0 (left edge of Windows screen!)
+              phase = "detecting";
+              isPressingDetect = false;
+              manualDepthLocked = false;
+              window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 0, clientY: 200, bubbles: true }));
+              window.dispatchEvent(new PointerEvent("pointermove", { clientX: 240, clientY: 420, bubbles: true }));
+              window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 240, clientY: 420, bubbles: true }));
+              const edgeDragOk = phase === "locked" && sel && sel.physX0 === 0 && Math.round(sel.w) === 240 && Math.round(sel.h) === 220;
+
+              // 2. Test 2-preset 细框/粗框 and 细笔/粗笔 switching
+              activeGroup = "shapes";
+              updateToolButtons();
+              const shapeThinLbl = lblPresetThin.textContent;
+              const shapeThickLbl = lblPresetThick.textContent;
+              btnPresetThin.click();
+              const shapeThinW = groupWidths.shapes;
+              btnPresetThick.click();
+              const shapeThickW = groupWidths.shapes;
+
+              activeGroup = "pen";
+              updateToolButtons();
+              const penThinLbl = lblPresetThin.textContent;
+              const penThickLbl = lblPresetThick.textContent;
+              btnPresetThin.click();
+              const penThinW = groupWidths.pen;
+              btnPresetThick.click();
+              const penThickW = groupWidths.pen;
+
+              // 3. Test border-clamped complete rectangle (drag 120px ABOVE sel.y=200 -> y1 MUST clamp to sel.y + w/2!)
+              activeGroup = "shapes";
+              updateToolButtons();
+              btnPresetThick.click(); // 5px bold frame
+              setStrokeColor("#FF0000");
+              window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 40, clientY: 260, bubbles: true }));
+              window.dispatchEvent(new PointerEvent("pointermove", { clientX: 280, clientY: 80, bubbles: true }));
+              window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 280, clientY: 80, bubbles: true }));
+              const rectAct = actions[actions.length - 1];
+              const expectedTop = sel.y + rectAct.width / 2;
+              const expectedRight = sel.x + sel.w - rectAct.width / 2;
+              const borderClampOk =
+                rectAct &&
+                Math.abs(rectAct.y1 - expectedTop) < 0.05 &&
+                Math.abs(rectAct.x1 - expectedRight) < 0.05;
+
+              // 4. Test continuous layered screenshot (bake red rect into bgCanvas & continue snipping!)
+              const bakedOk = continueCaptureFromCurrent();
+              const phaseAfterBake = phase;
+              const bakeDepth = bakeUndoStack.length;
+              // Sample pixel right along the baked top border of the red box on bgCanvas!
+              const samplePx = Math.round(120 * scaleX);
+              const samplePy = Math.round((200 + 2.5) * scaleY);
+              const bakedRgb = getBgPixelRgb(samplePx, samplePy);
+              const bakedPixelIsRed = bakedRgb[0] > 200 && bakedRgb[1] < 40 && bakedRgb[2] < 40;
+
+              // Undo across bake boundary
+              undoAnnotation();
+              const undoRestoredLocked = phase === "locked" && actions.length === 1 && bakeUndoStack.length === 0;
+
+              return {
+                hasTaskbarInWindows,
+                bodyHasSnipActive,
+                edgeDragOk,
+                presets: { shapeThinLbl, shapeThickLbl, shapeThinW, shapeThickW, penThinLbl, penThickLbl, penThinW, penThickW },
+                borderClampOk,
+                bakedOk,
+                phaseAfterBake,
+                bakeDepth,
+                bakedRgb,
+                bakedPixelIsRed,
+                undoRestoredLocked
+              };
+            })()`);
+          }
+          // Keep Snipper visible for 120ms if caller wants to inspect HWND Z-order, or hide immediately if hide=true
+          if (parsed.hide !== false) hideSnipperSession();
+          res.end(JSON.stringify({ ok: true, snipRes: { captureMs: snipRes.captureMs, nativeMs: snipRes.nativeMs, totalShowMs: snipRes.totalShowMs }, winHwnd, suite }));
+          return;
+        }
+        if (req.url === "/hide-snip") {
+          hideSnipperSession();
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
         if (req.url === "/quit") {
           res.end(JSON.stringify({ ok: true }));
           setTimeout(() => {
@@ -2179,6 +2433,10 @@ app.on("window-all-closed", () => {});
 
 app.on("before-quit", () => {
   isQuitting = true;
+  if (mToolboxTrayTimer) {
+    clearInterval(mToolboxTrayTimer);
+    mToolboxTrayTimer = null;
+  }
   try {
     globalShortcut.unregisterAll();
   } catch {}
@@ -2193,6 +2451,11 @@ app.on("before-quit", () => {
 });
 
 app.whenReady().then(() => {
+  if (cliArgs.includes("--quit")) {
+    isQuitting = true;
+    app.quit();
+    return;
+  }
   config.general.launchAtLogin = readLaunchAtLoginRegistry();
   try {
     nativeTheme.themeSource = config.general?.theme || "light";
@@ -2215,7 +2478,15 @@ app.whenReady().then(() => {
   electron.screen.on("display-removed", () => prewarmResidentSnipperPool());
   electron.screen.on("display-metrics-changed", () => prewarmResidentSnipperPool());
 
-  setupTray();
+  syncMToolboxTrayVisibility();
+  try {
+    if (fs.existsSync(MTOOLBOX_CONFIG_DIR)) {
+      fs.watch(MTOOLBOX_CONFIG_DIR, () => {
+        try { syncMToolboxTrayVisibility(); } catch {}
+      });
+    }
+  } catch {}
+  mToolboxTrayTimer = setInterval(syncMToolboxTrayVisibility, 15000);
   registerAllHotkeys();
 
   if (TEST_PORT > 0) {

@@ -86,7 +86,8 @@ const DEFAULT_CONFIG = {
     autoDetectWindows: true,
     showMagnifier: true,
     hexColorDefault: false,
-    copyOnSelection: false
+    copyOnSelection: false,
+    toolPresets: {}
   },
   pin: {
     shadow: true,

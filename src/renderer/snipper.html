@@ -14,6 +14,9 @@
   <!-- Apple-Refined Snipaste Size Pill (CornerTipItem) -->
   <div id="size-badge" class="hidden">0 × 0</div>
 
+  <!-- Crisp Apple Glass Status Toast (for layered capture / preset feedback) -->
+  <div id="snip-toast" class="hidden" role="status" aria-live="polite"></div>
+
   <!-- Inline Text Annotation Editor -->
   <textarea id="text-editor" class="hidden" spellcheck="false"></textarea>
 
@@ -136,7 +139,7 @@
 
     <span class="sp-sep"></span>
 
-    <!-- Undo & Redo -->
+    <!-- Undo, Redo & Layered Continue Capture -->
     <button class="sp-btn" id="btn-undo" title="撤销 (Ctrl+Z)" disabled>
       <svg viewBox="0 0 16 16" width="15" height="15">
         <path d="M6.5 4L2.5 7.8l4 3.8V9.2c3.5 0 5.6 1.1 6.8 3.3-.4-3.8-2.6-6.1-6.8-6.1V4z" fill="currentColor"/>
@@ -145,6 +148,12 @@
     <button class="sp-btn" id="btn-redo" title="重做 (Ctrl+Y)" disabled>
       <svg viewBox="0 0 16 16" width="15" height="15">
         <path d="M9.5 4l4 3.8-4 3.8V9.2c-3.5 0-5.6 1.1-6.8 3.3.4-3.8 2.6-6.1 6.8-6.1V4z" fill="currentColor"/>
+      </svg>
+    </button>
+    <button class="sp-btn" id="btn-continue-snip" title="保留已画标注并在此基础上继续截取 (F1)">
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4.2 1.8v9.5a.5.5 0 00.5.5h9.5"/>
+        <path d="M1.8 4.2h9.5a.5.5 0 01.5.5v9.5"/>
       </svg>
     </button>
 
@@ -180,9 +189,17 @@
 
   <!-- Apple Liquid Glass Property Sub-Bar (paintbar1) -->
   <div id="subbar" class="hidden">
-    <button id="wheel-size-btn" title="画笔粗细 (滚动鼠标滚轮调节)">
-      <span id="wheel-size-dot"></span>
-    </button>
+    <div id="size-preset-group" role="group" aria-label="粗细预设">
+      <button type="button" class="size-preset-btn active" id="btn-preset-thin" data-preset="thin" title="细 (快捷键 1 · 滚轮可微调)">
+        <span class="preset-dot preset-dot-thin" aria-hidden="true"></span>
+        <span class="preset-label" id="lbl-preset-thin">细框</span>
+      </button>
+      <button type="button" class="size-preset-btn" id="btn-preset-thick" data-preset="thick" title="粗 (快捷键 2 · 滚轮可微调)">
+        <span class="preset-dot preset-dot-thick" aria-hidden="true"></span>
+        <span class="preset-label" id="lbl-preset-thick">粗框</span>
+      </button>
+    </div>
+    <span class="sp-sep"></span>
 
     <div class="sub-section hidden" id="sub-shapes">
       <button class="sp-sub-btn" id="btn-shape-alpha" title="半透明填充开关">
