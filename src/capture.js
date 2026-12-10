@@ -420,11 +420,9 @@ async function writeClipboardDataUrlPng(dataUrl) {
     const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(dataUrl || "");
     if (!m) return false;
     const buf = Buffer.from(m[1], "base64");
-    await electron.clipboard.write([
-      new electron.ClipboardItem({
-        "image/png": new Blob([buf], { type: "image/png" })
-      })
-    ]);
+    const img = electron.nativeImage.createFromBuffer(buf);
+    if (!img || img.isEmpty()) return false;
+    electron.clipboard.writeImage(img);
     return true;
   } catch {
     return false;
@@ -433,18 +431,9 @@ async function writeClipboardDataUrlPng(dataUrl) {
 
 async function readClipboardImageDataUrl() {
   try {
-    const items = await electron.clipboard.read();
-    for (const item of items) {
-      const types = item.types || [];
-      const imgType = types.find((t) => t.startsWith("image/"));
-      if (imgType) {
-        const blob = await item.getType(imgType);
-        const ab = await blob.arrayBuffer();
-        const buf = Buffer.from(ab);
-        if (buf.length > 0) {
-          return `data:${imgType};base64,${buf.toString("base64")}`;
-        }
-      }
+    const img = electron.clipboard.readImage();
+    if (img && !img.isEmpty()) {
+      return img.toDataURL();
     }
   } catch {}
   return null;
@@ -452,9 +441,10 @@ async function readClipboardImageDataUrl() {
 
 async function captureGlobalSelectedText() {
   const prevText = await readClipboardText();
-  let prevItems = null;
+  let prevImg = null;
   try {
-    prevItems = await electron.clipboard.read();
+    const img = electron.clipboard.readImage();
+    if (img && !img.isEmpty()) prevImg = img;
   } catch {}
 
   const sentinel = `__HCUT_SEL_${Date.now()}__`;
@@ -472,8 +462,8 @@ async function captureGlobalSelectedText() {
   const captured = nowText && nowText !== sentinel ? nowText.trim() : "";
 
   try {
-    if (prevItems && prevItems.length > 0) {
-      await electron.clipboard.write(prevItems);
+    if (prevImg) {
+      electron.clipboard.writeImage(prevImg);
     } else {
       await writeClipboardText(prevText);
     }

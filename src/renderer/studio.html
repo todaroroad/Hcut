@@ -15,7 +15,7 @@
         <span class="brand-name">Hcut</span>
         <span id="ocr-status" class="status-pill status-wait" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
-          <span id="ocr-status-text">PP-OCRv6 预热中</span>
+          <span id="ocr-status-text">OCR 程序预热中</span>
         </span>
       </div>
     </div>
@@ -94,7 +94,7 @@
             <span id="img-meta" class="card-sub">按 Alt+O 框选识屏，或 Ctrl+V 粘贴图像</span>
           </div>
           <div class="card-actions">
-            <button class="ap-ghost-btn" id="btn-reocr" disabled title="使用 PP-OCRv6 重新识别当前图像">
+            <button class="ap-ghost-btn" id="btn-reocr" disabled title="重新识别当前图像">
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M13.5 8a5.5 5.5 0 11-1.4-3.7"/>
                 <polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
@@ -127,6 +127,7 @@
             <div class="empty-sub">在截屏界面点击 OCR、按下快捷键、粘贴或拖入图片，可直接拖选文字或将图片拖入右侧搜图</div>
             <div class="kbd-row">
               <span class="kbd-chip"><kbd>F1</kbd> 截屏</span>
+              <span class="kbd-chip"><kbd>F2</kbd> 剪贴板翻译</span>
               <span class="kbd-chip"><kbd>Alt+O</kbd> 框选即识</span>
               <span class="kbd-chip"><kbd>Ctrl+V</kbd> 粘贴图像</span>
             </div>
@@ -177,6 +178,25 @@
               <span id="copy-all-label">复制全文</span>
             </button>
           </div>
+        </div>
+        <!-- Auto-Chunked Long-Text Translate Navigator (shown automatically when text exceeds Google Translate limit) -->
+        <div id="chunk-panel" class="chunk-panel hidden" aria-label="超长文本自动分块">
+          <div class="chunk-bar">
+            <div class="chunk-bar-left">
+              <span class="chunk-title">超长文本自动分块</span>
+              <span id="chunk-summary" class="chunk-badge">1 / 1 块</span>
+            </div>
+            <div class="chunk-bar-actions">
+              <button class="ap-ghost-btn chunk-nav-btn" id="btn-chunk-prev" title="上一块" aria-label="上一块">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="10 3.5 5.5 8 10 12.5"/></svg>
+              </button>
+              <button class="ap-ghost-btn chunk-nav-btn" id="btn-chunk-next" title="下一块" aria-label="下一块">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 3.5 10.5 8 6 12.5"/></svg>
+              </button>
+              <button class="ap-ghost-btn" id="btn-chunk-close" title="收起分块列表并恢复显示完整原文">看全文</button>
+            </div>
+          </div>
+          <div id="chunk-list" class="chunk-list" role="listbox" aria-label="分块列表"></div>
         </div>
         <textarea id="ocr-editor" spellcheck="false" placeholder="识别结果与全局选中文本将呈现在此。在上方原图或此处拖选任意词句，即可触发右侧多引擎即时搜索或翻译..."></textarea>
       </div>

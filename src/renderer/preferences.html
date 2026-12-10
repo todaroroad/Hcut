@@ -151,6 +151,17 @@
 
             <div class="setting-row">
               <div class="row-info">
+                <div class="row-title">剪贴板一键翻译 (Google 翻译)</div>
+                <div class="row-desc">读取剪贴板文字（或图片 OCR）送入工作台谷歌翻译，超字数自动左侧分块（默认 F2）</div>
+              </div>
+              <div class="hk-ctrl">
+                <span class="hk-pill" id="st-clipTranslate"></span>
+                <input class="hk-input" data-hk="clipTranslate" type="text" readonly aria-label="剪贴板翻译快捷键" />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
                 <div class="row-title">贴图 (Paste / Pin)</div>
                 <div class="row-desc">将剪贴板图像、纯文本或色值卡片悬浮置顶（默认 F3）</div>
               </div>
@@ -195,7 +206,7 @@
           </div>
 
           <div class="action-bar-inline">
-            <button class="ap-sec-btn" id="btn-reclaim" type="button">重新尝试抢占 F1 / F3 快捷键</button>
+            <button class="ap-sec-btn" id="btn-reclaim" type="button">重新尝试抢占 F1 / F2 / F3 快捷键</button>
           </div>
         </div>
 

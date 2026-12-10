@@ -37,6 +37,14 @@ const leftPane = document.getElementById("left-pane");
 const splitResizer = document.getElementById("split-resizer");
 const iconSun = document.getElementById("icon-sun");
 const iconMoon = document.getElementById("icon-moon");
+const chunkPanel = document.getElementById("chunk-panel");
+const chunkSummary = document.getElementById("chunk-summary");
+const chunkList = document.getElementById("chunk-list");
+const btnChunkPrev = document.getElementById("btn-chunk-prev");
+const btnChunkNext = document.getElementById("btn-chunk-next");
+const btnChunkClose = document.getElementById("btn-chunk-close");
+
+const GOOGLE_TR_CHUNK_LIMIT = 4200;
 
 let ocrRunner = null;
 let ocrInitPromise = null;
@@ -50,6 +58,9 @@ let selectedEngineId = "auto";
 let activeSelectionText = "";
 let hasActiveTab = false;
 let lastAutoSearchedText = "";
+let fullChunkSourceText = "";
+let translateChunks = [];
+let activeChunkIdx = -1;
 
 function setResolvedTheme(resolved) {
   const mode = resolved === "dark" ? "dark" : "light";
@@ -112,8 +123,8 @@ async function ensureOcrInitialized() {
     ocrRunner = runner;
     const initMs = Math.round(performance.now() - t0);
     ocrStatusEl.className = "status-pill status-ok";
-    ocrStatusText.textContent = `PP-OCRv6 就绪`;
-    ocrStatusEl.title = `离线推理引擎初始化耗时 ${initMs}ms`;
+    ocrStatusText.textContent = `OCR 程序已就绪`;
+    ocrStatusEl.title = `离线 OCR 引擎初始化耗时 ${initMs}ms`;
     ipcRenderer.send("studio-ocr-ready", { ready: true, initMs });
     return runner;
   })();
@@ -201,7 +212,18 @@ ipcRenderer.on("studio-load-task", async (_e, payload) => {
     applyConfigToUi();
   }
 
+  if (payload.mode === "clipboard-translate") {
+    const targetEngine = payload.preferredEngineId || "google_tr";
+    handleTranslateTextPipeline(payload.text || "", {
+      engineId: targetEngine,
+      focusTextMode: true
+    });
+    return;
+  }
+
   if (payload.mode === "text-search") {
+    clearTranslateChunks(false);
+    leftPane.classList.remove("translate-text-mode");
     ocrEditor.value = payload.text || "";
     updateCharCount();
     manualSearchInput.value = payload.text || "";
@@ -215,13 +237,218 @@ ipcRenderer.on("studio-load-task", async (_e, payload) => {
   if (payload.imageDataUrl) {
     await loadImageAndRecognize(payload.imageDataUrl, {
       autoSearchAll: Boolean(payload.autoSearchAll),
+      translateAllWithChunks: payload.mode === "image-ocr-translate",
       initialQuery: payload.initialQuery || "",
       preferredEngineId: payload.preferredEngineId || null
     });
   }
 });
 
+function splitTextIntoTranslateChunks(rawText, maxChars = GOOGLE_TR_CHUNK_LIMIT) {
+  const normalized = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxChars) return [normalized];
+
+  const chunks = [];
+  let pos = 0;
+  const total = normalized.length;
+
+  while (pos < total) {
+    while (pos < total && /\s/.test(normalized[pos])) pos++;
+    if (pos >= total) break;
+    if (total - pos <= maxChars) {
+      const tail = normalized.slice(pos).trim();
+      if (tail) chunks.push(tail);
+      break;
+    }
+
+    const endLimit = pos + maxChars;
+    let cut = -1;
+
+    // 1. Prefer paragraph boundary (\n\n) in the last 40% of window
+    const minPara = pos + Math.floor(maxChars * 0.6);
+    const paraIdx = normalized.lastIndexOf("\n\n", endLimit);
+    if (paraIdx >= minPara) {
+      cut = paraIdx + 2;
+    }
+
+    // 2. Else prefer single line break (\n)
+    if (cut < 0) {
+      const nlIdx = normalized.lastIndexOf("\n", endLimit);
+      if (nlIdx >= minPara) cut = nlIdx + 1;
+    }
+
+    // 3. Else prefer sentence punctuation
+    if (cut < 0) {
+      const minSent = pos + Math.floor(maxChars * 0.65);
+      for (let i = endLimit - 1; i >= minSent; i--) {
+        if (/[。！？.!?；;]/.test(normalized[i])) {
+          cut = i + 1;
+          break;
+        }
+      }
+    }
+
+    // 4. Else prefer whitespace so English words aren't split mid-word
+    if (cut < 0) {
+      const minSpace = pos + Math.floor(maxChars * 0.78);
+      for (let i = endLimit - 1; i >= minSpace; i--) {
+        if (normalized[i] === " " || normalized[i] === "\t") {
+          cut = i + 1;
+          break;
+        }
+      }
+    }
+
+    // 5. Fallback clean cut (never split UTF-16 surrogate pair)
+    if (cut < 0) {
+      cut = endLimit;
+      const code = normalized.charCodeAt(cut - 1);
+      if (code >= 0xd800 && code <= 0xdbff && cut > pos + 1) cut--;
+    }
+
+    const piece = normalized.slice(pos, cut).trim();
+    if (piece) chunks.push(piece);
+    pos = cut;
+  }
+
+  return chunks;
+}
+
+function clearTranslateChunks(restoreFullText = false) {
+  if (restoreFullText && fullChunkSourceText) {
+    ocrEditor.value = fullChunkSourceText;
+    updateCharCount();
+  }
+  fullChunkSourceText = "";
+  translateChunks = [];
+  activeChunkIdx = -1;
+  if (chunkPanel) chunkPanel.classList.add("hidden");
+  if (chunkList) chunkList.innerHTML = "";
+}
+
+function syncChunkActiveVisuals() {
+  if (!chunkList) return;
+  const total = translateChunks.length;
+  if (chunkSummary) {
+    chunkSummary.textContent = `第 ${activeChunkIdx + 1} / ${total} 块 · 共 ${fullChunkSourceText.length.toLocaleString()} 字`;
+  }
+  if (btnChunkPrev) btnChunkPrev.disabled = activeChunkIdx <= 0;
+  if (btnChunkNext) btnChunkNext.disabled = activeChunkIdx >= total - 1;
+
+  const cards = chunkList.querySelectorAll(".chunk-item");
+  cards.forEach((card, idx) => {
+    const active = idx === activeChunkIdx;
+    card.classList.toggle("active", active);
+    card.setAttribute("aria-selected", active ? "true" : "false");
+    if (active) {
+      card.scrollIntoView({ block: "nearest" });
+    }
+  });
+}
+
+function selectTranslateChunk(idx, dispatchTranslate = true) {
+  if (idx < 0 || idx >= translateChunks.length) return;
+  activeChunkIdx = idx;
+  const chunkText = translateChunks[idx];
+  ocrEditor.value = chunkText;
+  updateCharCount();
+  manualSearchInput.value = chunkText.replace(/\s*\n+\s*/g, " ");
+  syncChunkActiveVisuals();
+
+  if (dispatchTranslate && chunkText) {
+    triggerSearch(chunkText, {
+      engineId: selectedEngineId && selectedEngineId !== "auto" ? selectedEngineId : "google_tr",
+      newTab: false
+    });
+  }
+}
+
+function renderTranslateChunkCards() {
+  if (!chunkList) return;
+  chunkList.innerHTML = "";
+  translateChunks.forEach((piece, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chunk-item";
+    btn.dataset.chunkIdx = String(idx);
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", "false");
+
+    const head = document.createElement("div");
+    head.className = "chunk-item-head";
+
+    const pill = document.createElement("span");
+    pill.className = "chunk-idx-pill";
+    pill.textContent = `第 ${idx + 1} 块`;
+
+    const meta = document.createElement("span");
+    meta.className = "chunk-item-meta";
+    meta.textContent = `${piece.length.toLocaleString()} 字符`;
+
+    head.append(pill, meta);
+
+    const preview = document.createElement("div");
+    preview.className = "chunk-item-preview";
+    preview.textContent = piece.replace(/\s+/g, " ").slice(0, 140);
+
+    btn.append(head, preview);
+    btn.addEventListener("click", () => selectTranslateChunk(idx, true));
+    chunkList.appendChild(btn);
+  });
+}
+
+function handleTranslateTextPipeline(rawText, { engineId = "google_tr", focusTextMode = false } = {}) {
+  const targetEngine = engineId || "google_tr";
+  selectedEngineId = targetEngine;
+  if (engineSelect) engineSelect.value = targetEngine;
+  lastAutoSearchedText = "";
+
+  if (focusTextMode) {
+    leftPane.classList.toggle("translate-text-mode", !currentImageDataUrl);
+  }
+
+  const chunks = splitTextIntoTranslateChunks(rawText, GOOGLE_TR_CHUNK_LIMIT);
+  if (chunks.length <= 1) {
+    clearTranslateChunks(false);
+    const single = chunks[0] || "";
+    ocrEditor.value = single;
+    updateCharCount();
+    manualSearchInput.value = single.replace(/\s*\n+\s*/g, " ");
+    if (single) {
+      triggerSearch(single, { engineId: targetEngine, newTab: false });
+    } else {
+      manualSearchInput.focus();
+    }
+    return;
+  }
+
+  fullChunkSourceText = String(rawText || "");
+  translateChunks = chunks;
+  renderTranslateChunkCards();
+  chunkPanel.classList.remove("hidden");
+  selectTranslateChunk(0, true);
+}
+
+if (btnChunkPrev) {
+  btnChunkPrev.addEventListener("click", () => {
+    if (activeChunkIdx > 0) selectTranslateChunk(activeChunkIdx - 1, true);
+  });
+}
+if (btnChunkNext) {
+  btnChunkNext.addEventListener("click", () => {
+    if (activeChunkIdx >= 0 && activeChunkIdx < translateChunks.length - 1) {
+      selectTranslateChunk(activeChunkIdx + 1, true);
+    }
+  });
+}
+if (btnChunkClose) {
+  btnChunkClose.addEventListener("click", () => clearTranslateChunks(true));
+}
+
 async function loadImageAndRecognize(imageDataUrl, opts = {}) {
+  leftPane.classList.remove("translate-text-mode");
+  clearTranslateChunks(false);
   currentImageDataUrl = imageDataUrl;
   lastAutoSearchedText = "";
   ipcRenderer.send("studio-prepare-drag-file", imageDataUrl);
@@ -257,7 +484,12 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
       ipcRenderer.invoke("clipboard-write-text", txt);
     }
 
-    if (opts.initialQuery) {
+    if (opts.translateAllWithChunks && txt.trim()) {
+      handleTranslateTextPipeline(txt, {
+        engineId: opts.preferredEngineId || "google_tr",
+        focusTextMode: false
+      });
+    } else if (opts.initialQuery) {
       manualSearchInput.value = opts.initialQuery;
     } else if (opts.autoSearchAll && txt.trim()) {
       const q = smartCleanNewlines(txt).slice(0, 180);
@@ -410,7 +642,7 @@ function showFloatingEditBar(clientX, clientY, text) {
 }
 
 leftPane.addEventListener("mouseup", (e) => {
-  if (e.target.closest("#edit_b") || e.target.closest(".card-header") || e.target.closest("#img-drag-chip")) return;
+  if (e.target.closest("#edit_b") || e.target.closest(".card-header") || e.target.closest("#img-drag-chip") || e.target.closest("#chunk-panel")) return;
 
   setTimeout(() => {
     if (document.activeElement === ocrEditor) {
@@ -576,9 +808,18 @@ engineSelect.addEventListener("change", () => {
   if (q) triggerSearch(q, { newTab: false });
 });
 
-document.getElementById("btn-manual-go").addEventListener("click", () => triggerSearch(manualSearchInput.value, { newTab: false }));
+function executeManualSearch(newTab = false) {
+  const val = manualSearchInput.value.trim();
+  if (!val) return;
+  if (engineSelect.value === "google_tr" && val.length > GOOGLE_TR_CHUNK_LIMIT) {
+    handleTranslateTextPipeline(val, { engineId: "google_tr", focusTextMode: false });
+    return;
+  }
+  triggerSearch(val, { newTab });
+}
+document.getElementById("btn-manual-go").addEventListener("click", () => executeManualSearch(false));
 manualSearchInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") triggerSearch(manualSearchInput.value, { newTab: e.ctrlKey });
+  if (e.key === "Enter") executeManualSearch(e.ctrlKey);
 });
 
 document.getElementById("btn-mode-para").addEventListener("click", (e) => {
@@ -610,7 +851,13 @@ document.getElementById("btn-clean-breaks").addEventListener("click", () => {
   updateCharCount();
 });
 document.getElementById("btn-search-all").addEventListener("click", () => {
-  const q = smartCleanNewlines(ocrEditor.value).slice(0, 180);
+  const full = ocrEditor.value.trim();
+  if (!full) return;
+  if (engineSelect.value === "google_tr" && full.length > GOOGLE_TR_CHUNK_LIMIT) {
+    handleTranslateTextPipeline(full, { engineId: "google_tr", focusTextMode: false });
+    return;
+  }
+  const q = engineSelect.value === "google_tr" ? full : smartCleanNewlines(full).slice(0, 180);
   if (q) triggerSearch(q, { newTab: false });
 });
 document.getElementById("btn-copy-all").addEventListener("click", async () => {
@@ -677,7 +924,7 @@ function reportBrowserSlotBounds() {
 new ResizeObserver(() => reportBrowserSlotBounds()).observe(browserSlot);
 
 ipcRenderer.on("studio-ensure-browser-open", (_e, { query }) => {
-  if (query) manualSearchInput.value = query;
+  if (query) manualSearchInput.value = String(query).replace(/\s*\n+\s*/g, " ");
   hasActiveTab = true;
   browserPlaceholder.classList.add("hidden");
   reportBrowserSlotBounds();

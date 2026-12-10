@@ -124,6 +124,7 @@ function handleCliCommand(argv) {
   }
   if (argv.includes("--hidden")) return;
   if (argv.includes("--snip")) startSnipSession("normal");
+  else if (argv.includes("--translate")) triggerClipboardTranslate();
   else if (argv.includes("--ocr")) startSnipSession("instant-ocr");
   else if (argv.includes("--paste")) pasteToPinFromClipboard();
   else if (argv.includes("--search")) triggerGlobalSelectSearch();
@@ -263,6 +264,7 @@ function applyLaunchAtLogin(enabled) {
  * ========================================================================= */
 const FALLBACK_CANDIDATES = {
   snip: ["Alt+A", "CommandOrControl+Shift+A"],
+  clipTranslate: ["Alt+T", "CommandOrControl+Shift+T"],
   paste: ["Alt+X", "CommandOrControl+Shift+X"],
   togglePins: ["Alt+Shift+X"],
   ocrSnip: ["Alt+Shift+O"],
@@ -271,6 +273,7 @@ const FALLBACK_CANDIDATES = {
 
 const HOTKEY_HANDLERS = {
   snip: () => startSnipSession("normal"),
+  clipTranslate: () => triggerClipboardTranslate(),
   paste: () => pasteToPinFromClipboard(),
   togglePins: () => toggleAllPinsVisibility(),
   ocrSnip: () => startSnipSession("instant-ocr"),
@@ -486,14 +489,61 @@ function syncActiveSearchTabBounds() {
   } catch {}
 }
 
+async function injectGoogleTranslateText(wc, text) {
+  if (!wc || wc.isDestroyed()) return false;
+  try {
+    const ok = await wc.executeJavaScript(`(() => {
+      const value = ${JSON.stringify(String(text || ""))};
+      const ta = document.querySelector('textarea[aria-label], textarea.er8xn, textarea');
+      if (!ta) return false;
+      ta.focus();
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      if (setter) setter.call(ta, value);
+      else ta.value = value;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+function scheduleGoogleTranslateInjection(tab, text) {
+  const seq = (tab.gtInjectSeq || 0) + 1;
+  tab.gtInjectSeq = seq;
+  const wc = tab.view?.webContents;
+  if (!wc || wc.isDestroyed()) return;
+
+  const attempt = async (retriesLeft) => {
+    if (tab.gtInjectSeq !== seq || wc.isDestroyed()) return;
+    const ok = await injectGoogleTranslateText(wc, text);
+    if (!ok && retriesLeft > 0) {
+      setTimeout(() => attempt(retriesLeft - 1), 450);
+    }
+  };
+
+  wc.once("did-finish-load", () => {
+    setTimeout(() => attempt(4), 260);
+  });
+}
+
 function openSearchInStudio({ query, engineId = null, forceType = null, newTab = false, directUrl = null, titlePrefix = "" }) {
   const resolved = directUrl
     ? { url: directUrl, engineName: titlePrefix || "网页", engineId: "direct", query: query || directUrl }
     : resolveSearchUrl(config, query, engineId, forceType);
   if (!resolved) return null;
 
+  const isGoogleTranslate = resolved.engineId === "google_tr";
+  const encodedQueryLen = encodeURIComponent(String(resolved.query || "")).length;
+  const needsDirectTextareaInject = isGoogleTranslate && encodedQueryLen > 3200;
+  const targetNavUrl = needsDirectTextareaInject
+    ? "https://translate.google.com/?sl=auto&tl=zh-CN&op=translate"
+    : resolved.url;
+
   if (!config.search.openInBuiltinTab && !TEST_PORT) {
-    shell.openExternal(resolved.url);
+    shell.openExternal(targetNavUrl);
     return { mode: "external", ...resolved };
   }
 
@@ -513,9 +563,10 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
       id,
       view,
       title: `${resolved.engineName}: ${String(resolved.query).slice(0, 24)}`,
-      url: resolved.url,
+      url: targetNavUrl,
       engineName: resolved.engineName,
-      loading: true
+      loading: true,
+      gtInjectSeq: 0
     };
     searchTabs.set(id, tab);
 
@@ -545,19 +596,41 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
     });
   } else {
     tab.title = `${resolved.engineName}: ${String(resolved.query).slice(0, 24)}`;
-    tab.url = resolved.url;
     tab.engineName = resolved.engineName;
-    tab.loading = true;
   }
 
   activeSearchTabId = tab.id;
-  tab.view.webContents.loadURL(resolved.url).catch(() => {});
   if (studioWin && !studioWin.isDestroyed()) {
     studioWin.webContents.send("studio-ensure-browser-open", { query: resolved.query, engineId: resolved.engineId });
   }
   syncActiveSearchTabBounds();
+
+  const curUrl = tab.view?.webContents && !tab.view.webContents.isDestroyed() ? tab.view.webContents.getURL() || "" : "";
+  const alreadyOnGoogleTranslate = isGoogleTranslate && !newTab && /^https:\/\/translate\.google\./i.test(curUrl);
+  if (alreadyOnGoogleTranslate) {
+    tab.gtInjectSeq = (tab.gtInjectSeq || 0) + 1;
+    const seq = tab.gtInjectSeq;
+    injectGoogleTranslateText(tab.view.webContents, resolved.query).then((ok) => {
+      if (!ok && tab.gtInjectSeq === seq && tab.view && !tab.view.webContents.isDestroyed()) {
+        tab.url = targetNavUrl;
+        tab.loading = true;
+        if (needsDirectTextareaInject) scheduleGoogleTranslateInjection(tab, resolved.query);
+        tab.view.webContents.loadURL(targetNavUrl).catch(() => {});
+        broadcastTabsToStudio();
+      }
+    });
+    broadcastTabsToStudio();
+    return { mode: "builtin", tabId: tab.id, inPlaceInjected: true, ...resolved };
+  }
+
+  tab.url = targetNavUrl;
+  tab.loading = true;
+  if (needsDirectTextareaInject) {
+    scheduleGoogleTranslateInjection(tab, resolved.query);
+  }
+  tab.view.webContents.loadURL(targetNavUrl).catch(() => {});
   broadcastTabsToStudio();
-  return { mode: "builtin", tabId: tab.id, ...resolved };
+  return { mode: "builtin", tabId: tab.id, directTextareaInject: needsDirectTextareaInject, ...resolved };
 }
 
 /* =========================================================================
@@ -1444,6 +1517,47 @@ async function triggerGlobalSelectSearch(explicitText = null) {
 }
 
 /* =========================================================================
+ * 5b. Global Clipboard Google Translate with Auto-Chunking (F2)
+ * ========================================================================= */
+async function triggerClipboardTranslate(explicitText = null) {
+  if (snipperActive) {
+    if (snipperSessionStack.length > 0) {
+      suspendSnippersForExternalUi();
+      snipperSuspendedForStudio = true;
+    } else {
+      hideSnipperSession();
+    }
+  }
+
+  const clipText = explicitText !== null ? String(explicitText).trim() : (await readClipboardText()).trim();
+  if (clipText) {
+    sendStudioPayload({
+      mode: "clipboard-translate",
+      text: clipText,
+      preferredEngineId: "google_tr"
+    });
+    return { ok: true, kind: "text", length: clipText.length };
+  }
+
+  const clipImg = await readClipboardImageDataUrl();
+  if (clipImg) {
+    sendStudioPayload({
+      mode: "image-ocr-translate",
+      imageDataUrl: clipImg,
+      preferredEngineId: "google_tr"
+    });
+    return { ok: true, kind: "image-ocr" };
+  }
+
+  sendStudioPayload({
+    mode: "clipboard-translate",
+    text: "",
+    preferredEngineId: "google_tr"
+  });
+  return { ok: true, kind: "empty" };
+}
+
+/* =========================================================================
  * 6. Apple System Settings Preferences Dialog & System Tray
  * ========================================================================= */
 function openPreferencesWindow() {
@@ -1499,6 +1613,10 @@ function refreshTrayMenu() {
       ]
     },
     {
+      label: `剪贴板谷歌翻译 (${hkLabel("clipTranslate")})`,
+      click: () => triggerClipboardTranslate()
+    },
+    {
       label: `贴图 (${hkLabel("paste")})`,
       click: () => pasteToPinFromClipboard()
     },
@@ -1517,7 +1635,7 @@ function refreshTrayMenu() {
       click: () => triggerGlobalSelectSearch()
     },
     {
-      label: `打开识屏与搜索工作台${ocrStatus.ready ? " · PP-OCRv6 就绪" : ""}`,
+      label: `打开识屏与搜索工作台${ocrStatus.ready ? " · OCR 程序已就绪" : ""}`,
       click: () => showStudioWindow()
     },
     { type: "separator" },
@@ -1570,7 +1688,7 @@ function refreshTrayMenu() {
     },
     { type: "separator" },
     {
-      label: "重新抢占 F1 / F3 快捷键",
+      label: "重新抢占 F1 / F2 / F3 快捷键",
       click: () => registerAllHotkeys()
     },
     {
@@ -1592,7 +1710,7 @@ function refreshTrayMenu() {
     }
   ]);
   try {
-    tray.setToolTip(`Hcut — 截屏 (${hkLabel("snip")}) · 贴图 (${hkLabel("paste")}) · 识屏 (${hkLabel("ocrSnip")})`);
+    tray.setToolTip(`Hcut — 截屏 (${hkLabel("snip")}) · 翻译 (${hkLabel("clipTranslate")}) · 贴图 (${hkLabel("paste")}) · 识屏 (${hkLabel("ocrSnip")})`);
     tray.setContextMenu(menu);
   } catch {}
 }
@@ -2742,6 +2860,182 @@ function startTestControlServer(port) {
               afterPopCheck,
               snipperStillActiveAfterPop,
               mainStackLenAfterPop
+            })
+          );
+          return;
+        }
+        if (req.url === "/test-v112-features") {
+          // End-to-end verification for v1.1.2:
+          // 1. Layer 1: draw rect -> cancel tool -> dragging empty space inside sel MUST NOT move sel;
+          //    dragging right handle outward MUST expand sel; shrinking inward MUST stop at rect envelope;
+          //    clicking rect selects it, dragging moves ONLY the rect inside sel, Delete removes it, Ctrl+Z restores it!
+          // 2. Real OS Clipboard copy on BOTH Layer 2 (nested) and Layer 1 (after pop)!
+          // 3. F2 clipboard translate on 10,500-char text -> Studio defaults to google_tr, auto-splits into 3 left chunks,
+          //    OCR pill reads exact "OCR 程序已就绪", clicking chunk 2 switches cleanly!
+          const snipRes = await startSnipSession("normal");
+          await new Promise((r) => setTimeout(r, 90));
+          const firstEntry = Array.from(residentSnippers.values())[0];
+
+          const annoInteractCheck = await firstEntry.win.webContents.executeJavaScript(`(() => {
+            phase = "detecting";
+            isPressingDetect = false;
+            manualDepthLocked = false;
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 340, clientY: 320, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 340, clientY: 320, bubbles: true }));
+
+            // Draw a red rectangle inside sel (140,140 -> 240,220)
+            activeGroup = "shapes";
+            updateToolButtons();
+            setStrokeColor("#FF0000");
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 140, clientY: 140, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 240, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 240, clientY: 220, bubbles: true }));
+
+            // Cancel drawing tool (pointer selection mode)
+            activeGroup = null;
+            updateToolButtons();
+
+            const selXBefore = sel.x;
+            const selYBefore = sel.y;
+            // A. Try dragging EMPTY space inside sel (300, 280) -> sel MUST NOT move!
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 300, clientY: 280, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 260, clientY: 240, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 260, clientY: 240, bubbles: true }));
+            const selBlockedFromMoving = Math.abs(sel.x - selXBefore) < 0.01 && Math.abs(sel.y - selYBefore) < 0.01;
+
+            // B. Drag right 'e' blue handle dot outward from x=340 -> 420 -> sel MUST expand outward!
+            const selWBeforeExpand = sel.w;
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 340, clientY: 210, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 420, clientY: 210, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 420, clientY: 210, bubbles: true }));
+            const selWAfterExpand = Math.round(sel.w);
+            const handleExpandOutwardOk = selWAfterExpand >= Math.round(selWBeforeExpand) + 75;
+
+            // C. Try shrinking right handle past the rectangle's right edge (to x=180) -> MUST stop at rect right bound (~241)!
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: sel.x + sel.w, clientY: 210, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 180, clientY: 210, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 180, clientY: 210, bubbles: true }));
+            const selRightAfterShrink = sel.x + sel.w;
+            const rectBoundsNow = getActionBounds(actions[0]);
+            const handleShrinkClampedOk = selRightAfterShrink >= rectBoundsNow.x1 - 1;
+
+            // Expand right edge back out a bit so we have room to drag the rectangle
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: sel.x + sel.w, clientY: 210, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 360, clientY: 210, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 360, clientY: 210, bubbles: true }));
+
+            // D. Click top edge of red rect (190, 140) -> selects rect, drag +30px right, +20px down!
+            const rectX0Before = actions[0].x0;
+            const rectY0Before = actions[0].y0;
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 190, clientY: 140, bubbles: true }));
+            const selectedAfterClick = selectedActionIdx;
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 220, clientY: 160, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 220, clientY: 160, bubbles: true }));
+            const dxMoved = Math.round(actions[0].x0 - rectX0Before);
+            const dyMoved = Math.round(actions[0].y0 - rectY0Before);
+            const elementMovedOk = selectedAfterClick === 0 && dxMoved === 30 && dyMoved === 20;
+
+            // E. Delete selected element via Delete key -> actions.length becomes 0; Ctrl+Z -> restores it!
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true }));
+            const countAfterDelete = actions.length;
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true }));
+            const countAfterUndo = actions.length;
+
+            return {
+              selBlockedFromMoving,
+              selWAfterExpand,
+              handleExpandOutwardOk,
+              handleShrinkClampedOk,
+              selectedAfterClick,
+              dxMoved,
+              dyMoved,
+              elementMovedOk,
+              countAfterDelete,
+              countAfterUndo
+            };
+          })()`);
+
+          // 2. Push Layer 2 -> select small box on Layer 2 -> Copy via real finishWithAction("copy") -> verify OS clipboard actually contains PNG!
+          electron.clipboard.clear();
+          await new Promise((r) => setTimeout(r, 70));
+          const nestedRes = await startSnipSession("normal");
+          await new Promise((r) => setTimeout(r, 70));
+          await firstEntry.win.webContents.executeJavaScript(`(() => {
+            phase = "detecting";
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 120, clientY: 120, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 260, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 260, clientY: 220, bubbles: true }));
+            finishWithAction("copy");
+            return true;
+          })()`);
+          await new Promise((r) => setTimeout(r, 120));
+          const clipImgL2 = electron.clipboard.readImage();
+          const l2ClipboardSize = clipImgL2 && !clipImgL2.isEmpty() ? clipImgL2.getSize() : { width: 0, height: 0 };
+          const l1StillActiveAfterL2Copy = snipperActive && snipperSessionStack.length === 0;
+
+          // Now copy Layer 1 directly as well -> verify OS clipboard contains Layer 1's PNG!
+          electron.clipboard.clear();
+          await firstEntry.win.webContents.executeJavaScript(`(() => {
+            finishWithAction("copy");
+            return true;
+          })()`);
+          await new Promise((r) => setTimeout(r, 120));
+          const clipImgL1 = electron.clipboard.readImage();
+          const l1ClipboardSize = clipImgL1 && !clipImgL1.isEmpty() ? clipImgL1.getSize() : { width: 0, height: 0 };
+          const snipperClosedAfterL1Copy = !snipperActive;
+
+          // 3. Test F2 Clipboard Google Translate with 10,500-char text -> auto-chunked on the left!
+          const samplePara = "这是一段用于测试超长剪贴板文本自动分块翻译的真实中文段落，确保谷歌翻译不会因为超过五千字限制而被截断。This is a long English sentence mixed in to verify sentence-aware chunk splitting in Hcut Studio.\n\n";
+          let longText = "";
+          while (longText.length < 10500) longText += `[第${Math.floor(longText.length / samplePara.length) + 1}段] ${samplePara}`;
+          await writeClipboardText(longText);
+          const f2Res = await triggerClipboardTranslate();
+          await new Promise((r) => setTimeout(r, 320));
+
+          const studioCheck = await studioWin.webContents.executeJavaScript(`(() => {
+            const ocrText = document.getElementById("ocr-status-text")?.textContent?.trim() || "";
+            const engineVal = document.getElementById("engine-select")?.value || "";
+            const chunkPanelVisible = !document.getElementById("chunk-panel")?.classList.contains("hidden");
+            const chunkItems = document.querySelectorAll("#chunk-list .chunk-item");
+            const chunkCount = chunkItems.length;
+            const summaryBefore = document.getElementById("chunk-summary")?.textContent || "";
+            const inputLenChunk1 = (document.getElementById("manual-search-input")?.value || "").length;
+            const editorLenChunk1 = (document.getElementById("ocr-editor")?.value || "").length;
+            const chunk1Start = (document.getElementById("ocr-editor")?.value || "").slice(0, 20);
+
+            // Click chunk 2 on the left
+            if (chunkItems.length >= 2) chunkItems[1].click();
+            const summaryAfter = document.getElementById("chunk-summary")?.textContent || "";
+            const chunk2Start = (document.getElementById("ocr-editor")?.value || "").slice(0, 20);
+            const activeAfterClick = chunkItems[1]?.classList.contains("active") || false;
+            return {
+              ocrText,
+              engineVal,
+              chunkPanelVisible,
+              chunkCount,
+              summaryBefore,
+              inputLenChunk1,
+              editorLenChunk1,
+              summaryAfter,
+              chunkSwitched: chunk1Start !== chunk2Start && activeAfterClick
+            };
+          })()`);
+
+          res.end(
+            JSON.stringify({
+              ok: true,
+              hotkeyF2Registered: Boolean(hotkeyStatus.clipTranslate?.ok),
+              hotkeyF2Active: hotkeyStatus.clipTranslate?.active || "",
+              snipRes: { totalShowMs: snipRes.totalShowMs },
+              nestedRes: { nested: nestedRes.nested, layerDepth: nestedRes.layerDepth },
+              annoInteractCheck,
+              l2ClipboardSize,
+              l1StillActiveAfterL2Copy,
+              l1ClipboardSize,
+              snipperClosedAfterL1Copy,
+              f2Res,
+              studioCheck
             })
           );
           return;

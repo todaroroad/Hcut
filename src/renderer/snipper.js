@@ -213,9 +213,29 @@ const groupWidths = {
 let strokeColor = "#FF3B30";
 let counterSeq = 1;
 let actions = [];
+let undoStack = [];
 let redoStack = [];
 let draftAction = null;
 let pendingTextPos = null;
+let selectedActionIdx = -1;
+let dragActionOrig = null;
+let dragActionBounds0 = null;
+let dragActionMoved = false;
+let editingTextIdx = -1;
+
+function cloneActionItem(a) {
+  return a && a.points ? { ...a, points: a.points.map((p) => ({ ...p })) } : { ...a };
+}
+
+function cloneActionsList(list) {
+  return (list || []).map(cloneActionItem);
+}
+
+function pushUndoSnapshot() {
+  undoStack.push(cloneActionsList(actions));
+  if (undoStack.length > 60) undoStack.shift();
+  redoStack = [];
+}
 
 function applyToolPreset(group, mode, persist = false) {
   const spec = TOOL_WIDTH_PRESETS[group];
@@ -449,8 +469,14 @@ ipcRenderer.on("snipper-reset", () => {
   phase = "detecting";
   activeGroup = null;
   actions = [];
+  undoStack = [];
   redoStack = [];
   draftAction = null;
+  selectedActionIdx = -1;
+  dragActionOrig = null;
+  dragActionBounds0 = null;
+  dragActionMoved = false;
+  editingTextIdx = -1;
   clearRendererSessionStack();
   currentLayerDepth = 1;
   hasCursor = false;
@@ -580,8 +606,10 @@ function pushCurrentSessionToStack() {
     candidateDepthIdx,
     manualDepthLocked,
     manualDepthAnchor: { ...manualDepthAnchor },
-    actions: actions.map((a) => (a.points ? { ...a, points: a.points.map((p) => ({ ...p })) } : { ...a })),
-    redoStack: redoStack.map((a) => (a.points ? { ...a, points: a.points.map((p) => ({ ...p })) } : { ...a })),
+    actions: cloneActionsList(actions),
+    undoStack: undoStack.map(cloneActionsList),
+    redoStack: redoStack.map(cloneActionsList),
+    selectedActionIdx,
     counterSeq,
     activeGroup,
     shapeSubType,
@@ -653,10 +681,16 @@ ipcRenderer.on("snipper-pop-session", (_e, payload) => {
   manualDepthLocked = Boolean(saved.manualDepthLocked);
   manualDepthAnchor = saved.manualDepthAnchor || { x: -9999, y: -9999 };
   actions = saved.actions || [];
+  undoStack = saved.undoStack || [];
   redoStack = saved.redoStack || [];
+  selectedActionIdx = typeof saved.selectedActionIdx === "number" && saved.selectedActionIdx < actions.length ? saved.selectedActionIdx : -1;
   draftAction = null;
   dragMode = null;
   origSel = null;
+  dragActionOrig = null;
+  dragActionBounds0 = null;
+  dragActionMoved = false;
+  editingTextIdx = -1;
   isPressingDetect = false;
   pressedHoverRect = null;
   counterSeq = saved.counterSeq || 1;
@@ -814,8 +848,14 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   phase = "detecting";
   activeGroup = null;
   actions = [];
+  undoStack = [];
   redoStack = [];
   draftAction = null;
+  selectedActionIdx = -1;
+  dragActionOrig = null;
+  dragActionBounds0 = null;
+  dragActionMoved = false;
+  editingTextIdx = -1;
   counterSeq = 1;
   latestAccRect = null;
   cachedBgData = null;
@@ -897,7 +937,13 @@ ipcRenderer.on("snipper-clear-other-selection", () => {
   shiftUsedInAction = false;
   phase = "detecting";
   actions = [];
+  undoStack = [];
   redoStack = [];
+  selectedActionIdx = -1;
+  dragActionOrig = null;
+  dragActionBounds0 = null;
+  dragActionMoved = false;
+  editingTextIdx = -1;
   activeGroup = null;
   hasCursor = false;
   invalidateCommittedAnno();
@@ -1122,6 +1168,227 @@ function getActionClampPad(act) {
   return 0;
 }
 
+function pointToSegmentDist(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function getActionBounds(act) {
+  if (!act) return null;
+  if (act.tool === "rect" || act.tool === "ellipse") {
+    const r = normalizeRect(act.x0, act.y0, act.x1, act.y1);
+    const pad = act.fill ? 0 : (act.width || 2) / 2;
+    return { x0: r.x - pad, y0: r.y - pad, x1: r.x + r.w + pad, y1: r.y + r.h + pad };
+  }
+  if (act.points && act.points.length > 0) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of act.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const pad =
+      act.tool === "mosaic"
+        ? act.width || 12
+        : act.tool === "linestrip"
+        ? Math.max(4, (act.width || 2.5) * 1.4)
+        : (act.width || 2.5) / 2;
+    return { x0: minX - pad, y0: minY - pad, x1: maxX + pad, y1: maxY + pad };
+  }
+  if (act.tool === "counter") {
+    const radius = 10 + (act.width || 3) * 0.8 + 1.5;
+    return { x0: act.x - radius, y0: act.y - radius, x1: act.x + radius, y1: act.y + radius };
+  }
+  if (act.tool === "text" && act.text) {
+    const fs = Math.max(12, act.width || 16);
+    const lines = act.text.split(/\r?\n/);
+    annoCtx.save();
+    annoCtx.font = `${act.italic ? "italic " : ""}${act.bold ? "700 " : "400 "}${fs}px -apple-system, "Microsoft YaHei UI", sans-serif`;
+    let maxW = 16;
+    for (const ln of lines) {
+      const w = annoCtx.measureText(ln || " ").width;
+      if (w > maxW) maxW = w;
+    }
+    annoCtx.restore();
+    const pad = act.outline ? 2 : 1;
+    return { x0: act.x - pad, y0: act.y - pad, x1: act.x + maxW + pad, y1: act.y + lines.length * fs * 1.32 + pad };
+  }
+  return null;
+}
+
+function getAllAnnotationsEnvelope() {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const act of actions) {
+    if (!act || act.tool === "eraser") continue;
+    const b = getActionBounds(act);
+    if (!b) continue;
+    if (b.x0 < x0) x0 = b.x0;
+    if (b.y0 < y0) y0 = b.y0;
+    if (b.x1 > x1) x1 = b.x1;
+    if (b.y1 > y1) y1 = b.y1;
+  }
+  if (!Number.isFinite(x0)) return null;
+  if (sel) {
+    x0 = Math.max(sel.x, x0);
+    y0 = Math.max(sel.y, y0);
+    x1 = Math.min(sel.x + sel.w, x1);
+    y1 = Math.min(sel.y + sel.h, y1);
+  }
+  return { x0, y0, x1, y1 };
+}
+
+function hitTestAction(act, mx, my) {
+  if (!act || act.tool === "eraser") return false;
+  if (act.tool === "rect") {
+    const r = normalizeRect(act.x0, act.y0, act.x1, act.y1);
+    const tol = Math.max(7, (act.width || 2) / 2 + 5);
+    if (act.fill || (r.w <= 34 && r.h <= 34)) {
+      return mx >= r.x - tol && mx <= r.x + r.w + tol && my >= r.y - tol && my <= r.y + r.h + tol;
+    }
+    const inOuter = mx >= r.x - tol && mx <= r.x + r.w + tol && my >= r.y - tol && my <= r.y + r.h + tol;
+    if (!inOuter) return false;
+    const nearLeft = Math.abs(mx - r.x) <= tol;
+    const nearRight = Math.abs(mx - (r.x + r.w)) <= tol;
+    const nearTop = Math.abs(my - r.y) <= tol;
+    const nearBottom = Math.abs(my - (r.y + r.h)) <= tol;
+    return nearLeft || nearRight || nearTop || nearBottom;
+  }
+  if (act.tool === "ellipse") {
+    const r = normalizeRect(act.x0, act.y0, act.x1, act.y1);
+    const rx = Math.max(2, r.w / 2);
+    const ry = Math.max(2, r.h / 2);
+    const cx = r.x + rx;
+    const cy = r.y + ry;
+    const tol = Math.max(7, (act.width || 2) / 2 + 5);
+    const norm = Math.hypot((mx - cx) / rx, (my - cy) / ry);
+    if (act.fill || (r.w <= 34 && r.h <= 34)) return norm <= 1 + tol / Math.min(rx, ry);
+    return Math.abs(norm - 1) * Math.min(rx, ry) <= tol;
+  }
+  if (act.points && act.points.length > 0) {
+    const tol =
+      act.tool === "mosaic"
+        ? Math.max(8, (act.width || 12) + 2)
+        : act.tool === "linestrip"
+        ? Math.max(8, (act.width || 2.5) * 1.8)
+        : Math.max(7, (act.width || 2.5) / 2 + 5);
+    if (act.points.length === 1) {
+      return Math.hypot(mx - act.points[0].x, my - act.points[0].y) <= tol;
+    }
+    for (let i = 0; i < act.points.length - 1; i++) {
+      if (pointToSegmentDist(mx, my, act.points[i].x, act.points[i].y, act.points[i + 1].x, act.points[i + 1].y) <= tol) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (act.tool === "counter") {
+    const radius = 10 + (act.width || 3) * 0.8;
+    return Math.hypot(mx - act.x, my - act.y) <= radius + 4;
+  }
+  if (act.tool === "text") {
+    const b = getActionBounds(act);
+    return b ? mx >= b.x0 - 5 && mx <= b.x1 + 5 && my >= b.y0 - 5 && my <= b.y1 + 5 : false;
+  }
+  return false;
+}
+
+function findTopmostActionAt(mx, my) {
+  for (let i = actions.length - 1; i >= 0; i--) {
+    if (hitTestAction(actions[i], mx, my)) return i;
+  }
+  return -1;
+}
+
+function hitTestCornerHandleOnly(r, mx, my) {
+  for (const h of getHandlePoints(r)) {
+    if (Math.hypot(mx - h.x, my - h.y) <= 8.5) return h;
+  }
+  return null;
+}
+
+function translateActionClamped(origAct, origBounds, dx, dy) {
+  let cdx = dx;
+  let cdy = dy;
+  if (sel && origBounds) {
+    const minDx = sel.x - origBounds.x0;
+    const maxDx = sel.x + sel.w - origBounds.x1;
+    const minDy = sel.y - origBounds.y0;
+    const maxDy = sel.y + sel.h - origBounds.y1;
+    cdx = minDx <= maxDx ? Math.max(minDx, Math.min(maxDx, dx)) : 0;
+    cdy = minDy <= maxDy ? Math.max(minDy, Math.min(maxDy, dy)) : 0;
+  }
+  const next = cloneActionItem(origAct);
+  if (next.tool === "rect" || next.tool === "ellipse") {
+    next.x0 += cdx;
+    next.y0 += cdy;
+    next.x1 += cdx;
+    next.y1 += cdy;
+  } else if (next.points) {
+    for (const p of next.points) {
+      p.x += cdx;
+      p.y += cdy;
+    }
+  } else if (typeof next.x === "number" && typeof next.y === "number") {
+    next.x += cdx;
+    next.y += cdy;
+  }
+  return { next, cdx, cdy };
+}
+
+function deleteSelectedAction() {
+  if (selectedActionIdx < 0 || selectedActionIdx >= actions.length) return false;
+  pushUndoSnapshot();
+  actions.splice(selectedActionIdx, 1);
+  selectedActionIdx = -1;
+  invalidateCommittedAnno();
+  redrawAnnotations();
+  renderUi();
+  return true;
+}
+
+function drawSelectedActionIndicator() {
+  if (phase !== "locked" || !sel || activeGroup || selectedActionIdx < 0 || selectedActionIdx >= actions.length) return;
+  const b = getActionBounds(actions[selectedActionIdx]);
+  if (!b) return;
+  const pad = 4;
+  const x = Math.max(sel.x, b.x0 - pad);
+  const y = Math.max(sel.y, b.y0 - pad);
+  const x1 = Math.min(sel.x + sel.w, b.x1 + pad);
+  const y1 = Math.min(sel.y + sel.h, b.y1 + pad);
+  const w = Math.max(4, x1 - x);
+  const h = Math.max(4, y1 - y);
+  uiCtx.save();
+  uiCtx.strokeStyle = "#FFFFFF";
+  uiCtx.lineWidth = 2.2;
+  uiCtx.setLineDash([4, 3]);
+  uiCtx.strokeRect(x, y, w, h);
+  uiCtx.strokeStyle = APPLE_BLUE;
+  uiCtx.lineWidth = 1.25;
+  uiCtx.setLineDash([4, 3]);
+  uiCtx.strokeRect(x, y, w, h);
+  uiCtx.setLineDash([]);
+  for (const [cx, cy] of [
+    [x, y],
+    [x + w, y],
+    [x, y + h],
+    [x + w, y + h]
+  ]) {
+    uiCtx.beginPath();
+    uiCtx.arc(cx, cy, 3, 0, Math.PI * 2);
+    uiCtx.fillStyle = "#FFFFFF";
+    uiCtx.fill();
+    uiCtx.lineWidth = 1.25;
+    uiCtx.strokeStyle = APPLE_BLUE;
+    uiCtx.stroke();
+  }
+  uiCtx.restore();
+}
+
 function drawRoundRectPath(ctx, x, y, w, h, r) {
   if (typeof ctx.roundRect === "function") {
     ctx.beginPath();
@@ -1219,6 +1486,7 @@ function renderUi() {
 
   if (sr) {
     if (phase === "locked") {
+      drawSelectedActionIndicator();
       uiCtx.save();
       for (const h of getHandlePoints(sr)) {
         uiCtx.beginPath();
@@ -1237,7 +1505,7 @@ function renderUi() {
     }
   }
 
-  const isResizing = dragMode && !["new", "move", "draw"].includes(dragMode);
+  const isResizing = dragMode && !["new", "move", "draw", "move-action"].includes(dragMode);
   const showMag =
     hasCursor &&
     config.snip?.showMagnifier !== false &&
@@ -1473,7 +1741,7 @@ function redrawAnnotations() {
   annoCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   annoCtx.clearRect(0, 0, W + 2, H + 2);
   if (!sel) {
-    document.getElementById("btn-undo").disabled = actions.length === 0;
+    document.getElementById("btn-undo").disabled = undoStack.length === 0;
     document.getElementById("btn-redo").disabled = redoStack.length === 0;
     return;
   }
@@ -1498,7 +1766,7 @@ function redrawAnnotations() {
     annoCtx.restore();
   }
 
-  document.getElementById("btn-undo").disabled = actions.length === 0;
+  document.getElementById("btn-undo").disabled = undoStack.length === 0;
   document.getElementById("btn-redo").disabled = redoStack.length === 0;
 }
 
@@ -1796,7 +2064,26 @@ function drawMosaicOrBlur(ctx, points, brushRadius, mode, strength) {
 function commitTextEditor() {
   if (textEditor.classList.contains("hidden")) return;
   const val = textEditor.value.trim();
-  if (val && pendingTextPos) {
+  if (editingTextIdx >= 0 && editingTextIdx < actions.length) {
+    pushUndoSnapshot();
+    if (val) {
+      actions[editingTextIdx] = {
+        ...actions[editingTextIdx],
+        text: val,
+        color: strokeColor,
+        width: groupWidths.text,
+        bold: textBold,
+        italic: textItalic,
+        outline: textOutline
+      };
+    } else {
+      actions.splice(editingTextIdx, 1);
+      selectedActionIdx = -1;
+    }
+    editingTextIdx = -1;
+    invalidateCommittedAnno();
+  } else if (val && pendingTextPos) {
+    pushUndoSnapshot();
     actions.push({
       tool: "text",
       x: pendingTextPos.x,
@@ -1808,13 +2095,14 @@ function commitTextEditor() {
       italic: textItalic,
       outline: textOutline
     });
-    redoStack = [];
     invalidateCommittedAnno();
   }
   textEditor.value = "";
   textEditor.classList.add("hidden");
   pendingTextPos = null;
+  editingTextIdx = -1;
   redrawAnnotations();
+  renderUi();
 }
 
 function isSnipUiChromeTarget(target) {
@@ -1844,6 +2132,7 @@ window.addEventListener("pointerdown", (e) => {
     commitTextEditor();
     if (draftAction && draftAction.tool === "linestrip" && polylineMode) {
       if (draftAction.points.length >= 2) {
+        pushUndoSnapshot();
         actions.push(draftAction);
         invalidateCommittedAnno();
       }
@@ -1855,7 +2144,9 @@ window.addEventListener("pointerdown", (e) => {
     if (phase === "locked") {
       sel = null;
       actions = [];
+      undoStack = [];
       redoStack = [];
+      selectedActionIdx = -1;
       activeGroup = null;
       invalidateCommittedAnno();
       updateToolButtons();
@@ -1895,20 +2186,52 @@ window.addEventListener("pointerdown", (e) => {
 
   if (phase === "locked" && sel) {
     const insideSel = pointInRect(sel, mx, my, activeGroup ? 4 : 0);
-    const h = hitTestHandle(sel, mx, my);
-    // Only hijack into selection edge resize when NO drawing tool is active, or cursor is strictly OUTSIDE sel!
-    if (h && !draftAction && (!activeGroup || !pointInRect(sel, mx, my))) {
-      dragMode = h.id;
-      dragStart = { x: mx, y: my };
-      origSel = { ...sel };
-      renderUi();
-      return;
+    const dotHandle = hitTestCornerHandleOnly(sel, mx, my);
+    const edgeHandle = hitTestHandle(sel, mx, my);
+
+    // 1. Selection resize handles:
+    //    - 8 blue handle dots ALWAYS allow resizing/expanding outward.
+    //    - When !activeGroup & annotations exist, clicking an annotation element INSIDE sel selects/moves that element
+    //      instead of grabbing the selection border; clicking outside/on-dot still expands sel outward!
+    if (!draftAction) {
+      if (dotHandle && (!activeGroup || !pointInRect(sel, mx, my))) {
+        selectedActionIdx = -1;
+        dragMode = dotHandle.id;
+        dragStart = { x: mx, y: my };
+        origSel = { ...sel };
+        renderUi();
+        return;
+      }
+      if (!activeGroup && actions.length > 0 && pointInRect(sel, mx, my)) {
+        const hitIdx = findTopmostActionAt(mx, my);
+        if (hitIdx >= 0) {
+          selectedActionIdx = hitIdx;
+          dragMode = "move-action";
+          dragStart = { x: mx, y: my };
+          dragActionOrig = cloneActionItem(actions[hitIdx]);
+          dragActionBounds0 = getActionBounds(dragActionOrig);
+          dragActionMoved = false;
+          setCanvasCursor("grabbing");
+          renderUi();
+          return;
+        }
+      }
+      if (edgeHandle && (!activeGroup || !pointInRect(sel, mx, my))) {
+        selectedActionIdx = -1;
+        dragMode = edgeHandle.id;
+        dragStart = { x: mx, y: my };
+        origSel = { ...sel };
+        renderUi();
+        return;
+      }
     }
 
     if (activeGroup && insideSel) {
+      selectedActionIdx = -1;
       if (activeGroup === "text") {
         const pt = clampPointToSelection(mx, my, 6, 6);
         pendingTextPos = pt;
+        editingTextIdx = -1;
         textEditor.style.left = `${pt.x}px`;
         textEditor.style.top = `${pt.y}px`;
         textEditor.style.color = strokeColor;
@@ -1922,8 +2245,8 @@ window.addEventListener("pointerdown", (e) => {
       if (activeGroup === "counter") {
         const radius = 10 + groupWidths.counter * 0.8;
         const pt = clampPointToSelection(mx, my, radius + 1.5);
+        pushUndoSnapshot();
         actions.push({ tool: "counter", x: pt.x, y: pt.y, num: counterSeq++, color: strokeColor, width: groupWidths.counter });
-        redoStack = [];
         invalidateCommittedAnno();
         redrawAnnotations();
         return;
@@ -1985,6 +2308,15 @@ window.addEventListener("pointerdown", (e) => {
 
     if (!activeGroup) {
       if (pointInRect(sel, mx, my)) {
+        // Once any annotation is drawn, selection frame CANNOT be moved (prevents annotations escaping outside sel!);
+        // clicking empty area simply clears any element selection.
+        if (actions.length > 0) {
+          if (selectedActionIdx >= 0) {
+            selectedActionIdx = -1;
+            renderUi();
+          }
+          return;
+        }
         dragMode = "move";
         dragStart = { x: mx, y: my };
         origSel = { ...sel };
@@ -1997,6 +2329,9 @@ window.addEventListener("pointerdown", (e) => {
         dragMode = "new";
         dragStart = { x: Math.round(mx * scaleX) / scaleX, y: Math.round(my * scaleY) / scaleY };
         sel = snapRectToPhys({ x: dragStart.x, y: dragStart.y, w: 1 / scaleX, h: 1 / scaleY });
+        renderUi();
+      } else if (selectedActionIdx >= 0) {
+        selectedActionIdx = -1;
         renderUi();
       }
     }
@@ -2072,6 +2407,23 @@ window.addEventListener("pointermove", (e) => {
     return;
   }
 
+  if (dragMode === "move-action" && dragActionOrig && dragStart && selectedActionIdx >= 0 && selectedActionIdx < actions.length) {
+    const dx = mx - dragStart.x;
+    const dy = my - dragStart.y;
+    if (!dragActionMoved && Math.hypot(dx, dy) >= 1.5) {
+      pushUndoSnapshot();
+      dragActionMoved = true;
+    }
+    if (dragActionMoved) {
+      const { next } = translateActionClamped(dragActionOrig, dragActionBounds0, dx, dy);
+      actions[selectedActionIdx] = next;
+      invalidateCommittedAnno();
+      scheduleRedrawAnnotations();
+      scheduleRenderUi();
+    }
+    return;
+  }
+
   if (dragMode === "move" && origSel && dragStart) {
     sel = snapRectToPhys(
       clampRectToScreen({
@@ -2136,6 +2488,7 @@ window.addEventListener("pointermove", (e) => {
   }
 
   // Zero-jump delta handle/edge resize (equivalent to Snipaste::reviseCursorPosForResizing!)
+  // When annotations exist, handles can freely expand outward, while inward shrinking stops at the annotation envelope so nothing escapes!
   if (dragMode && origSel && dragStart) {
     const dx = mx - dragStart.x;
     const dy = my - dragStart.y;
@@ -2147,6 +2500,13 @@ window.addEventListener("pointermove", (e) => {
     if (dragMode.includes("e")) x1 = origSel.x + origSel.w + dx;
     if (dragMode.includes("n")) y0 = origSel.y + dy;
     if (dragMode.includes("s")) y1 = origSel.y + origSel.h + dy;
+    const env = actions.length > 0 ? getAllAnnotationsEnvelope() : null;
+    if (env) {
+      if (dragMode.includes("w")) x0 = Math.min(x0, env.x0);
+      if (dragMode.includes("e")) x1 = Math.max(x1, env.x1);
+      if (dragMode.includes("n")) y0 = Math.min(y0, env.y0);
+      if (dragMode.includes("s")) y1 = Math.max(y1, env.y1);
+    }
     sel = snapRectToPhys(clampRectToScreen(normalizeRect(x0, y0, x1, y1)));
     invalidateCommittedAnno();
     scheduleRenderUi();
@@ -2155,12 +2515,15 @@ window.addEventListener("pointermove", (e) => {
   }
 
   if (phase === "locked" && sel) {
-    const h = hitTestHandle(sel, mx, my);
-    if (h && !activeGroup) setCanvasCursor(h.cursor);
-    else if (h && activeGroup && !pointInRect(sel, mx, my)) setCanvasCursor(h.cursor);
+    const dotH = hitTestCornerHandleOnly(sel, mx, my);
+    const edgeH = hitTestHandle(sel, mx, my);
+    if (dotH && !activeGroup) setCanvasCursor(dotH.cursor);
+    else if (!activeGroup && actions.length > 0 && pointInRect(sel, mx, my) && findTopmostActionAt(mx, my) >= 0) setCanvasCursor("grab");
+    else if (edgeH && !activeGroup) setCanvasCursor(edgeH.cursor);
+    else if (edgeH && activeGroup && !pointInRect(sel, mx, my)) setCanvasCursor(edgeH.cursor);
     else if (activeGroup) setCanvasCursor(pointInRect(sel, mx, my, 4) ? (activeGroup === "text" ? "text" : "crosshair") : "default");
-    else if (pointInRect(sel, mx, my)) setCanvasCursor("move");
-    else setCanvasCursor("crosshair");
+    else if (pointInRect(sel, mx, my)) setCanvasCursor(actions.length > 0 ? "default" : "move");
+    else setCanvasCursor(actions.length > 0 ? "default" : "crosshair");
   }
 });
 
@@ -2203,14 +2566,22 @@ window.addEventListener("pointerup", (e) => {
       finishWithAction("copy");
       return;
     }
+  } else if (dragMode === "move-action") {
+    dragMode = null;
+    dragActionOrig = null;
+    dragActionBounds0 = null;
+    dragActionMoved = false;
+    setCanvasCursor("grab");
+    redrawAnnotations();
+    renderUi();
   } else if (dragMode === "draw" && draftAction) {
     if (draftAction.tool === "linestrip" && polylineMode) {
       dragMode = null;
       return;
     }
+    pushUndoSnapshot();
     actions.push(draftAction);
     draftAction = null;
-    redoStack = [];
     dragMode = null;
     invalidateCommittedAnno();
     redrawAnnotations();
@@ -2223,14 +2594,32 @@ window.addEventListener("pointerup", (e) => {
 window.addEventListener("dblclick", (e) => {
   if (isSnipUiChromeTarget(e.target)) return;
   if (draftAction && draftAction.tool === "linestrip" && polylineMode) {
+    pushUndoSnapshot();
     actions.push(draftAction);
     draftAction = null;
-    redoStack = [];
     invalidateCommittedAnno();
     redrawAnnotations();
     return;
   }
   if (phase === "locked" && sel && pointInRect(sel, e.clientX, e.clientY) && !activeGroup) {
+    const hitIdx = findTopmostActionAt(e.clientX, e.clientY);
+    if (hitIdx >= 0 && actions[hitIdx]?.tool === "text") {
+      const act = actions[hitIdx];
+      editingTextIdx = hitIdx;
+      selectedActionIdx = -1;
+      pendingTextPos = { x: act.x, y: act.y };
+      textEditor.value = act.text || "";
+      textEditor.style.left = `${act.x}px`;
+      textEditor.style.top = `${act.y}px`;
+      textEditor.style.color = act.color || strokeColor;
+      textEditor.style.fontWeight = act.bold ? "700" : "400";
+      textEditor.style.fontStyle = act.italic ? "italic" : "normal";
+      textEditor.style.fontSize = `${act.width || groupWidths.text}px`;
+      textEditor.classList.remove("hidden");
+      setTimeout(() => textEditor.focus(), 10);
+      renderUi();
+      return;
+    }
     finishWithAction("copy");
   }
 });
@@ -2283,6 +2672,7 @@ document.querySelectorAll(".sp-btn[data-group]").forEach((btn) => {
     commitTextEditor();
     const g = btn.dataset.group;
     activeGroup = activeGroup === g ? null : g;
+    if (activeGroup) selectedActionIdx = -1;
     updateToolButtons();
     renderUi();
   });
@@ -2386,17 +2776,23 @@ document.getElementById("btn-save").addEventListener("click", () => finishWithAc
 document.getElementById("btn-copy").addEventListener("click", () => finishWithAction("copy"));
 
 function undoAnnotation() {
-  if (actions.length === 0) return;
-  redoStack.push(actions.pop());
+  if (undoStack.length === 0) return;
+  redoStack.push(cloneActionsList(actions));
+  actions = undoStack.pop();
+  selectedActionIdx = -1;
   invalidateCommittedAnno();
   redrawAnnotations();
+  renderUi();
 }
 
 function redoAnnotation() {
   if (redoStack.length === 0) return;
-  actions.push(redoStack.pop());
+  undoStack.push(cloneActionsList(actions));
+  actions = redoStack.pop();
+  selectedActionIdx = -1;
   invalidateCommittedAnno();
   redrawAnnotations();
+  renderUi();
 }
 
 function exportSelectionPngDataUrl() {
@@ -2454,6 +2850,12 @@ window.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     ipcRenderer.send("snipper-cancel", { forceCloseAll: Boolean(e.shiftKey) });
+    return;
+  }
+
+  if ((e.key === "Delete" || e.key === "Backspace") && phase === "locked" && !activeGroup && selectedActionIdx >= 0) {
+    e.preventDefault();
+    deleteSelectedAction();
     return;
   }
 
@@ -2535,15 +2937,37 @@ window.addEventListener("keydown", (e) => {
   if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) && sel) {
     e.preventDefault();
     if (e.shiftKey) shiftUsedInAction = true;
-    // Exact 1-physical-pixel nudge / Ctrl+Arrow 1-physical-pixel edge resize (1:1 Snipaste precision!)
     const stepX = (e.shiftKey ? 10 : 1) / scaleX;
     const stepY = (e.shiftKey ? 10 : 1) / scaleY;
+    // If an annotation element is selected, nudge the selected element inside sel!
+    if (!e.ctrlKey && !activeGroup && selectedActionIdx >= 0 && selectedActionIdx < actions.length) {
+      const dx = e.key === "ArrowLeft" ? -stepX : e.key === "ArrowRight" ? stepX : 0;
+      const dy = e.key === "ArrowUp" ? -stepY : e.key === "ArrowDown" ? stepY : 0;
+      const orig = cloneActionItem(actions[selectedActionIdx]);
+      const b0 = getActionBounds(orig);
+      const { next, cdx, cdy } = translateActionClamped(orig, b0, dx, dy);
+      if (Math.abs(cdx) > 1e-4 || Math.abs(cdy) > 1e-4) {
+        pushUndoSnapshot();
+        actions[selectedActionIdx] = next;
+        invalidateCommittedAnno();
+        redrawAnnotations();
+        renderUi();
+      }
+      return;
+    }
+    // Block moving the selection frame once annotations exist; allow Ctrl+Arrow edge resize clamped to annotation envelope!
+    if (!e.ctrlKey && actions.length > 0) return;
     const next = { ...sel };
     if (e.ctrlKey) {
+      const env = actions.length > 0 ? getAllAnnotationsEnvelope() : null;
       if (e.key === "ArrowLeft") next.w = Math.max(1 / scaleX, next.w - stepX);
       if (e.key === "ArrowRight") next.w += stepX;
       if (e.key === "ArrowUp") next.h = Math.max(1 / scaleY, next.h - stepY);
       if (e.key === "ArrowDown") next.h += stepY;
+      if (env) {
+        next.w = Math.max(next.w, env.x1 - next.x);
+        next.h = Math.max(next.h, env.y1 - next.y);
+      }
     } else {
       if (e.key === "ArrowLeft") next.x -= stepX;
       if (e.key === "ArrowRight") next.x += stepX;
@@ -2551,7 +2975,9 @@ window.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") next.y += stepY;
     }
     sel = snapRectToPhys(clampRectToScreen(next));
+    invalidateCommittedAnno();
     renderUi();
+    if (actions.length > 0) redrawAnnotations();
     return;
   }
 

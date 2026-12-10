@@ -77,6 +77,7 @@ const DEFAULT_CONFIG = {
   },
   hotkeys: {
     snip: "F1",
+    clipTranslate: "F2",
     paste: "F3",
     togglePins: "Shift+F3",
     ocrSnip: "Alt+O",
