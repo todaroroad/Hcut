@@ -40,6 +40,14 @@ canvas {
 #bg-canvas { z-index: 1; pointer-events: none; }
 #anno-canvas { z-index: 2; pointer-events: none; }
 #ui-canvas { z-index: 3; }
+#mag-hud-canvas {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 26;
+  pointer-events: none;
+  will-change: transform;
+}
 
 .hidden {
   display: none !important;

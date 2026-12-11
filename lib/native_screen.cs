@@ -13,8 +13,8 @@ using Accessibility;
 [assembly: AssemblyDescription("Hcut Native Screen Capture & Window Engine")]
 [assembly: AssemblyProduct("Hcut")]
 [assembly: AssemblyCompany("Hcut")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.5.0")]
+[assembly: AssemblyFileVersion("1.1.5.0")]
 
 class NativeScreen {
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -152,7 +152,19 @@ class NativeScreen {
     static readonly Dictionary<int, MonitorCaptureSlot> s_slots = new Dictionary<int, MonitorCaptureSlot>();
     static List<CachedHwnd> s_lastTopHwnds = new List<CachedHwnd>();
     static List<CachedHwnd> s_lastHwnds = new List<CachedHwnd>();
+    static readonly HashSet<long> s_slowAccHwnds = new HashSet<long>();
     static Guid IID_IAccessible = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+
+    static bool IsBrowserOrWebSurfaceClass(string cls) {
+        if (string.IsNullOrEmpty(cls)) return false;
+        return cls == "Chrome_WidgetWin_1" ||
+               cls == "Chrome_WidgetWin_0" ||
+               cls == "Chrome_RenderWidgetHostHWND" ||
+               cls == "Intermediate D3D Window" ||
+               cls == "MozillaWindowClass" ||
+               cls == "MozillaCompositorWindowClass" ||
+               cls == "CefBrowserWindow";
+    }
 
     // Zero-distortion Win32 SWP_NOSIZE drag state
     static IntPtr s_dragHwnd = IntPtr.Zero;
@@ -437,6 +449,10 @@ class NativeScreen {
                     EnumChildWindows(top.Hwnd, (hChild, lChild) => {
                         if (children.Count >= 90) return false;
                         if (!IsWindowVisible(hChild)) return true;
+                        var sbChildCls = new StringBuilder(96);
+                        GetClassName(hChild, sbChildCls, 96);
+                        string cCls = sbChildCls.ToString();
+                        if (cCls == "Intermediate D3D Window" || cCls == "Static") return true;
                         RECT cr;
                         if (!GetWindowRect(hChild, out cr)) return true;
                         int x0 = Math.Max(top.Bounds.Left, cr.Left);
@@ -452,7 +468,7 @@ class NativeScreen {
                             Bounds = new RECT { Left = x0, Top = y0, Right = x1, Bottom = y1 },
                             TopZ = top.TopZ,
                             Title = top.Title,
-                            Cls = "child",
+                            Cls = string.IsNullOrEmpty(cCls) ? "child" : cCls,
                             Depth = 1
                         });
                         return true;
@@ -471,8 +487,8 @@ class NativeScreen {
                     int chh = ch.Bounds.Bottom - ch.Bounds.Top;
                     rectJsonList.Add(string.Format(
                         CultureInfo.InvariantCulture,
-                        "{{\"z\":{0},\"depth\":1,\"x\":{1},\"y\":{2},\"w\":{3},\"h\":{4},\"title\":\"{5}\",\"cls\":\"child\"}}",
-                        top.TopZ, ch.Bounds.Left, ch.Bounds.Top, cw, chh, JsonEscape(top.Title)
+                        "{{\"z\":{0},\"depth\":1,\"x\":{1},\"y\":{2},\"w\":{3},\"h\":{4},\"title\":\"{5}\",\"cls\":\"{6}\"}}",
+                        top.TopZ, ch.Bounds.Left, ch.Bounds.Top, cw, chh, JsonEscape(top.Title), JsonEscape(ch.Cls)
                     ));
                 }
             }
@@ -529,6 +545,7 @@ class NativeScreen {
         var tops = CollectTopLevelWindows(ignorePid, out topRectJsons);
         s_lastTopHwnds = tops;
         s_lastHwnds = tops;
+        s_slowAccHwnds.Clear();
 
         if (!fastOnly) {
             // Full mode (--once or legacy capture): include child windows synchronously
@@ -544,17 +561,38 @@ class NativeScreen {
     }
 
     static string QueryAccessibleAt(int px, int py) {
+        long tAcc0 = DateTime.UtcNow.Ticks;
+        IntPtr targetHwnd = IntPtr.Zero;
         try {
-            IntPtr targetHwnd = IntPtr.Zero;
             RECT clipBounds = new RECT();
+            string targetCls = "";
+            int targetTopZ = -1;
             foreach (var item in s_lastHwnds) {
                 if (px >= item.Bounds.Left && px < item.Bounds.Right && py >= item.Bounds.Top && py < item.Bounds.Bottom) {
                     targetHwnd = item.Hwnd;
                     clipBounds = item.Bounds;
+                    targetCls = item.Cls ?? "";
+                    targetTopZ = item.TopZ;
                     break;
                 }
             }
             if (targetHwnd == IntPtr.Zero) return "{\"ok\":false}";
+
+            // CRITICAL: Never invoke synchronous cross-process IAccessible COM marshaling on Chromium / ego-browser / Firefox surfaces!
+            // When browser AXTree is active (e.g. ego-browser Agent Control on heavy pages like X.com), oleacc.dll stalls both processes for 100-1500ms!
+            if (IsBrowserOrWebSurfaceClass(targetCls) || s_slowAccHwnds.Contains(targetHwnd.ToInt64())) {
+                return "{\"ok\":false,\"skipped\":true}";
+            }
+            if (targetTopZ >= 0) {
+                for (int i = 0; i < s_lastTopHwnds.Count; i++) {
+                    if (s_lastTopHwnds[i].TopZ == targetTopZ) {
+                        if (IsBrowserOrWebSurfaceClass(s_lastTopHwnds[i].Cls)) {
+                            return "{\"ok\":false,\"skipped\":true}";
+                        }
+                        break;
+                    }
+                }
+            }
 
             IAccessible acc;
             if (AccessibleObjectFromWindow(targetHwnd, OBJID_CLIENT, ref IID_IAccessible, out acc) != 0 || acc == null) {
@@ -563,9 +601,18 @@ class NativeScreen {
                 }
             }
 
+            if (DateTime.UtcNow.Ticks - tAcc0 > 180000) {
+                s_slowAccHwnds.Add(targetHwnd.ToInt64());
+                return "{\"ok\":false,\"timeout\":true}";
+            }
+
             IAccessible curAcc = acc;
             object curChild = 0;
-            for (int depth = 0; depth < 8; depth++) {
+            for (int depth = 0; depth < 6; depth++) {
+                if (DateTime.UtcNow.Ticks - tAcc0 > 180000) {
+                    s_slowAccHwnds.Add(targetHwnd.ToInt64());
+                    break;
+                }
                 object hit = null;
                 try { hit = curAcc.accHitTest(px, py); } catch { break; }
                 if (hit == null) break;
@@ -592,6 +639,9 @@ class NativeScreen {
 
             int ax, ay, aw, ah;
             curAcc.accLocation(out ax, out ay, out aw, out ah, curChild);
+            if (DateTime.UtcNow.Ticks - tAcc0 > 220000) {
+                s_slowAccHwnds.Add(targetHwnd.ToInt64());
+            }
             int x0 = Math.Max(clipBounds.Left, ax);
             int y0 = Math.Max(clipBounds.Top, ay);
             int x1 = Math.Min(clipBounds.Right, ax + aw);
@@ -605,7 +655,11 @@ class NativeScreen {
                     x0, y0, fw, fh
                 );
             }
-        } catch {}
+        } catch {
+            if (targetHwnd != IntPtr.Zero && DateTime.UtcNow.Ticks - tAcc0 > 220000) {
+                s_slowAccHwnds.Add(targetHwnd.ToInt64());
+            }
+        }
         return "{\"ok\":false}";
     }
 

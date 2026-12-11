@@ -332,6 +332,16 @@ function registerAllHotkeys() {
 /* =========================================================================
  * 2. Pre-Warmed Apple-Style OCR & Select-to-Search Workbench (studio.html)
  * ========================================================================= */
+function setStudioTabsBackgroundThrottling(throttled) {
+  for (const tab of searchTabs.values()) {
+    try {
+      if (tab.view && tab.view.webContents && !tab.view.webContents.isDestroyed()) {
+        tab.view.webContents.setBackgroundThrottling(Boolean(throttled));
+      }
+    } catch {}
+  }
+}
+
 function createStudioWindow() {
   if (studioWin && !studioWin.isDestroyed()) return studioWin;
 
@@ -361,6 +371,7 @@ function createStudioWindow() {
     if (!isQuitting) {
       e.preventDefault();
       detachAllSearchViews();
+      setStudioTabsBackgroundThrottling(true);
       studioWin.hide();
       if (snipperSuspendedForStudio && snipperActive) {
         snipperSuspendedForStudio = false;
@@ -394,6 +405,7 @@ function createStudioWindow() {
 
 function showStudioWindow() {
   const win = createStudioWindow();
+  setStudioTabsBackgroundThrottling(false);
   if (win.isMinimized()) win.restore();
   try { win.setOpacity(1); } catch {}
   win.show();
@@ -1122,6 +1134,7 @@ function applyNestedSnipperPagesToDisplays(displays, pagesMap, layerDepth) {
 
 async function startSnipSession(mode = "normal") {
   if (snipperStarting) return { ok: false, busy: true };
+  setStudioTabsBackgroundThrottling(true);
   if (delayedSnipTimer) {
     clearTimeout(delayedSnipTimer);
     delayedSnipTimer = null;
@@ -3443,6 +3456,122 @@ function startTestControlServer(port) {
               liveAiUrlPrefix: liveAiUrl.slice(0, 80),
               liveAiReplyAfterPrompt: (liveAiBodySample.split("跳至上一个提示")[1] || "").replace(/\s+/g, " ").trim().slice(0, 400),
               hugeLiveSubmittedOk: Boolean(hugeDomDiag?.hasPromptInBody)
+            })
+          );
+          return;
+        }
+        if (req.url === "/test-v115-perf") {
+          const snipRes = await startSnipSession("normal");
+          await new Promise((r) => setTimeout(r, 120));
+          const firstEntry = Array.from(residentSnippers.values())[0];
+
+          // 1. Verify native_screen.exe immediately skips MSAA COM walk on Chrome_WidgetWin_1 / browser surfaces in < 2ms!
+          const tAcc0 = performance.now();
+          const nativeAccRes = await screenDaemon.queryAccessible(900, 500);
+          const nativeAccMs = Number((performance.now() - tAcc0).toFixed(2));
+
+          // 2. Benchmark 200 detecting frames over a simulated maximized Chrome_WidgetWin_1 (ego-browser),
+          //    120 rubber-band selecting drag frames, and 100 locked hover frames on 3440x1440!
+          const bench = await firstEntry.win.webContents.executeJavaScript(`(async () => {
+            // Ensure top window is Chrome_WidgetWin_1 (exact ego-browser / X.com scenario!)
+            localWindows = [
+              { z: 0, depth: 1, x: 0, y: 80, w: viewCssW, h: viewCssH - 128, title: "X / ego-browser", cls: "Chrome_RenderWidgetHostHWND" },
+              { z: 0, depth: 0, x: 0, y: 0, w: viewCssW, h: viewCssH - 48, title: "X / ego-browser", cls: "Chrome_WidgetWin_1" },
+              ...localWindows
+            ];
+            phase = "detecting";
+            sel = null;
+            isPressingDetect = false;
+            manualDepthLocked = false;
+            hasCursor = true;
+            mousePos = { x: 200, y: 200 };
+            rebuildCandidateChain(200, 200);
+            renderUi(true);
+
+            perfStats.uiMaskRedraws = 0;
+            perfStats.magHudRedraws = 0;
+            perfStats.msaaQueriesSent = 0;
+
+            // A. 200 continuous mouse moves + renderUi() frames across ego-browser
+            const detectTimes = [];
+            for (let i = 0; i < 200; i++) {
+              const mx = 220 + (i * 7) % 1600;
+              const my = 180 + (i * 5) % 600;
+              const t0 = performance.now();
+              window.dispatchEvent(new PointerEvent("pointermove", { clientX: mx, clientY: my, bubbles: true }));
+              renderUi(false);
+              detectTimes.push(performance.now() - t0);
+            }
+
+            // Wait 120ms stationary over Chrome_WidgetWin_1 to confirm ZERO MSAA IPC queries fire!
+            await new Promise((r) => setTimeout(r, 120));
+            const uiMaskRedrawsDuring200Moves = perfStats.uiMaskRedraws;
+            const magHudRedrawsDuring200Moves = perfStats.magHudRedraws;
+            const msaaQueriesOverBrowser = perfStats.msaaQueriesSent;
+            const magHudVisibleInDetect = !magHudCanvas.classList.contains("hidden");
+            const magHudSize = { w: magHudCanvas.width, h: magHudCanvas.height };
+
+            // B. 120 rubber-band selecting drag frames (4-quad fillRect mask + hardware sprite magnifier)
+            const dragTimes = [];
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 180, clientY: 160, bubbles: true }));
+            for (let i = 1; i <= 120; i++) {
+              const mx = 180 + i * 8;
+              const my = 160 + i * 5;
+              const t0 = performance.now();
+              window.dispatchEvent(new PointerEvent("pointermove", { clientX: mx, clientY: my, bubbles: true }));
+              renderUi(false);
+              dragTimes.push(performance.now() - t0);
+            }
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 180 + 120 * 8, clientY: 160 + 120 * 5, bubbles: true }));
+            const magHudHiddenWhenLocked = magHudCanvas.classList.contains("hidden");
+
+            // C. 100 locked hover frames with activeGroup="shapes" (PaintBar + SubBar open — zero offsetWidth reflow!)
+            activeGroup = "shapes";
+            updateToolButtons();
+            const lockedTimes = [];
+            for (let i = 0; i < 100; i++) {
+              const mx = 250 + i * 4;
+              const my = 240 + i * 2;
+              const t0 = performance.now();
+              window.dispatchEvent(new PointerEvent("pointermove", { clientX: mx, clientY: my, bubbles: true }));
+              renderUi(false);
+              lockedTimes.push(performance.now() - t0);
+            }
+
+            const statsOf = (arr) => {
+              const sorted = arr.slice().sort((a, b) => a - b);
+              const avg = arr.reduce((s, v) => s + v, 0) / Math.max(1, arr.length);
+              const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] || 0;
+              const p99 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] || 0;
+              return {
+                avgMs: Number(avg.toFixed(3)),
+                p95Ms: Number(p95.toFixed(3)),
+                p99Ms: Number(p99.toFixed(3))
+              };
+            };
+
+            return {
+              canvasPhysSize: { w: uiCanvas.width, h: uiCanvas.height },
+              magHudSize,
+              magHudVisibleInDetect,
+              magHudHiddenWhenLocked,
+              uiMaskRedrawsDuring200Moves,
+              magHudRedrawsDuring200Moves,
+              msaaQueriesOverBrowser,
+              detect200: statsOf(detectTimes),
+              rubberBand120: statsOf(dragTimes),
+              lockedHover100: statsOf(lockedTimes)
+            };
+          })()`);
+
+          hideSnipperSession();
+          res.end(
+            JSON.stringify({
+              ok: true,
+              snipStartup: { captureMs: snipRes.captureMs, nativeMs: snipRes.nativeMs, totalShowMs: snipRes.totalShowMs },
+              nativeAccRes,
+              nativeAccMs,
+              bench
             })
           );
           return;

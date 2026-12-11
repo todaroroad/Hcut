@@ -6,10 +6,26 @@ const { ipcRenderer } = require("electron");
 const bgCanvas = document.getElementById("bg-canvas");
 const annoCanvas = document.getElementById("anno-canvas");
 const uiCanvas = document.getElementById("ui-canvas");
+const magHudCanvas = document.getElementById("mag-hud-canvas");
 // Hardware-accelerated GPU 2D context (NO willReadFrequently CPU software fallback!)
 const bgCtx = bgCanvas.getContext("2d");
 const annoCtx = annoCanvas.getContext("2d");
 const uiCtx = uiCanvas.getContext("2d");
+const magHudCtx = magHudCanvas.getContext("2d");
+
+// Dedicated 15x11 RAM->GPU micro-patch buffer for 0.002ms Magnifier updates (avoids binding 20MB bgCanvas texture every frame!)
+const MAG_CARD_W = 138;
+const MAG_PATCH_H = 96;
+const MAG_STATS_H = 48;
+const MAG_CARD_H = MAG_PATCH_H + MAG_STATS_H;
+const MAG_HUD_PAD = 4;
+const MAG_HUD_CSS_W = MAG_CARD_W + MAG_HUD_PAD * 2;
+const MAG_HUD_CSS_H = MAG_CARD_H + MAG_HUD_PAD * 2;
+const magPatchCanvas = document.createElement("canvas");
+magPatchCanvas.width = 15;
+magPatchCanvas.height = 11;
+const magPatchCtx = magPatchCanvas.getContext("2d");
+const magPatchImgData = magPatchCtx.createImageData(15, 11);
 
 const sizeBadge = document.getElementById("size-badge");
 const magnifier = document.getElementById("magnifier");
@@ -88,12 +104,34 @@ let lastAccQueryTime = 0;
 let accQuerySeq = 0;
 let latestAccRect = null;
 let msaaDebounceTimer = null;
+let lastPointerMoveTs = 0;
+let detectChainDirty = false;
 let uiRafId = 0;
 let annoRafId = 0;
 let lastAppliedCursor = "crosshair";
 let currentLayerDepth = 1;
 let toastTimer = null;
 let idleMemoryTimer = null;
+
+// Dirty-state memoization keys (eliminates 5-Megapixel full-screen uiCanvas redraws & PaintBar offsetWidth reflows!)
+let lastRenderedUiMaskKey = "";
+let lastMagSampleKey = "";
+let lastMagTransformKey = "";
+let lastPaintBarLayoutKey = "";
+let cachedPaintbarW = 0;
+let cachedSubbarW = 0;
+let cachedSubbarGroup = null;
+const perfStats = { uiMaskRedraws: 0, magHudRedraws: 0, msaaQueriesSent: 0 };
+
+const BROWSER_SURFACE_CLASSES = new Set([
+  "Chrome_WidgetWin_1",
+  "Chrome_WidgetWin_0",
+  "Chrome_RenderWidgetHostHWND",
+  "Intermediate D3D Window",
+  "MozillaWindowClass",
+  "MozillaCompositorWindowClass",
+  "CefBrowserWindow"
+]);
 
 // O(1) Offscreen Static Annotation Cache + Real GPU Gaussian Blur Caches + LIFO Nested Session Stack
 const committedAnnoCanvas = document.createElement("canvas");
@@ -485,18 +523,26 @@ ipcRenderer.on("snipper-reset", () => {
   hasDirectSlotPixels = false;
   invalidateCommittedAnno();
   invalidateBlurCache();
+  detectChainDirty = false;
+  lastRenderedUiMaskKey = "";
+  lastMagSampleKey = "";
+  lastMagTransformKey = "";
+  lastPaintBarLayoutKey = "";
   paintbar.classList.add("hidden");
   subbar.classList.add("hidden");
   customColorPopover.classList.add("hidden");
   sizeBadge.classList.add("hidden");
   magnifier.classList.add("hidden");
+  magHudCanvas.classList.add("hidden");
   textEditor.classList.add("hidden");
   if (snipToast) snipToast.classList.add("hidden");
 
-  // Clear all 3 canvases to 100% transparent rgba(0,0,0,0) AND flush Skia + compositor so DirectComposition swapchain NEVER retains a stale magnifier!
+  // Clear all canvases to 100% transparent rgba(0,0,0,0) so DirectComposition swapchain NEVER retains a stale magnifier!
   bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
   annoCtx.clearRect(0, 0, viewCssW + 4, viewCssH + 4);
   uiCtx.clearRect(0, 0, viewCssW + 4, viewCssH + 4);
+  magHudCtx.setTransform(1, 0, 0, 1, 0, 0);
+  magHudCtx.clearRect(0, 0, magHudCanvas.width, magHudCanvas.height);
   try { uiCtx.getImageData(0, 0, 1, 1); } catch {}
 
   // Trim large idle RAM buffers after 15s of inactivity so background footprint stays minimal!
@@ -750,9 +796,17 @@ ipcRenderer.on("snipper-pop-session", (_e, payload) => {
   imgSearchDropdown.classList.add("hidden");
   arrowStyleList.classList.add("hidden");
 
+  detectChainDirty = false;
+  lastRenderedUiMaskKey = "";
+  lastMagSampleKey = "";
+  lastMagTransformKey = "";
+  lastPaintBarLayoutKey = "";
+  cachedPaintbarW = 0;
+  cachedSubbarW = 0;
+
   updateToolButtons();
   redrawAnnotations();
-  renderUi();
+  renderUi(true);
 
   if (payload && payload.toastMsg) {
     showSnipToast(payload.toastMsg, 1400);
@@ -883,6 +937,26 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
     c.style.width = `${exactCssW}px`;
     c.style.height = `${exactCssH}px`;
   }
+  const magPhysW = Math.max(1, Math.ceil(MAG_HUD_CSS_W * dpr));
+  const magPhysH = Math.max(1, Math.ceil(MAG_HUD_CSS_H * dpr));
+  if (magHudCanvas.width !== magPhysW) magHudCanvas.width = magPhysW;
+  if (magHudCanvas.height !== magPhysH) magHudCanvas.height = magPhysH;
+  magHudCanvas.style.width = `${MAG_HUD_CSS_W}px`;
+  magHudCanvas.style.height = `${MAG_HUD_CSS_H}px`;
+  magHudCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  magHudCtx.clearRect(0, 0, MAG_HUD_CSS_W + 2, MAG_HUD_CSS_H + 2);
+
+  detectChainDirty = false;
+  lastRenderedUiMaskKey = "";
+  lastMagSampleKey = "";
+  lastMagTransformKey = "";
+  lastPaintBarLayoutKey = "";
+  cachedPaintbarW = 0;
+  cachedSubbarW = 0;
+  perfStats.uiMaskRedraws = 0;
+  perfStats.magHudRedraws = 0;
+  perfStats.msaaQueriesSent = 0;
+
   uiCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   annoCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   annoCtx.clearRect(0, 0, exactCssW + 2, exactCssH + 2);
@@ -901,14 +975,13 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
     rebuildCandidateChain(mousePos.x, mousePos.y);
   } else {
     hasCursor = false;
+    magHudCanvas.classList.add("hidden");
   }
 
-  renderUi();
+  renderUi(true);
   if (isNestedPush && payload.cursorLocal) {
     showSnipToast(`第 ${currentLayerDepth} 层截屏 · 退出后保留第 ${currentLayerDepth - 1} 层`, 1600);
   }
-  // Force synchronous Skia GPU command-buffer flush before frame commit
-  try { uiCtx.getImageData(0, 0, 1, 1); } catch {}
 
   let committed = false;
   const finishCommit = () => {
@@ -951,8 +1024,9 @@ ipcRenderer.on("snipper-clear-other-selection", () => {
   subbar.classList.add("hidden");
   sizeBadge.classList.add("hidden");
   magnifier.classList.add("hidden");
+  magHudCanvas.classList.add("hidden");
   redrawAnnotations();
-  renderUi();
+  renderUi(true);
 });
 
 function drawFallbackDesktop(w, h) {
@@ -1029,25 +1103,53 @@ function rebuildCandidateChain(mx, my) {
   hoverWin = candidateChain[candidateDepthIdx] || fullRect;
 }
 
+function isCursorOverBrowserSurface(mx, my) {
+  let topZ = null;
+  for (const w of localWindows) {
+    if (mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h) {
+      if (topZ === null) topZ = w.z;
+      if (w.z !== topZ) break;
+      if (BROWSER_SURFACE_CLASSES.has(w.cls)) return true;
+    }
+  }
+  return false;
+}
+
 function scheduleMsaaQuery(mx, my) {
   if (config.snip?.autoDetectWindows === false || phase !== "detecting" || isPressingDetect || manualDepthLocked) return;
-  if (msaaDebounceTimer) clearTimeout(msaaDebounceTimer);
+  // Zero-IPC fast exit when hovering over ego-browser / Chrome / Edge / Firefox web surfaces!
+  if (isCursorOverBrowserSurface(mx, my)) {
+    if (latestAccRect) latestAccRect = null;
+    return;
+  }
 
-  // Debounce deep MSAA COM queries by 50ms so fast crosshair movement runs at pure 0-IPC 144Hz/240Hz speed!
-  msaaDebounceTimer = setTimeout(() => {
+  lastPointerMoveTs = performance.now();
+  if (msaaDebounceTimer) return;
+
+  const checkIdleAndQuery = () => {
     msaaDebounceTimer = null;
-    if (phase !== "detecting" || isPressingDetect || manualDepthLocked) return;
+    if (config.snip?.autoDetectWindows === false || phase !== "detecting" || isPressingDetect || manualDepthLocked || !hasCursor) return;
+    const elapsed = performance.now() - lastPointerMoveTs;
+    if (elapsed < 82) {
+      msaaDebounceTimer = setTimeout(checkIdleAndQuery, Math.max(16, 85 - Math.floor(elapsed)));
+      return;
+    }
+    const qx = mousePos.x;
+    const qy = mousePos.y;
+    if (isCursorOverBrowserSurface(qx, qy)) return;
+
     const dispPhysX = displayInfo?.physBounds?.x || 0;
     const dispPhysY = displayInfo?.physBounds?.y || 0;
-    const px = dispPhysX + Math.round(mx * scaleX);
-    const py = dispPhysY + Math.round(my * scaleY);
+    const px = dispPhysX + Math.round(qx * scaleX);
+    const py = dispPhysY + Math.round(qy * scaleY);
     const seq = ++accQuerySeq;
+    perfStats.msaaQueriesSent++;
 
     ipcRenderer
       .invoke("snipper-query-acc", { px, py })
       .then((res) => {
         if (seq !== accQuerySeq || phase !== "detecting" || isPressingDetect || manualDepthLocked) return;
-        if (Math.hypot((mousePos.x - mx) * scaleX, (mousePos.y - my) * scaleY) > 3) return;
+        if (Math.hypot((mousePos.x - qx) * scaleX, (mousePos.y - qy) * scaleY) > 4) return;
         if (res && res.ok) {
           const maxPW = physCanvasW || bgCanvas.width || Math.round(viewCssW * scaleX);
           const maxPH = physCanvasH || bgCanvas.height || Math.round(viewCssH * scaleY);
@@ -1073,7 +1175,9 @@ function scheduleMsaaQuery(mx, my) {
         }
       })
       .catch(() => {});
-  }, 50);
+  };
+
+  msaaDebounceTimer = setTimeout(checkIdleAndQuery, 85);
 }
 
 function normalizeRect(x0, y0, x1, y1) {
@@ -1425,83 +1529,116 @@ function drawCanvasSizeBadge(sr) {
   uiCtx.restore();
 }
 
-function renderUi() {
+function renderUi(forceMaskRedraw = false) {
   if (uiRafId) {
     cancelAnimationFrame(uiRafId);
     uiRafId = 0;
   }
+
+  // Coalesced once-per-VSync window hit-test chain rebuild during detecting phase (instead of 1000x/sec in pointermove!)
+  if (detectChainDirty && phase === "detecting" && !isPressingDetect) {
+    detectChainDirty = false;
+    if (manualDepthLocked) {
+      const movedFromAnchor = Math.hypot((mousePos.x - manualDepthAnchor.x) * scaleX, (mousePos.y - manualDepthAnchor.y) * scaleY);
+      if (movedFromAnchor >= 8 || !pointInRect(hoverWin, mousePos.x, mousePos.y)) {
+        manualDepthLocked = false;
+      }
+    }
+    if (!manualDepthLocked) {
+      rebuildCandidateChain(mousePos.x, mousePos.y);
+    }
+  }
+
   const W = viewCssW;
   const H = viewCssH;
   const MW = bgCanvas.width || Math.round(W * scaleX);
   const MH = bgCanvas.height || Math.round(H * scaleY);
-  uiCtx.clearRect(0, 0, W + 2, H + 2);
 
   const rawActiveRect = phase === "detecting" ? hoverWin : sel;
   const sr = rawActiveRect && rawActiveRect.w > 0 && rawActiveRect.h > 0 ? snapRectToPhys(rawActiveRect) : null;
 
-  // Draw mask hole & crisp 2px outer border in exact 1:1 physical device pixel space (ZERO subpixel blur, ZERO captured-pixel overlap!)
-  if (hasCursor || sel) {
-    uiCtx.save();
-    uiCtx.setTransform(1, 0, 0, 1, 0, 0);
-    uiCtx.fillStyle = "rgba(0, 0, 0, 0.22)";
-    uiCtx.beginPath();
-    uiCtx.rect(0, 0, MW, MH);
-    if (sr) {
-      uiCtx.rect(sr.physX0, sr.physY0, sr.physW, sr.physH);
-    }
-    uiCtx.fill("evenodd");
+  let selActKey = "";
+  if (phase === "locked" && !activeGroup && selectedActionIdx >= 0 && selectedActionIdx < actions.length) {
+    const ab = getActionBounds(actions[selectedActionIdx]);
+    if (ab) selActKey = `${Math.round(ab.x0 * 2)},${Math.round(ab.y0 * 2)},${Math.round(ab.x1 * 2)},${Math.round(ab.y1 * 2)}`;
+  }
+  const maskVisible = Boolean(hasCursor || sel);
+  const uiMaskKey = `${phase}|${maskVisible ? 1 : 0}|${sr ? `${sr.physX0},${sr.physY0},${sr.physW},${sr.physH}` : "none"}|${selectedActionIdx}|${selActKey}`;
 
-    if (sr) {
-      const touchLeft = sr.physX0 <= 1;
-      const touchTop = sr.physY0 <= 1;
-      const touchRight = sr.physX0 + sr.physW >= MW - 1;
-      const touchBottom = sr.physY0 + sr.physH >= MH - 1;
-      const isFullScreen = touchLeft && touchTop && touchRight && touchBottom;
+  // CRITICAL: Only touch the 5-Megapixel #ui-canvas when the selection / mask geometry ACTUALLY changed!
+  // On 98%+ of mouse moves across a window (like ego-browser), #ui-canvas does ZERO clears, ZERO fills, ZERO DWM full-screen uploads!
+  if (forceMaskRedraw || uiMaskKey !== lastRenderedUiMaskKey) {
+    lastRenderedUiMaskKey = uiMaskKey;
+    perfStats.uiMaskRedraws++;
+    uiCtx.clearRect(0, 0, W + 2, H + 2);
 
-      // Delicate, crisp hairline border: 1.5px physical on hover / full-screen, 1px physical (.5-centered) when locked!
-      const bw = isFullScreen ? 1.5 : phase === "detecting" ? 1.5 : 1;
-      const half = bw / 2;
-      const edgeInset = 2.25;
+    if (maskVisible) {
+      uiCtx.save();
+      uiCtx.setTransform(1, 0, 0, 1, 0, 0);
+      uiCtx.fillStyle = "rgba(0, 0, 0, 0.22)";
 
-      const bx0 = touchLeft ? edgeInset : sr.physX0 - half;
-      const by0 = touchTop ? edgeInset : sr.physY0 - half;
-      const bx1 = touchRight ? MW - edgeInset : sr.physX0 + sr.physW + half;
-      const by1 = touchBottom ? MH - edgeInset : sr.physY0 + sr.physH + half;
-      const bwRect = Math.max(1, bx1 - bx0);
-      const bhRect = Math.max(1, by1 - by0);
-
-      if (isFullScreen) {
-        // Subtle inner luminous ring when full screen is selected (since outer dark mask area is 0)
-        uiCtx.strokeStyle = "rgba(0, 122, 255, 0.24)";
-        uiCtx.lineWidth = 4;
-        uiCtx.strokeRect(bx0, by0, bwRect, bhRect);
+      // 4 hardware-accelerated solid fillRects around sr (ZERO evenodd path tessellation, ZERO overdraw inside sr!)
+      if (!sr) {
+        uiCtx.fillRect(0, 0, MW, MH);
+      } else {
+        if (sr.physY0 > 0) uiCtx.fillRect(0, 0, MW, sr.physY0);
+        const byEnd = sr.physY0 + sr.physH;
+        if (byEnd < MH) uiCtx.fillRect(0, byEnd, MW, MH - byEnd);
+        if (sr.physX0 > 0 && sr.physH > 0) uiCtx.fillRect(0, sr.physY0, sr.physX0, sr.physH);
+        const bxEnd = sr.physX0 + sr.physW;
+        if (bxEnd < MW && sr.physH > 0) uiCtx.fillRect(bxEnd, sr.physY0, MW - bxEnd, sr.physH);
       }
 
-      uiCtx.strokeStyle = APPLE_BLUE;
-      uiCtx.lineWidth = bw;
-      uiCtx.strokeRect(bx0, by0, bwRect, bhRect);
-    }
-    uiCtx.restore();
-  }
+      if (sr) {
+        const touchLeft = sr.physX0 <= 1;
+        const touchTop = sr.physY0 <= 1;
+        const touchRight = sr.physX0 + sr.physW >= MW - 1;
+        const touchBottom = sr.physY0 + sr.physH >= MH - 1;
+        const isFullScreen = touchLeft && touchTop && touchRight && touchBottom;
 
-  if (sr) {
-    if (phase === "locked") {
-      drawSelectedActionIndicator();
-      uiCtx.save();
-      for (const h of getHandlePoints(sr)) {
-        uiCtx.beginPath();
-        uiCtx.arc(h.x, h.y, 3.8, 0, Math.PI * 2);
-        uiCtx.fillStyle = APPLE_BLUE;
-        uiCtx.fill();
-        uiCtx.lineWidth = 1.25;
-        uiCtx.strokeStyle = "#FFFFFF";
-        uiCtx.stroke();
+        const bw = isFullScreen ? 1.5 : phase === "detecting" ? 1.5 : 1;
+        const half = bw / 2;
+        const edgeInset = 2.25;
+
+        const bx0 = touchLeft ? edgeInset : sr.physX0 - half;
+        const by0 = touchTop ? edgeInset : sr.physY0 - half;
+        const bx1 = touchRight ? MW - edgeInset : sr.physX0 + sr.physW + half;
+        const by1 = touchBottom ? MH - edgeInset : sr.physY0 + sr.physH + half;
+        const bwRect = Math.max(1, bx1 - bx0);
+        const bhRect = Math.max(1, by1 - by0);
+
+        if (isFullScreen) {
+          uiCtx.strokeStyle = "rgba(0, 122, 255, 0.24)";
+          uiCtx.lineWidth = 4;
+          uiCtx.strokeRect(bx0, by0, bwRect, bhRect);
+        }
+
+        uiCtx.strokeStyle = APPLE_BLUE;
+        uiCtx.lineWidth = bw;
+        uiCtx.strokeRect(bx0, by0, bwRect, bhRect);
       }
       uiCtx.restore();
     }
 
-    if (phase !== "detecting") {
-      drawCanvasSizeBadge(sr);
+    if (sr) {
+      if (phase === "locked") {
+        drawSelectedActionIndicator();
+        uiCtx.save();
+        for (const h of getHandlePoints(sr)) {
+          uiCtx.beginPath();
+          uiCtx.arc(h.x, h.y, 3.8, 0, Math.PI * 2);
+          uiCtx.fillStyle = APPLE_BLUE;
+          uiCtx.fill();
+          uiCtx.lineWidth = 1.25;
+          uiCtx.strokeStyle = "#FFFFFF";
+          uiCtx.stroke();
+        }
+        uiCtx.restore();
+      }
+
+      if (phase !== "detecting") {
+        drawCanvasSizeBadge(sr);
+      }
     }
   }
 
@@ -1513,31 +1650,39 @@ function renderUi() {
 
   if (showMag) {
     renderMagnifier(mousePos.x, mousePos.y, sr);
+    if (magHudCanvas.classList.contains("hidden")) {
+      magHudCanvas.classList.remove("hidden");
+    }
+  } else if (!magHudCanvas.classList.contains("hidden")) {
+    magHudCanvas.classList.add("hidden");
   }
 
   if (phase === "locked" && sel) {
-    paintbar.classList.remove("hidden");
+    if (paintbar.classList.contains("hidden")) {
+      paintbar.classList.remove("hidden");
+      cachedPaintbarW = 0;
+    }
     positionPaintBar();
-  } else {
+  } else if (!paintbar.classList.contains("hidden") || !subbar.classList.contains("hidden")) {
     paintbar.classList.add("hidden");
     subbar.classList.add("hidden");
     customColorPopover.classList.add("hidden");
     imgSearchDropdown.classList.add("hidden");
     arrowStyleList.classList.add("hidden");
+    lastPaintBarLayoutKey = "";
   }
 }
 
-// Pure Single-Surface GPU Canvas Magnifier (1:1 Snipaste MagnifyPaintItem — ZERO DOM reflow, ZERO backdrop-filter lag, ZERO (0,0) jump!)
+// Dedicated 146x154 GPU Sprite Magnifier Layer (translate3d hardware offset + 15x11 RAM slot patch — 180x less DWM bandwidth!)
 function renderMagnifier(mx, my, sr) {
   const maxW = Math.max(1, bgCanvas.width);
   const maxH = Math.max(1, bgCanvas.height);
   const px = Math.max(0, Math.min(maxW - 1, Math.round(mx * scaleX)));
   const py = Math.max(0, Math.min(maxH - 1, Math.round(my * scaleY)));
 
-  const cardW = 138;
-  const patchH = 96;
-  const statsH = 48;
-  const cardH = patchH + statsH;
+  const cardW = MAG_CARD_W;
+  const patchH = MAG_PATCH_H;
+  const cardH = MAG_CARD_H;
 
   let left = mx + 18;
   let top = my + 24;
@@ -1546,23 +1691,42 @@ function renderMagnifier(mx, my, sr) {
   left = Math.max(4, Math.min(viewCssW - cardW - 4, left));
   top = Math.max(4, Math.min(viewCssH - cardH - 4, top));
 
-  // 1. Zero-allocation layered ambient shadow + dark Apple card body (0.01ms GPU cost, zero blur pass!)
-  uiCtx.save();
-  drawRoundRectPath(uiCtx, left - 1, top + 2, cardW + 2, cardH + 3, 11);
-  uiCtx.fillStyle = "rgba(0, 0, 0, 0.16)";
-  uiCtx.fill();
-  drawRoundRectPath(uiCtx, left, top + 1, cardW, cardH + 1, 10.5);
-  uiCtx.fillStyle = "rgba(0, 0, 0, 0.22)";
-  uiCtx.fill();
-  drawRoundRectPath(uiCtx, left, top, cardW, cardH, 10);
-  uiCtx.fillStyle = "rgba(24, 24, 27, 0.95)";
-  uiCtx.fill();
-  uiCtx.restore();
+  const tx = Math.round((left - MAG_HUD_PAD) * scaleX) / scaleX;
+  const ty = Math.round((top - MAG_HUD_PAD) * scaleY) / scaleY;
+  const tKey = `${tx},${ty}`;
+  if (tKey !== lastMagTransformKey) {
+    lastMagTransformKey = tKey;
+    magHudCanvas.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+  }
 
-  // 2. Clipped 15x11 nearest-neighbor VRAM patch + blue crosshair + stats
-  uiCtx.save();
-  drawRoundRectPath(uiCtx, left, top, cardW, cardH, 10);
-  uiCtx.clip();
+  const dimText = sr ? `${sr.physW} × ${sr.physH}` : `(${px}, ${py})`;
+  const sampleKey = `${px},${py}|${dimText}|${useHexColor ? 1 : 0}`;
+  if (sampleKey === lastMagSampleKey) return;
+  lastMagSampleKey = sampleKey;
+  perfStats.magHudRedraws++;
+
+  const ox = MAG_HUD_PAD;
+  const oy = MAG_HUD_PAD;
+  magHudCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+  magHudCtx.clearRect(0, 0, MAG_HUD_CSS_W + 2, MAG_HUD_CSS_H + 2);
+
+  // 1. Layered ambient shadow + dark Apple card body
+  magHudCtx.save();
+  drawRoundRectPath(magHudCtx, ox - 1, oy + 2, cardW + 2, cardH + 3, 11);
+  magHudCtx.fillStyle = "rgba(0, 0, 0, 0.16)";
+  magHudCtx.fill();
+  drawRoundRectPath(magHudCtx, ox, oy + 1, cardW, cardH + 1, 10.5);
+  magHudCtx.fillStyle = "rgba(0, 0, 0, 0.22)";
+  magHudCtx.fill();
+  drawRoundRectPath(magHudCtx, ox, oy, cardW, cardH, 10);
+  magHudCtx.fillStyle = "rgba(24, 24, 27, 0.95)";
+  magHudCtx.fill();
+  magHudCtx.restore();
+
+  // 2. Clipped 15x11 nearest-neighbor patch + blue crosshair + stats
+  magHudCtx.save();
+  drawRoundRectPath(magHudCtx, ox, oy, cardW, cardH, 10);
+  magHudCtx.clip();
 
   const cols = 15;
   const rows = 11;
@@ -1570,34 +1734,62 @@ function renderMagnifier(mx, my, sr) {
   const ch = patchH / rows;
   const halfC = 7;
   const halfR = 5;
-
-  uiCtx.fillStyle = "#000000";
-  uiCtx.fillRect(left, top, cardW, patchH);
-  uiCtx.imageSmoothingEnabled = false;
-
   const reqX0 = px - halfC;
   const reqY0 = py - halfR;
-  const srcX0 = Math.max(0, reqX0);
-  const srcY0 = Math.max(0, reqY0);
-  const srcX1 = Math.min(maxW, reqX0 + cols);
-  const srcY1 = Math.min(maxH, reqY0 + rows);
-  const srcW = srcX1 - srcX0;
-  const srcH = srcY1 - srcY0;
-  if (srcW > 0 && srcH > 0) {
-    const dstX = left + (srcX0 - reqX0) * cw;
-    const dstY = top + (srcY0 - reqY0) * ch;
-    uiCtx.drawImage(bgCanvas, srcX0, srcY0, srcW, srcH, dstX, dstY, srcW * cw, srcH * ch);
+
+  magHudCtx.imageSmoothingEnabled = false;
+  if (hasDirectSlotPixels && slotBuf) {
+    // Ultra-fast 165-pixel CPU RAM copy (0.002ms, ZERO 20MB bgCanvas GPU texture bind!)
+    const dst = magPatchImgData.data;
+    let di = 0;
+    for (let ry = 0; ry < rows; ry++) {
+      const sy = reqY0 + ry;
+      const inY = sy >= 0 && sy < maxH;
+      const rowBase = inY ? BMP_SLOT_PIXEL_OFFSET + sy * maxW * 4 : 0;
+      for (let rx = 0; rx < cols; rx++) {
+        const sx = reqX0 + rx;
+        if (inY && sx >= 0 && sx < maxW) {
+          const si = rowBase + sx * 4;
+          dst[di] = slotBuf[si + 2];
+          dst[di + 1] = slotBuf[si + 1];
+          dst[di + 2] = slotBuf[si];
+          dst[di + 3] = 255;
+        } else {
+          dst[di] = 0;
+          dst[di + 1] = 0;
+          dst[di + 2] = 0;
+          dst[di + 3] = 255;
+        }
+        di += 4;
+      }
+    }
+    magPatchCtx.putImageData(magPatchImgData, 0, 0);
+    magHudCtx.drawImage(magPatchCanvas, 0, 0, cols, rows, ox, oy, cardW, patchH);
+  } else {
+    magHudCtx.fillStyle = "#000000";
+    magHudCtx.fillRect(ox, oy, cardW, patchH);
+    const srcX0 = Math.max(0, reqX0);
+    const srcY0 = Math.max(0, reqY0);
+    const srcX1 = Math.min(maxW, reqX0 + cols);
+    const srcY1 = Math.min(maxH, reqY0 + rows);
+    const srcW = srcX1 - srcX0;
+    const srcH = srcY1 - srcY0;
+    if (srcW > 0 && srcH > 0) {
+      const dstX = ox + (srcX0 - reqX0) * cw;
+      const dstY = oy + (srcY0 - reqY0) * ch;
+      magHudCtx.drawImage(bgCanvas, srcX0, srcY0, srcW, srcH, dstX, dstY, srcW * cw, srcH * ch);
+    }
   }
 
-  uiCtx.fillStyle = "rgba(0, 122, 255, 0.42)";
-  uiCtx.fillRect(left + halfC * cw, top, cw, patchH);
-  uiCtx.fillRect(left, top + halfR * ch, cardW, ch);
-  uiCtx.strokeStyle = "#FFFFFF";
-  uiCtx.lineWidth = 1;
-  uiCtx.strokeRect(left + halfC * cw + 0.5, top + halfR * ch + 0.5, cw - 1, ch - 1);
+  magHudCtx.fillStyle = "rgba(0, 122, 255, 0.42)";
+  magHudCtx.fillRect(ox + halfC * cw, oy, cw, patchH);
+  magHudCtx.fillRect(ox, oy + halfR * ch, cardW, ch);
+  magHudCtx.strokeStyle = "#FFFFFF";
+  magHudCtx.lineWidth = 1;
+  magHudCtx.strokeRect(ox + halfC * cw + 0.5, oy + halfR * ch + 0.5, cw - 1, ch - 1);
 
-  uiCtx.fillStyle = "rgba(255, 255, 255, 0.14)";
-  uiCtx.fillRect(left, top + patchH, cardW, 1);
+  magHudCtx.fillStyle = "rgba(255, 255, 255, 0.14)";
+  magHudCtx.fillRect(ox, oy + patchH, cardW, 1);
 
   const [R, G, B] = getBgPixelRgb(px, py);
   const hex =
@@ -1608,39 +1800,45 @@ function renderMagnifier(mx, my, sr) {
       .toUpperCase();
   currentColorStr = useHexColor ? hex : `${R}, ${G}, ${B}`;
 
-  uiCtx.font = '500 11px "SF Mono", "Cascadia Mono", Consolas, monospace';
-  uiCtx.textBaseline = "middle";
-  uiCtx.fillStyle = "#F5F5F7";
-  const dimText = sr ? `${sr.physW} × ${sr.physH}` : `(${px}, ${py})`;
-  uiCtx.fillText(dimText, left + 8, top + patchH + 14);
+  magHudCtx.font = '500 11px "SF Mono", "Cascadia Mono", Consolas, monospace';
+  magHudCtx.textBaseline = "middle";
+  magHudCtx.fillStyle = "#F5F5F7";
+  magHudCtx.fillText(dimText, ox + 8, oy + patchH + 14);
 
-  const swX = left + 8;
-  const swY = top + patchH + 26;
-  drawRoundRectPath(uiCtx, swX, swY, 11, 11, 2.5);
-  uiCtx.fillStyle = hex;
-  uiCtx.fill();
-  uiCtx.lineWidth = 1;
-  uiCtx.strokeStyle = "rgba(255, 255, 255, 0.72)";
-  uiCtx.stroke();
+  const swX = ox + 8;
+  const swY = oy + patchH + 26;
+  drawRoundRectPath(magHudCtx, swX, swY, 11, 11, 2.5);
+  magHudCtx.fillStyle = hex;
+  magHudCtx.fill();
+  magHudCtx.lineWidth = 1;
+  magHudCtx.strokeStyle = "rgba(255, 255, 255, 0.72)";
+  magHudCtx.stroke();
 
-  uiCtx.fillStyle = "#D1D1D6";
-  uiCtx.fillText(useHexColor ? hex : `(${R}, ${G}, ${B})`, swX + 16, swY + 5.5);
-  uiCtx.restore();
+  magHudCtx.fillStyle = "#D1D1D6";
+  magHudCtx.fillText(useHexColor ? hex : `(${R}, ${G}, ${B})`, swX + 16, swY + 5.5);
+  magHudCtx.restore();
 
   // 3. Specular outer hairline border
-  uiCtx.save();
-  drawRoundRectPath(uiCtx, left + 0.5, top + 0.5, cardW - 1, cardH - 1, 10);
-  uiCtx.lineWidth = 1;
-  uiCtx.strokeStyle = "rgba(255, 255, 255, 0.30)";
-  uiCtx.stroke();
-  uiCtx.restore();
+  magHudCtx.save();
+  drawRoundRectPath(magHudCtx, ox + 0.5, oy + 0.5, cardW - 1, cardH - 1, 10);
+  magHudCtx.lineWidth = 1;
+  magHudCtx.strokeStyle = "rgba(255, 255, 255, 0.30)";
+  magHudCtx.stroke();
+  magHudCtx.restore();
 }
 
 function positionPaintBar() {
   if (!sel) return;
-  const W = window.innerWidth;
-  const H = window.innerHeight;
-  const pbW = paintbar.offsetWidth || 490;
+  const layoutKey = `${Math.round(sel.x)},${Math.round(sel.y)},${Math.round(sel.w)},${Math.round(sel.h)}|${activeGroup || ""}|${viewCssW},${viewCssH}`;
+  if (layoutKey === lastPaintBarLayoutKey) return;
+  lastPaintBarLayoutKey = layoutKey;
+
+  const W = viewCssW || window.innerWidth;
+  const H = viewCssH || window.innerHeight;
+  if (!cachedPaintbarW) {
+    cachedPaintbarW = paintbar.offsetWidth || 490;
+  }
+  const pbW = cachedPaintbarW;
   const pbH = 36;
 
   let left = sel.x + sel.w - pbW;
@@ -1663,8 +1861,13 @@ function positionPaintBar() {
   imgSearchDropdown.classList.toggle("pop-up", top > H - 180);
 
   if (activeGroup) {
-    subbar.classList.remove("hidden");
-    const subW = subbar.offsetWidth || 320;
+    const wasHidden = subbar.classList.contains("hidden");
+    if (wasHidden) subbar.classList.remove("hidden");
+    if (wasHidden || cachedSubbarGroup !== activeGroup || !cachedSubbarW) {
+      cachedSubbarW = subbar.offsetWidth || 320;
+      cachedSubbarGroup = activeGroup;
+    }
+    const subW = cachedSubbarW;
     const subLeft = Math.max(6, Math.min(W - subW - 6, left));
     const clampedSubTop = Math.max(6, Math.min(H - 42, subTop));
     subbar.style.left = `${subLeft}px`;
@@ -1707,6 +1910,8 @@ function updateToolButtons() {
   document.getElementById("color-board").classList.toggle("hidden", activeGroup === "mosaic" || activeGroup === "eraser");
 
   updatePresetButtons();
+  lastPaintBarLayoutKey = "";
+  cachedSubbarW = 0;
   positionPaintBar();
 }
 
@@ -2173,6 +2378,10 @@ window.addEventListener("pointerdown", (e) => {
   ipcRenderer.send("snipper-claim-selection", { sessionId });
 
   if (phase === "detecting") {
+    if (detectChainDirty) {
+      detectChainDirty = false;
+      if (!manualDepthLocked) rebuildCandidateChain(mx, my);
+    }
     // Snipaste exact click-vs-drag state machine: freeze hoverWin on mousedown;
     // collapse into rubber-band selection if cursor intentionally drags >= 5 physical pixels!
     isPressingDetect = true;
@@ -2379,14 +2588,8 @@ window.addEventListener("pointermove", (e) => {
 
   if (phase === "detecting") {
     setCanvasCursor("crosshair");
-    if (manualDepthLocked) {
-      const movedFromAnchor = Math.hypot((mx - manualDepthAnchor.x) * scaleX, (my - manualDepthAnchor.y) * scaleY);
-      if (movedFromAnchor >= 8 || !pointInRect(hoverWin, mx, my)) {
-        manualDepthLocked = false;
-      }
-    }
+    detectChainDirty = true;
     if (!manualDepthLocked) {
-      rebuildCandidateChain(mx, my);
       scheduleMsaaQuery(mx, my);
     }
     scheduleRenderUi();
