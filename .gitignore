@@ -3,6 +3,7 @@ release/
 dist/
 data/
 Hcut_Data/
+tmp/
 *.log
 .DS_Store
 Thumbs.db

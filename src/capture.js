@@ -233,6 +233,42 @@ class NativeScreenDaemon {
     return this.sendCommand(`move|${hwndVal}|${Math.round(physX)}|${Math.round(physY)}`, 400);
   }
 
+  capturePhysicalRect(physRect, outPath) {
+    if (!physRect || !outPath) return Promise.resolve({ ok: false, error: "invalid args" });
+    const w = Math.round(physRect.w ?? physRect.width ?? 0);
+    const h = Math.round(physRect.h ?? physRect.height ?? 0);
+    if (w <= 0 || h <= 0) return Promise.resolve({ ok: false, error: "invalid dimensions" });
+    return this.sendCommand(
+      `rectcap|${Math.round(physRect.x)}|${Math.round(physRect.y)}|${w}|${h}|${outPath}`,
+      900
+    );
+  }
+
+  setWindowHoleRegion(browserWindow, physRect) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal || !physRect) return Promise.resolve({ ok: false });
+    const w = Math.round(physRect.w ?? physRect.width ?? 0);
+    const h = Math.round(physRect.h ?? physRect.height ?? 0);
+    return this.sendCommand(
+      `holergn|${hwndVal}|${Math.round(physRect.x)}|${Math.round(physRect.y)}|${w}|${h}`,
+      450
+    );
+  }
+
+  clearWindowRegion(browserWindow) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return Promise.resolve({ ok: false });
+    return this.sendCommand(`clearrgn|${hwndVal}`, 450);
+  }
+
+  sendWheelAtPhysicalPoint(px, py, delta) {
+    return this.sendCommand(`wheel|${Math.round(px)}|${Math.round(py)}|${Math.round(delta)}`, 450);
+  }
+
+  queryHardwareWheelState() {
+    return this.sendCommand("wheelstate", 250);
+  }
+
   stop() {
     if (this.proc && !this.proc.killed) {
       try {
@@ -415,15 +451,24 @@ async function writeClipboardText(text) {
   }
 }
 
+async function writeClipboardPngBuffer(pngBuf) {
+  try {
+    if (!Buffer.isBuffer(pngBuf) || pngBuf.length === 0) return false;
+    const img = electron.nativeImage.createFromBuffer(pngBuf);
+    if (!img || img.isEmpty()) return false;
+    electron.clipboard.writeImage(img);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function writeClipboardDataUrlPng(dataUrl) {
   try {
     const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(dataUrl || "");
     if (!m) return false;
     const buf = Buffer.from(m[1], "base64");
-    const img = electron.nativeImage.createFromBuffer(buf);
-    if (!img || img.isEmpty()) return false;
-    electron.clipboard.writeImage(img);
-    return true;
+    return await writeClipboardPngBuffer(buf);
   } catch {
     return false;
   }
@@ -480,6 +525,7 @@ module.exports = {
   fetchAsyncChildWindowsForDisplays,
   readClipboardText,
   writeClipboardText,
+  writeClipboardPngBuffer,
   writeClipboardDataUrlPng,
   readClipboardImageDataUrl,
   captureGlobalSelectedText

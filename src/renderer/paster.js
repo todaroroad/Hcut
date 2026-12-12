@@ -4,6 +4,9 @@ const { ipcRenderer } = require("electron");
 
 const pinFrame = document.getElementById("pin-frame");
 const contentWrap = document.getElementById("content-wrap");
+const pinScrollInner = document.getElementById("pin-scroll-inner");
+const pinScrollTrack = document.getElementById("pin-scroll-track");
+const pinScrollThumb = document.getElementById("pin-scroll-thumb");
 const pinImg = document.getElementById("pin-img");
 const pinTextCard = document.getElementById("pin-text-card");
 const pinColorCard = document.getElementById("pin-color-card");
@@ -25,6 +28,11 @@ let flipX = 1;
 let flipY = 1;
 let isThumbnail = false;
 let savedPreThumbScale = 1.0;
+let isLongScrollPin = false;
+let fullDocH = 180;
+let scrollOffsetY = 0;
+let maxScrollY = 0;
+let scrollTrackTimer = null;
 
 let ocrEnabled = false;
 let ocrLines = [];
@@ -91,6 +99,40 @@ function syncContentLayout() {
   contentWrap.style.height = `${unrotH}px`;
   contentWrap.style.transform = `translate(-50%, -50%) rotate(${rotation}deg) scale(${flipX}, ${flipY})`;
 
+  const longActive = Boolean(
+    pinData?.kind === "image" &&
+    isLongScrollPin &&
+    !isThumbnail &&
+    rotation % 180 === 0
+  );
+  pinFrame.classList.toggle("long-scroll-pin", longActive);
+
+  if (longActive) {
+    const aspectH = natW > 1 && natH > 1 ? (natH / natW) * unrotW : fullDocH * scale;
+    const contentH = Math.max(unrotH, aspectH);
+    maxScrollY = Math.max(0, contentH - unrotH);
+    scrollOffsetY = Math.max(0, Math.min(maxScrollY, scrollOffsetY));
+    pinScrollInner.style.height = `${contentH}px`;
+    pinScrollInner.style.transform = `translate3d(0, ${-scrollOffsetY}px, 0)`;
+
+    if (maxScrollY > 2) {
+      pinScrollTrack.classList.remove("hidden");
+      const trackH = Math.max(24, frameH - 12);
+      const thumbH = Math.max(22, Math.round((unrotH / contentH) * trackH));
+      const thumbY = Math.round((scrollOffsetY / maxScrollY) * Math.max(0, trackH - thumbH));
+      pinScrollThumb.style.height = `${thumbH}px`;
+      pinScrollThumb.style.transform = `translate3d(0, ${thumbY}px, 0)`;
+    } else {
+      pinScrollTrack.classList.add("hidden");
+    }
+  } else {
+    maxScrollY = 0;
+    scrollOffsetY = 0;
+    pinScrollInner.style.height = "100%";
+    pinScrollInner.style.transform = "none";
+    pinScrollTrack.classList.add("hidden");
+  }
+
   pinFrame.classList.toggle("compact", frameW < 230 || frameH < 64);
   if (ocrEnabled) requestAnimationFrame(fitOcrBoxesFontSize);
 }
@@ -103,6 +145,9 @@ ipcRenderer.on("paster-init", (_e, payload) => {
   applyTheme(payload.resolvedTheme || "light");
   baseW = payload.width || 280;
   baseH = payload.height || 180;
+  fullDocH = payload.fullImageHeight || baseH;
+  isLongScrollPin = Boolean(payload.isScrollableLongPin) || (payload.kind === "image" && fullDocH > baseH + 4);
+  scrollOffsetY = 0;
   autoSelectSearch = config.search?.autoSelectSearch !== false;
   btnAutoSearch.classList.toggle("active", autoSelectSearch);
 
@@ -133,14 +178,22 @@ ipcRenderer.on("paster-init", (_e, payload) => {
     requestAnimationFrame(() => ipcRenderer.send("paster-ready"));
   } else {
     pinImg.onload = () => {
-      natW = pinImg.naturalWidth || baseW;
-      natH = pinImg.naturalHeight || baseH;
+      natW = pinImg.naturalWidth || payload.naturalWidth || baseW;
+      natH = pinImg.naturalHeight || payload.naturalHeight || fullDocH || baseH;
+      if (!isLongScrollPin && natW > 0 && natH > 0) {
+        const expectedRenderH = (natH / natW) * baseW;
+        if (expectedRenderH > baseH * 1.18) {
+          fullDocH = expectedRenderH;
+          isLongScrollPin = true;
+        }
+      }
       syncContentLayout();
       requestAnimationFrame(() => ipcRenderer.send("paster-ready"));
       if (payload.autoOcr) toggleLiveOcr(true);
+      else if (isLongScrollPin) showHud("滚轮上下浏览 · Shift+滚轮缩放", 1700);
     };
     pinImg.onerror = () => ipcRenderer.send("paster-ready");
-    pinImg.src = payload.imageDataUrl;
+    pinImg.src = payload.imageSrc || payload.imageDataUrl;
     pinImg.classList.remove("hidden");
     syncContentLayout();
   }
@@ -179,10 +232,13 @@ function finishDrag(wasClickCandidate = false) {
 pinFrame.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
   if (e.target.closest("#hover-bar") || e.target.closest("#sel-bar")) return;
-  if (e.altKey && pinData?.kind === "image" && pinData?.imageDataUrl) {
+  if (e.altKey && pinData?.kind === "image" && (pinData?.imageDataUrl || pinData?.imageFilePath)) {
     // Alt+Drag drags the pinned screenshot out as a native PNG file into WeChat / Browser / Google Lens / Explorer!
     e.preventDefault();
-    ipcRenderer.send("pin-start-drag-file", { imageDataUrl: pinData.imageDataUrl });
+    ipcRenderer.send("pin-start-drag-file", {
+      imageDataUrl: pinData.imageDataUrl || null,
+      imageFilePath: pinData.imageFilePath || null
+    });
     showHud("拖出为 PNG 文件");
     return;
   }
@@ -220,6 +276,16 @@ pinFrame.addEventListener("pointerup", () => finishDrag(true));
 pinFrame.addEventListener("pointercancel", () => finishDrag(false));
 window.addEventListener("blur", () => finishDrag(false));
 
+function scrollLongPinBy(deltaPx) {
+  if (!isLongScrollPin || isThumbnail || rotation % 180 !== 0 || maxScrollY <= 0) return false;
+  scrollOffsetY = Math.max(0, Math.min(maxScrollY, scrollOffsetY + deltaPx));
+  syncContentLayout();
+  pinScrollTrack.classList.add("scrolling");
+  clearTimeout(scrollTrackTimer);
+  scrollTrackTimer = setTimeout(() => pinScrollTrack.classList.remove("scrolling"), 700);
+  return true;
+}
+
 window.addEventListener(
   "wheel",
   (e) => {
@@ -231,6 +297,21 @@ window.addEventListener(
       opacity = Math.min(1.0, Math.max(0.15, opacity + dir * 0.06));
       ipcRenderer.send("pin-set-opacity", opacity);
       showHud(`透明度 ${Math.round(opacity * 100)}%`);
+      return;
+    }
+
+    // Tall long-screenshot pin: plain wheel scrolls smoothly; Shift+wheel or Alt+wheel zooms!
+    if (
+      pinData?.kind === "image" &&
+      isLongScrollPin &&
+      !isThumbnail &&
+      rotation % 180 === 0 &&
+      maxScrollY > 1 &&
+      !e.shiftKey &&
+      !e.altKey
+    ) {
+      const step = e.deltaMode === 1 ? e.deltaY * 38 : e.deltaMode === 2 ? e.deltaY * 260 : e.deltaY;
+      scrollLongPinBy(step);
       return;
     }
 
@@ -282,7 +363,10 @@ async function toggleLiveOcr(forceOn = null) {
 
   showHud("PP-OCRv6 识别中...", 0);
   try {
-    const res = await ipcRenderer.invoke("pin-run-ocr", pinData.imageDataUrl);
+    const res = await ipcRenderer.invoke("pin-run-ocr", {
+      imageDataUrl: pinData.imageDataUrl || null,
+      imageFilePath: pinData.imageFilePath || null
+    });
     ocrLines = Array.isArray(res.lines) ? res.lines : [];
     ocrFullText = res.fullText || "";
     renderOcrBoxes();
@@ -387,6 +471,7 @@ document.getElementById("sb-copy").addEventListener("click", async () => {
 function openPinInStudio() {
   ipcRenderer.send("pin-open-in-studio", {
     imageDataUrl: pinData?.imageDataUrl || null,
+    imageFilePath: pinData?.imageFilePath || null,
     textContent: pinData?.textContent || pinData?.colorText || "",
     query: getSelectedPinText()
   });
@@ -430,8 +515,11 @@ window.addEventListener("contextmenu", (e) => {
 ipcRenderer.on("pin-menu-cmd", async (_e, cmd) => {
   if (cmd === "live-ocr") toggleLiveOcr();
   else if (cmd === "open-studio") openPinInStudio();
-  else if (cmd === "copy-img" && pinData?.imageDataUrl) {
-    await ipcRenderer.invoke("pin-copy-image", pinData.imageDataUrl);
+  else if (cmd === "copy-img" && (pinData?.imageDataUrl || pinData?.imageFilePath)) {
+    await ipcRenderer.invoke("pin-copy-image", {
+      imageDataUrl: pinData.imageDataUrl || null,
+      imageFilePath: pinData.imageFilePath || null
+    });
     showHud("已复制图像");
   } else if (cmd === "copy-all-text") {
     if (!ocrFullText && pinData?.kind === "image") await toggleLiveOcr(true);
@@ -439,8 +527,11 @@ ipcRenderer.on("pin-menu-cmd", async (_e, cmd) => {
       await ipcRenderer.invoke("pin-copy-text", ocrFullText);
       showHud("已复制全部文字");
     }
-  } else if (cmd === "save-img" && pinData?.imageDataUrl) {
-    const res = await ipcRenderer.invoke("pin-save-image", pinData.imageDataUrl);
+  } else if (cmd === "save-img" && (pinData?.imageDataUrl || pinData?.imageFilePath)) {
+    const res = await ipcRenderer.invoke("pin-save-image", {
+      imageDataUrl: pinData.imageDataUrl || null,
+      imageFilePath: pinData.imageFilePath || null
+    });
     if (res && res.ok) showHud(res.quickSaved ? "已存入默认文件夹" : "已保存");
   } else if (cmd === "zoom-100") {
     rotation = 0;
@@ -479,6 +570,13 @@ window.addEventListener("keydown", async (e) => {
     flipY = 1;
     isThumbnail = false;
     applyZoom(1.0, true);
+  } else if (["PageUp", "PageDown", "Home", "End"].includes(e.key) && isLongScrollPin && maxScrollY > 1) {
+    e.preventDefault();
+    const viewStep = Math.max(120, (pinFrame.clientHeight || baseH) * 0.82);
+    if (e.key === "PageDown") scrollLongPinBy(viewStep);
+    else if (e.key === "PageUp") scrollLongPinBy(-viewStep);
+    else if (e.key === "Home") scrollLongPinBy(-maxScrollY - 10);
+    else if (e.key === "End") scrollLongPinBy(maxScrollY + 10);
   } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
     e.preventDefault();
     const step = e.shiftKey ? 10 : 1;
@@ -502,16 +600,22 @@ window.addEventListener("keydown", async (e) => {
     if (selTxt) {
       await ipcRenderer.invoke("pin-copy-text", selTxt);
       showHud("已复制选中文字");
-    } else if (pinData?.imageDataUrl) {
-      await ipcRenderer.invoke("pin-copy-image", pinData.imageDataUrl);
+    } else if (pinData?.imageDataUrl || pinData?.imageFilePath) {
+      await ipcRenderer.invoke("pin-copy-image", {
+        imageDataUrl: pinData.imageDataUrl || null,
+        imageFilePath: pinData.imageFilePath || null
+      });
       showHud("已复制图像");
     } else if (ocrFullText) {
       await ipcRenderer.invoke("pin-copy-text", ocrFullText);
       showHud("已复制文字");
     }
-  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && pinData?.imageDataUrl) {
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && (pinData?.imageDataUrl || pinData?.imageFilePath)) {
     e.preventDefault();
-    const res = await ipcRenderer.invoke("pin-save-image", pinData.imageDataUrl);
+    const res = await ipcRenderer.invoke("pin-save-image", {
+      imageDataUrl: pinData.imageDataUrl || null,
+      imageFilePath: pinData.imageFilePath || null
+    });
     if (res && res.ok) showHud(res.quickSaved ? "已存入默认文件夹" : "已保存");
   }
 });

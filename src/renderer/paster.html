@@ -9,7 +9,11 @@
 <body>
   <div id="pin-frame">
     <div id="content-wrap">
-      <img id="pin-img" class="hidden" draggable="false" alt="桌面贴图" />
+      <div id="pin-scroll-inner">
+        <img id="pin-img" class="hidden" draggable="false" alt="桌面贴图" />
+        <!-- In-Place PP-OCRv6 Rotated Selectable Text Layer -->
+        <div id="ocr-layer" class="hidden"></div>
+      </div>
       <div id="pin-text-card" class="hidden"></div>
       <div id="pin-color-card" class="hidden">
         <div id="color-preview"></div>
@@ -18,9 +22,11 @@
           <div class="color-sub">点击复制色值</div>
         </div>
       </div>
+    </div>
 
-      <!-- In-Place PP-OCRv6 Rotated Selectable Text Layer -->
-      <div id="ocr-layer" class="hidden"></div>
+    <!-- Subtle Apple Scrollbar Thumb for Tall Long-Screenshot Pins -->
+    <div id="pin-scroll-track" class="hidden" aria-hidden="true">
+      <div id="pin-scroll-thumb"></div>
     </div>
 
     <!-- Top-left Apple Glass HUD Pill -->

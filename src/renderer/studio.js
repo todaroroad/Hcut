@@ -3,8 +3,10 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { fileURLToPath, pathToFileURL } = require("url");
 const { ipcRenderer } = require("electron");
 const { formatAiTranslateQuery } = require("../config");
+const { readPngDimensions, slicePngBufferForOcr } = require("../scroll-stitcher");
 const ort = require("onnxruntime-node");
 const localOCR = require("esearch-ocr");
 const DiffMatchPatch = require("diff-match-patch");
@@ -53,6 +55,7 @@ let ocrRunner = null;
 let ocrInitPromise = null;
 let config = {};
 let currentImageDataUrl = "";
+let currentImageFilePath = "";
 let currentLines = [];
 let currentParagraphs = [];
 let paragraphMode = true;
@@ -142,10 +145,191 @@ async function ensureOcrInitialized() {
   return ocrInitPromise;
 }
 
-async function runOcrOnDataUrl(imageDataUrl) {
+function extractPngBufferForOcr(imageDataUrl, imageFilePath = null) {
+  try {
+    if (imageFilePath && fs.existsSync(imageFilePath)) {
+      return fs.readFileSync(imageFilePath);
+    }
+    if (typeof imageDataUrl === "string") {
+      const m = /^data:image\/png;base64,(.+)$/i.exec(imageDataUrl);
+      if (m) return Buffer.from(m[1], "base64");
+      if (/^file:\/\//i.test(imageDataUrl)) {
+        const cleanUrl = imageDataUrl.split("?")[0];
+        const fp = fileURLToPath(cleanUrl);
+        if (fs.existsSync(fp)) return fs.readFileSync(fp);
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function measureGlobalOcrBox(box) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const pt of box) {
+    if (pt[0] < minX) minX = pt[0];
+    if (pt[0] > maxX) maxX = pt[0];
+    if (pt[1] < minY) minY = pt[1];
+    if (pt[1] > maxY) maxY = pt[1];
+  }
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    cx: (minX + maxX) * 0.5,
+    cy: (minY + maxY) * 0.5,
+    w: Math.max(1, maxX - minX),
+    h: Math.max(4, maxY - minY)
+  };
+}
+
+function buildParagraphsFromMergedLines(sortedLines) {
+  if (sortedLines.length === 0) return [];
+  const rows = [];
+  for (const item of sortedLines) {
+    const m = item._metrics || measureGlobalOcrBox(item.box);
+    const lastRow = rows[rows.length - 1];
+    if (
+      lastRow &&
+      Math.abs(m.cy - lastRow.cy) <= Math.min(m.h, lastRow.avgH) * 0.52 &&
+      m.minX >= lastRow.maxX - Math.min(m.h, lastRow.avgH) * 0.8
+    ) {
+      lastRow.items.push({ item, m });
+      lastRow.maxX = Math.max(lastRow.maxX, m.maxX);
+      lastRow.cy = (lastRow.cy * (lastRow.items.length - 1) + m.cy) / lastRow.items.length;
+    } else {
+      rows.push({
+        cy: m.cy,
+        minY: m.minY,
+        maxY: m.maxY,
+        minX: m.minX,
+        maxX: m.maxX,
+        avgH: m.h,
+        items: [{ item, m }]
+      });
+    }
+  }
+
+  return rows
+    .map((r) => {
+      r.items.sort((a, b) => a.m.minX - b.m.minX);
+      return r.items.map((x) => x.item.text).filter(Boolean).join(" ").trim();
+    })
+    .filter(Boolean);
+}
+
+async function runOcrOnDataUrl(imageDataUrl, { imageFilePath = null, onProgress = null } = {}) {
   const runner = await ensureOcrInitialized();
   const t0 = performance.now();
-  const res = await runner.ocr(imageDataUrl);
+
+  const pngBuf = extractPngBufferForOcr(imageDataUrl, imageFilePath);
+  const dim = pngBuf ? readPngDimensions(pngBuf) : null;
+
+  // Automatic Overlapped Slice PP-OCRv6 Pipeline for Long Screenshots (> 2400px tall)
+  if (pngBuf && dim && dim.height > 2400) {
+    const sliced = slicePngBufferForOcr(pngBuf, {
+      thresholdHeight: 2400,
+      sliceHeight: 1800,
+      overlap: 160
+    });
+
+    if (sliced.sliced && sliced.slices.length > 1) {
+      const merged = [];
+      const totalSlices = sliced.slices.length;
+
+      for (const s of sliced.slices) {
+        if (typeof onProgress === "function") {
+          onProgress({ current: s.index + 1, total: totalSlices });
+        }
+        const sRes = await runner.ocr(s.dataUrl);
+        const sLines = Array.isArray(sRes.columns)
+          ? sRes.columns.flatMap((col) => (Array.isArray(col.src) ? col.src : []))
+          : Array.isArray(sRes.src)
+          ? sRes.src
+          : [];
+
+        for (const l of sLines) {
+          if (!l || !l.text || !Array.isArray(l.box) || l.box.length < 4) continue;
+          const localM = measureGlobalOcrBox(l.box);
+
+          // Discard truncated half-glyph fragments touching an interior cut edge within 2.5px
+          // (the 160px overlap ensures the neighboring slice sees this exact line ~80px away from the edge!)
+          if (s.index > 0 && localM.minY <= 2.5) continue;
+          if (s.index < totalSlices - 1 && localM.maxY >= s.height - 2.5) continue;
+
+          const topClearance = s.index > 0 ? localM.minY : 9999;
+          const botClearance = s.index < totalSlices - 1 ? Math.max(0, s.height - localM.maxY) : 9999;
+          const edgeClearance = Math.min(topClearance, botClearance);
+
+          const globalBox = l.box.map((pt) => [pt[0], pt[1] + s.offsetY]);
+          const globalM = measureGlobalOcrBox(globalBox);
+          const candidate = {
+            box: globalBox,
+            text: String(l.text).trim(),
+            mean: typeof l.mean === "number" ? l.mean : 0.9,
+            _metrics: globalM,
+            _clearance: edgeClearance
+          };
+          if (!candidate.text) continue;
+
+          // Deduplicate against overlapping detections near [s.offsetY, s.offsetY + s.overlapTop]
+          let duplicateIdx = -1;
+          for (let k = merged.length - 1; k >= 0; k--) {
+            const prev = merged[k];
+            if (globalM.minY - prev._metrics.maxY > 220) break;
+            const cyDiff = Math.abs(globalM.cy - prev._metrics.cy);
+            const minH = Math.min(globalM.h, prev._metrics.h);
+            if (cyDiff > Math.max(10, minH * 0.68)) continue;
+
+            const interX = Math.min(globalM.maxX, prev._metrics.maxX) - Math.max(globalM.minX, prev._metrics.minX);
+            const minW = Math.max(1, Math.min(globalM.w, prev._metrics.w));
+            if (interX / minW >= 0.34) {
+              duplicateIdx = k;
+              break;
+            }
+          }
+
+          if (duplicateIdx >= 0) {
+            const prev = merged[duplicateIdx];
+            const candBetter =
+              candidate._clearance > prev._clearance + 8 ||
+              (Math.abs(candidate._clearance - prev._clearance) <= 8 && candidate.text.length > prev.text.length);
+            if (candBetter) {
+              merged[duplicateIdx] = candidate;
+            }
+          } else {
+            merged.push(candidate);
+          }
+        }
+      }
+
+      merged.sort((a, b) => {
+        const minH = Math.min(a._metrics.h, b._metrics.h);
+        if (Math.abs(a._metrics.cy - b._metrics.cy) > minH * 0.52) {
+          return a._metrics.cy - b._metrics.cy;
+        }
+        return a._metrics.minX - b._metrics.minX;
+      });
+
+      const paragraphs = buildParagraphsFromMergedLines(merged);
+      const cleanLines = merged.map((l) => ({ box: l.box, text: l.text, mean: l.mean }));
+      const fullText = (paragraphs.length > 0 ? paragraphs : cleanLines.map((l) => l.text)).join("\n");
+      return {
+        elapsedMs: Math.round(performance.now() - t0),
+        lines: cleanLines,
+        paragraphs,
+        fullText,
+        sliceCount: totalSlices
+      };
+    }
+  }
+
+  let effectiveInput = imageDataUrl;
+  if (!effectiveInput && pngBuf) {
+    effectiveInput = `data:image/png;base64,${pngBuf.toString("base64")}`;
+  }
+
+  const res = await runner.ocr(effectiveInput);
   const elapsedMs = Math.round(performance.now() - t0);
 
   const lines = Array.isArray(res.columns)
@@ -163,13 +347,14 @@ async function runOcrOnDataUrl(imageDataUrl) {
     elapsedMs,
     lines: lines.map((l) => ({ box: l.box, text: l.text, mean: l.mean })),
     paragraphs,
-    fullText
+    fullText,
+    sliceCount: 1
   };
 }
 
-ipcRenderer.on("run-headless-ocr", async (_e, { reqId, imageDataUrl }) => {
+ipcRenderer.on("run-headless-ocr", async (_e, { reqId, imageDataUrl, imageFilePath }) => {
   try {
-    const result = await runOcrOnDataUrl(imageDataUrl);
+    const result = await runOcrOnDataUrl(imageDataUrl, { imageFilePath: imageFilePath || null });
     ipcRenderer.send("headless-ocr-done", { reqId, ok: true, result });
   } catch (err) {
     ipcRenderer.send("headless-ocr-done", { reqId, ok: false, error: err.message });
@@ -240,8 +425,12 @@ ipcRenderer.on("studio-load-task", async (_e, payload) => {
     visualEngineSelect.value = payload.visualSearchEngine;
   }
 
-  if (payload.imageDataUrl) {
-    await loadImageAndRecognize(payload.imageDataUrl, {
+  if (payload.imageDataUrl || payload.imageFilePath) {
+    const displaySrc =
+      payload.imageDataUrl ||
+      (payload.imageFilePath ? `${pathToFileURL(payload.imageFilePath).href}?t=${Date.now()}` : "");
+    await loadImageAndRecognize(displaySrc, {
+      imageFilePath: payload.imageFilePath || null,
       autoSearchAll: Boolean(payload.autoSearchAll),
       translateAllWithChunks: payload.mode === "image-ocr-translate",
       initialQuery: payload.initialQuery || "",
@@ -548,9 +737,13 @@ if (btnChunkClose) {
 async function loadImageAndRecognize(imageDataUrl, opts = {}) {
   leftPane.classList.remove("translate-text-mode");
   clearTranslateChunks(false);
-  currentImageDataUrl = imageDataUrl;
+  currentImageDataUrl = imageDataUrl || "";
+  currentImageFilePath = opts.imageFilePath || "";
   lastAutoSearchedText = "";
-  ipcRenderer.send("studio-prepare-drag-file", imageDataUrl);
+  ipcRenderer.send("studio-prepare-drag-file", {
+    imageDataUrl: currentImageDataUrl,
+    imageFilePath: currentImageFilePath || null
+  });
   imgEmpty.classList.add("hidden");
   imgStage.classList.remove("hidden");
   btnPinImg.disabled = false;
@@ -565,7 +758,12 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
   });
 
   try {
-    const res = await runOcrOnDataUrl(imageDataUrl);
+    const res = await runOcrOnDataUrl(imageDataUrl, {
+      imageFilePath: currentImageFilePath || null,
+      onProgress: ({ current, total }) => {
+        imgMeta.textContent = `长图分段识别中 (${current}/${total})...`;
+      }
+    });
     currentLines = res.lines;
     currentParagraphs = res.paragraphs;
 
@@ -577,7 +775,8 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
     ocrEditor.value = txt;
     updateCharCount();
 
-    imgMeta.textContent = `${currentLines.length} 个文本块 · ${res.elapsedMs} ms`;
+    const sliceNote = res.sliceCount && res.sliceCount > 1 ? ` · ${res.sliceCount} 段长图拼接` : "";
+    imgMeta.textContent = `${currentLines.length} 个文本块${sliceNote} · ${res.elapsedMs} ms`;
 
     if (config.ocr?.autoCopyOcrText && txt) {
       ipcRenderer.invoke("clipboard-write-text", txt);
@@ -800,16 +999,22 @@ document.getElementById("btn-open-prefs").addEventListener("click", () => ipcRen
 document.getElementById("btn-toggle-theme").addEventListener("click", () => ipcRenderer.send("studio-toggle-theme"));
 
 btnPinImg.addEventListener("click", () => {
-  if (currentImageDataUrl) ipcRenderer.send("studio-pin-current-image", { imageDataUrl: currentImageDataUrl });
+  if (currentImageDataUrl || currentImageFilePath) {
+    ipcRenderer.send("studio-pin-current-image", {
+      imageDataUrl: currentImageDataUrl || null,
+      imageFilePath: currentImageFilePath || null
+    });
+  }
 });
 btnReocr.addEventListener("click", () => {
-  if (currentImageDataUrl) loadImageAndRecognize(currentImageDataUrl);
+  if (currentImageDataUrl) loadImageAndRecognize(currentImageDataUrl, { imageFilePath: currentImageFilePath || null });
 });
 btnImgYandex.addEventListener("click", () => {
-  if (!currentImageDataUrl) return;
+  if (!currentImageDataUrl && !currentImageFilePath) return;
   const vEngine = visualEngineSelect ? visualEngineSelect.value : "google_lens";
   ipcRenderer.send("studio-visual-search", {
-    imageDataUrl: currentImageDataUrl,
+    imageDataUrl: currentImageDataUrl || null,
+    imageFilePath: currentImageFilePath || null,
     visualEngine: vEngine
   });
 });
@@ -817,13 +1022,16 @@ btnImgYandex.addEventListener("click", () => {
 // Native OS File Drag-and-Drop out of #ocr-img / #img-drag-chip directly into Right Pane (Google Lens / Yandex / Bing / Baidu) or external apps!
 let isDraggingOwnStudioImage = false;
 function startNativeImageDrag(e) {
-  if (!currentImageDataUrl) {
+  if (!currentImageDataUrl && !currentImageFilePath) {
     e.preventDefault();
     return;
   }
   e.preventDefault();
   isDraggingOwnStudioImage = true;
-  ipcRenderer.send("studio-start-image-drag", { imageDataUrl: currentImageDataUrl });
+  ipcRenderer.send("studio-start-image-drag", {
+    imageDataUrl: currentImageDataUrl || null,
+    imageFilePath: currentImageFilePath || null
+  });
   setTimeout(() => {
     isDraggingOwnStudioImage = false;
   }, 1800);

@@ -31,10 +31,18 @@ const {
   fetchAsyncChildWindowsForDisplays,
   readClipboardText,
   writeClipboardText,
+  writeClipboardPngBuffer,
   writeClipboardDataUrlPng,
   readClipboardImageDataUrl,
   captureGlobalSelectedText
 } = require("./capture");
+
+const {
+  ScrollStitcher,
+  computeFrameMad,
+  waitForSettledFrame,
+  readPngDimensions
+} = require("./scroll-stitcher");
 
 ensureDirs();
 try {
@@ -69,6 +77,11 @@ let activeSessionMode = "normal";
 let activeCursorDisplayId = null;
 const pendingFrameCommits = new Map();
 const snipHistory = [];
+
+// Long Screenshot (Scrolling Capture) Session State
+let scrollCaptureSession = null;
+let lastScrollSessionSummary = null;
+const registeredScrollTempKeys = new Set();
 
 // Paster (Floating Pins) state
 let nextPinId = 1;
@@ -414,14 +427,18 @@ function showStudioWindow() {
   return win;
 }
 
-function runHeadlessOcr(imageDataUrl) {
+function runHeadlessOcr(input) {
   createStudioWindow();
+  const payload =
+    input && typeof input === "object"
+      ? { imageDataUrl: input.imageDataUrl || null, imageFilePath: input.imageFilePath || null }
+      : { imageDataUrl: input || null, imageFilePath: null };
   return new Promise((resolve, reject) => {
     const reqId = `ocr_${nextHeadlessOcrReqId++}`;
     const timer = setTimeout(() => {
       pendingHeadlessOcr.delete(reqId);
       reject(new Error("OCR inference timeout"));
-    }, 25000);
+    }, 45000);
     pendingHeadlessOcr.set(reqId, { resolve, reject, timer });
 
     const sendReq = () => {
@@ -431,7 +448,7 @@ function runHeadlessOcr(imageDataUrl) {
         reject(new Error("Studio window unavailable"));
         return;
       }
-      studioWin.webContents.send("run-headless-ocr", { reqId, imageDataUrl });
+      studioWin.webContents.send("run-headless-ocr", { reqId, ...payload });
     };
 
     if (studioWin.webContents.isLoading()) {
@@ -1134,6 +1151,9 @@ function applyNestedSnipperPagesToDisplays(displays, pagesMap, layerDepth) {
 
 async function startSnipSession(mode = "normal") {
   if (snipperStarting) return { ok: false, busy: true };
+  if (scrollCaptureSession) {
+    await abortScrollCaptureInternal();
+  }
   setStudioTabsBackgroundThrottling(true);
   if (delayedSnipTimer) {
     clearTimeout(delayedSnipTimer);
@@ -1384,6 +1404,9 @@ function startDelayedSnipSession(delayMs = 3000, mode = "normal") {
 }
 
 function hideSnipperSession() {
+  if (scrollCaptureSession || registeredScrollTempKeys.size > 0) {
+    abortScrollCaptureSyncCleanup();
+  }
   snipperActive = false;
   snipperSuspendedForStudio = false;
   snipperSessionStack.length = 0;
@@ -1427,14 +1450,13 @@ function recordSnipHistory(entry) {
   if (snipHistory.length > 25) snipHistory.shift();
 }
 
-async function savePngDataUrl(dataUrl, prefix = "Hcut") {
-  const m = /^data:image\/\w+;base64,(.+)$/.exec(dataUrl || "");
-  if (!m) return { ok: false };
+async function savePngBuffer(pngBuf, prefix = "Hcut") {
+  if (!Buffer.isBuffer(pngBuf) || pngBuf.length === 0) return { ok: false };
   const saveDir = getEffectiveSaveDir(config);
   const defaultPath = path.join(saveDir, buildCaptureFilename(prefix));
 
   if (config.general?.quickSaveWithoutDialog) {
-    fs.writeFileSync(defaultPath, Buffer.from(m[1], "base64"));
+    fs.writeFileSync(defaultPath, pngBuf);
     return { ok: true, filePath: defaultPath, quickSaved: true };
   }
 
@@ -1444,10 +1466,655 @@ async function savePngDataUrl(dataUrl, prefix = "Hcut") {
     filters: [{ name: "PNG 图像", extensions: ["png"] }]
   });
   if (!res.canceled && res.filePath) {
-    fs.writeFileSync(res.filePath, Buffer.from(m[1], "base64"));
+    fs.writeFileSync(res.filePath, pngBuf);
     return { ok: true, filePath: res.filePath, quickSaved: false };
   }
   return { ok: false, canceled: true };
+}
+
+async function savePngDataUrl(dataUrl, prefix = "Hcut") {
+  const m = /^data:image\/\w+;base64,(.+)$/.exec(dataUrl || "");
+  if (!m) return { ok: false };
+  return await savePngBuffer(Buffer.from(m[1], "base64"), prefix);
+}
+
+/* =========================================================================
+ * 3b. Long Screenshot (Scrolling Capture) Orchestrator & Safety Guards
+ * ========================================================================= */
+function isConfiguredGlobalHotkey(accel) {
+  const target = String(accel || "").toLowerCase();
+  return Object.values(hotkeyStatus).some((st) => st && String(st.active || "").toLowerCase() === target);
+}
+
+function registerScrollTempHotkeys() {
+  unregisterScrollTempHotkeys();
+  const bindings = [
+    ["Return", () => { finalizeActiveScrollCapture().catch(() => {}); }],
+    ["Escape", () => { cancelActiveScrollCapture().catch(() => {}); }]
+  ];
+  for (const [accel, fn] of bindings) {
+    if (isConfiguredGlobalHotkey(accel)) continue;
+    try {
+      if (globalShortcut.register(accel, fn)) {
+        registeredScrollTempKeys.add(accel);
+      }
+    } catch {}
+  }
+}
+
+function unregisterScrollTempHotkeys() {
+  if (registeredScrollTempKeys.size === 0) return;
+  for (const accel of Array.from(registeredScrollTempKeys)) {
+    try {
+      globalShortcut.unregister(accel);
+    } catch {}
+  }
+  registeredScrollTempKeys.clear();
+}
+
+async function clearAllScrollHoleRegions() {
+  const tasks = [];
+  for (const entry of residentSnippers.values()) {
+    if (entry && entry.win && !entry.win.isDestroyed()) {
+      tasks.push(screenDaemon.clearWindowRegion(entry.win).catch(() => {}));
+    }
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+}
+
+function abortScrollCaptureSyncCleanup() {
+  unregisterScrollTempHotkeys();
+  if (scrollCaptureSession) {
+    scrollCaptureSession.stopRequested = true;
+    scrollCaptureSession.holeActive = false;
+  }
+  for (const entry of residentSnippers.values()) {
+    if (entry && entry.win && !entry.win.isDestroyed()) {
+      screenDaemon.clearWindowRegion(entry.win).catch(() => {});
+    }
+  }
+}
+
+async function cleanupScrollNativeResources() {
+  unregisterScrollTempHotkeys();
+  if (scrollCaptureSession) {
+    scrollCaptureSession.holeActive = false;
+  }
+  await clearAllScrollHoleRegions();
+}
+
+async function abortScrollCaptureInternal() {
+  const sess = scrollCaptureSession;
+  scrollCaptureSession = null;
+  if (sess) {
+    sess.stopRequested = true;
+    if (sess.loopPromise) {
+      await Promise.race([sess.loopPromise.catch(() => {}), new Promise((r) => setTimeout(r, 320))]);
+    }
+  }
+  await cleanupScrollNativeResources();
+}
+
+function serializeScrollSessionState(sess, includePreview = false) {
+  if (!sess) return null;
+  const totalHeight = sess.finalized ? sess.finalized.height : sess.stitcher.getPreviewHeight();
+  const out = {
+    sessionId: sess.id,
+    snipSessionId: sess.snipSessionId,
+    displayId: sess.displayId,
+    status: sess.status,
+    mode: sess.mode,
+    autoPaused: sess.autoPaused,
+    width: sess.physRect.w,
+    frameHeight: sess.physRect.h,
+    totalHeight,
+    frameCount: sess.stitcher.frameCount,
+    acceptedSteps: sess.stitcher.acceptedScrollSteps,
+    stickyTop: sess.stitcher.stickyTop,
+    stickyBottom: sess.stitcher.stickyBottom,
+    reachedEnd: Boolean(sess.reachedEnd),
+    reachedMaxHeight: Boolean(sess.stitcher.reachedMaxHeight),
+    fastScrollWarning: Boolean(sess.fastScrollWarning),
+    wheelDelta: sess.wheelDelta,
+    manualTakeoverCount: sess.manualTakeoverCount || 0,
+    holeActive: Boolean(sess.holeActive),
+    tempShortcutsRegistered: registeredScrollTempKeys.size > 0,
+    tallSaveRecommended: totalHeight > 12000,
+    finalized: sess.finalized
+      ? {
+          width: sess.finalized.width,
+          height: sess.finalized.height,
+          filePath: sess.finalized.pngFilePath,
+          byteLength: sess.finalized.pngBuffer ? sess.finalized.pngBuffer.length : 0
+        }
+      : null
+  };
+  if (includePreview && sess.latestPreviewDataUrl) {
+    out.previewDataUrl = sess.latestPreviewDataUrl;
+  }
+  return out;
+}
+
+function sendScrollProgressToRenderer(sess, includePreview = true) {
+  if (!sess || !sess.snipperWin || sess.snipperWin.isDestroyed()) return;
+  try {
+    sess.snipperWin.webContents.send("snipper-scroll-progress", {
+      state: serializeScrollSessionState(sess, includePreview)
+    });
+  } catch {}
+}
+
+async function captureRectFrameBgra(sess) {
+  if (!sess || sess.stopRequested) return null;
+  const slotPath = (sess.slotToggle++ & 1) === 0 ? sess.bmpSlotA : sess.bmpSlotB;
+  const res = await screenDaemon.capturePhysicalRect(sess.physRect, slotPath);
+  if (!res || !res.ok || !res.path) return null;
+
+  if (typeof res.hwWheelSeq === "number") {
+    if (sess.baselineHwWheelSeq === null) {
+      sess.baselineHwWheelSeq = res.hwWheelSeq;
+      sess.lastSeenHwWheelSeq = res.hwWheelSeq;
+    } else if (res.hwWheelSeq > sess.lastSeenHwWheelSeq) {
+      sess.lastSeenHwWheelSeq = res.hwWheelSeq;
+      if (sess.mode === "auto" || !sess.autoPaused) {
+        sess.mode = "manual";
+        sess.autoPaused = true;
+        sess.manualTakeoverCount = (sess.manualTakeoverCount || 0) + 1;
+      }
+    }
+  }
+
+  const pixelBytes = sess.physRect.w * sess.physRect.h * 4;
+  const headerOffset = typeof res.headerOffset === "number" ? res.headerOffset : 64;
+  try {
+    const buf = Buffer.allocUnsafe(pixelBytes);
+    const fd = fs.openSync(res.path, "r");
+    try {
+      const bytesRead = fs.readSync(fd, buf, 0, pixelBytes, headerOffset);
+      if (bytesRead < pixelBytes) return null;
+    } finally {
+      fs.closeSync(fd);
+    }
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+async function runScrollCaptureLoop(sess) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const wheelPx = Math.round(sess.physRect.x + sess.physRect.w * 0.5);
+  const wheelPy = Math.round(sess.physRect.y + Math.min(sess.physRect.h * 0.5, Math.max(24, sess.physRect.h * 0.45)));
+
+  try {
+    while (!sess.stopRequested && !sess.finalizeRequested && scrollCaptureSession === sess) {
+      const ws = await screenDaemon.queryHardwareWheelState();
+      if (ws && ws.ok && typeof ws.hwWheelSeq === "number") {
+        if (sess.baselineHwWheelSeq === null) {
+          sess.baselineHwWheelSeq = ws.hwWheelSeq;
+          sess.lastSeenHwWheelSeq = ws.hwWheelSeq;
+        } else if (ws.hwWheelSeq > sess.lastSeenHwWheelSeq) {
+          sess.lastSeenHwWheelSeq = ws.hwWheelSeq;
+          if (sess.mode === "auto" || !sess.autoPaused) {
+            sess.mode = "manual";
+            sess.autoPaused = true;
+            sess.manualTakeoverCount = (sess.manualTakeoverCount || 0) + 1;
+            sendScrollProgressToRenderer(sess, false);
+          }
+        }
+      }
+
+      if (sess.stopRequested || sess.finalizeRequested) break;
+
+      // Branch A: Active Auto-Scrolling
+      if (sess.mode === "auto" && !sess.autoPaused && !sess.reachedEnd) {
+        const wRes = await screenDaemon.sendWheelAtPhysicalPoint(wheelPx, wheelPy, sess.wheelDelta);
+        if (wRes && typeof wRes.hwWheelSeq === "number" && sess.lastSeenHwWheelSeq !== null && wRes.hwWheelSeq > sess.lastSeenHwWheelSeq) {
+          sess.lastSeenHwWheelSeq = wRes.hwWheelSeq;
+          sess.mode = "manual";
+          sess.autoPaused = true;
+          sess.manualTakeoverCount = (sess.manualTakeoverCount || 0) + 1;
+        }
+
+        await sleep(34);
+        if (sess.stopRequested || sess.finalizeRequested) break;
+
+        const settled = await waitForSettledFrame(() => captureRectFrameBgra(sess), {
+          width: sess.physRect.w,
+          height: sess.physRect.h,
+          pixelFormat: "bgra",
+          pollIntervalMs: 30,
+          maxWaitMs: 215,
+          settleMadThreshold: 1.25
+        });
+        if (!settled.frame || sess.stopRequested || sess.finalizeRequested) continue;
+
+        sess.lastEvaluatedBgra = settled.frame;
+        const pushRes = sess.stitcher.pushFrame(settled.frame, { pixelFormat: "bgra" });
+        sess.fastScrollWarning = Boolean(pushRes.fastScrollWarning);
+        sess.reachedEnd = Boolean(pushRes.reachedEnd);
+
+        if (pushRes.accepted && pushRes.dy > 0) {
+          sess.lastAcceptedBgra = settled.frame;
+          const bodyH = Math.max(60, sess.physRect.h - pushRes.stickyTop - pushRes.stickyBottom);
+          const stepRatio = pushRes.dy / bodyH;
+          // Closed-loop step governor keeping auto-scroll displacement inside 35% ~ 55% of selection body height
+          if (stepRatio < 0.28) sess.wheelDelta = Math.max(-180, Math.round(sess.wheelDelta * 1.30));
+          else if (stepRatio < 0.35) sess.wheelDelta = Math.max(-160, Math.round(sess.wheelDelta * 1.12));
+          else if (stepRatio > 0.60) sess.wheelDelta = Math.min(-22, Math.round(sess.wheelDelta * 0.75));
+          else if (stepRatio > 0.55) sess.wheelDelta = Math.min(-26, Math.round(sess.wheelDelta * 0.88));
+
+          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
+          if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
+        } else if (pushRes.fastScrollWarning && sess.mode === "auto") {
+          sess.wheelDelta = Math.min(-22, Math.round(sess.wheelDelta * 0.65));
+        }
+
+        if (sess.reachedEnd) {
+          sess.status = "reached-end";
+          sess.autoPaused = true;
+        }
+
+        sendScrollProgressToRenderer(sess, pushRes.accepted);
+        await sleep(24);
+        continue;
+      }
+
+      // Branch B: Manual Wheel Follow / Paused Mode
+      await sleep(45);
+      if (sess.stopRequested || sess.finalizeRequested) break;
+
+      const probeBuf = await captureRectFrameBgra(sess);
+      if (!probeBuf || sess.stopRequested || sess.finalizeRequested) continue;
+
+      const refBuf = sess.lastEvaluatedBgra || sess.lastAcceptedBgra;
+      const diffFromEval = refBuf
+        ? computeFrameMad(refBuf, probeBuf, sess.physRect.w, sess.physRect.h, { pixelFormat: "bgra" })
+        : 999;
+
+      if (diffFromEval >= 1.35) {
+        const settled = await waitForSettledFrame(() => captureRectFrameBgra(sess), {
+          width: sess.physRect.w,
+          height: sess.physRect.h,
+          pixelFormat: "bgra",
+          pollIntervalMs: 28,
+          maxWaitMs: 195,
+          settleMadThreshold: 1.25
+        });
+        if (!settled.frame || sess.stopRequested || sess.finalizeRequested) continue;
+
+        sess.lastEvaluatedBgra = settled.frame;
+        const pushRes = sess.stitcher.pushFrame(settled.frame, { pixelFormat: "bgra" });
+        sess.fastScrollWarning = Boolean(pushRes.fastScrollWarning);
+        if (pushRes.accepted) {
+          sess.lastAcceptedBgra = settled.frame;
+          sess.reachedEnd = Boolean(pushRes.reachedEnd);
+          sess.status = sess.reachedEnd ? "reached-end" : "recording";
+          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
+          if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
+          sendScrollProgressToRenderer(sess, true);
+        } else if (pushRes.fastScrollWarning || pushRes.reachedEnd) {
+          if (pushRes.reachedEnd) {
+            sess.reachedEnd = true;
+            sess.status = "reached-end";
+          }
+          sendScrollProgressToRenderer(sess, false);
+        }
+      }
+    }
+  } catch {
+    if (scrollCaptureSession === sess && !sess.finalizeRequested) {
+      await cleanupScrollNativeResources();
+    }
+  }
+}
+
+async function startScrollCaptureSession(payload) {
+  if (scrollCaptureSession) {
+    await abortScrollCaptureInternal();
+  }
+  const physRect = payload?.physRect;
+  if (!physRect || physRect.w < 40 || physRect.h < 40) {
+    return { ok: false, error: "选区尺寸过小" };
+  }
+
+  const dispEntry =
+    residentSnippers.get(payload.displayId) ||
+    Array.from(residentSnippers.values()).find((e) => e.win && !e.win.isDestroyed());
+  if (!dispEntry || !dispEntry.win || dispEntry.win.isDestroyed()) {
+    return { ok: false, error: "截屏层窗口不可用" };
+  }
+
+  fs.mkdirSync(SNAP_DIR, { recursive: true });
+  const sess = {
+    id: `scroll_${Date.now()}`,
+    snipSessionId: payload.sessionId || activeSessionId,
+    displayId: payload.displayId,
+    displayBounds: payload.displayBounds || null,
+    scaleFactor: payload.scaleFactor || 1,
+    rect: payload.rect,
+    physRect: {
+      x: Math.round(physRect.x),
+      y: Math.round(physRect.y),
+      w: Math.round(physRect.w),
+      h: Math.round(physRect.h)
+    },
+    snipperWin: dispEntry.win,
+    bmpSlotA: path.join(SNAP_DIR, "scroll_rect_a.bmp"),
+    bmpSlotB: path.join(SNAP_DIR, "scroll_rect_b.bmp"),
+    slotToggle: 0,
+    stitcher: new ScrollStitcher({
+      width: Math.round(physRect.w),
+      frameHeight: Math.round(physRect.h),
+      pixelFormat: "bgra"
+    }),
+    status: "recording",
+    mode: "auto",
+    autoPaused: false,
+    wheelDelta: -54,
+    baselineHwWheelSeq: null,
+    lastSeenHwWheelSeq: null,
+    manualTakeoverCount: 0,
+    holeActive: false,
+    stopRequested: false,
+    finalizeRequested: false,
+    fastScrollWarning: false,
+    reachedEnd: false,
+    lastAcceptedBgra: null,
+    lastEvaluatedBgra: null,
+    latestPreviewDataUrl: "",
+    finalized: null,
+    loopPromise: null
+  };
+
+  scrollCaptureSession = sess;
+
+  // Park non-target display Snippers on multi-monitor setups so secondary monitors are immediately unfrozen & live during scrolling!
+  const otherParkItems = [];
+  for (const entry of residentSnippers.values()) {
+    if (!entry || entry === dispEntry || !entry.win || entry.win.isDestroyed()) continue;
+    try {
+      entry.win.setIgnoreMouseEvents(true);
+    } catch {}
+    if (entry.lastPhysBounds) {
+      otherParkItems.push({ win: entry.win, physBounds: entry.lastPhysBounds });
+    } else {
+      try {
+        entry.win.hide();
+      } catch {}
+    }
+  }
+  if (otherParkItems.length > 0) {
+    screenDaemon.atomicParkSnippers(otherParkItems);
+  }
+
+  try {
+    // 1. Punch mouse/wheel click-through hole inside Snipper selection rect
+    const holeRes = await screenDaemon.setWindowHoleRegion(dispEntry.win, sess.physRect);
+    sess.holeActive = Boolean(holeRes && holeRes.ok);
+
+    // 2. Flush DWM and capture clean live Frame 0 via GDI SRCCOPY (without CAPTUREBLT)
+    await screenDaemon.dwmFlush();
+    const ws = await screenDaemon.queryHardwareWheelState();
+    if (ws && ws.ok && typeof ws.hwWheelSeq === "number") {
+      sess.baselineHwWheelSeq = ws.hwWheelSeq;
+      sess.lastSeenHwWheelSeq = ws.hwWheelSeq;
+    }
+
+    const frame0 = await captureRectFrameBgra(sess);
+    if (!frame0) {
+      scrollCaptureSession = null;
+      await cleanupScrollNativeResources();
+      return { ok: false, error: "首帧采集失败" };
+    }
+
+    sess.stitcher.pushFrame(frame0, { pixelFormat: "bgra" });
+    sess.lastAcceptedBgra = frame0;
+    sess.lastEvaluatedBgra = frame0;
+    const thumb0 = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
+    if (thumb0) sess.latestPreviewDataUrl = thumb0.dataUrl;
+
+    // 3. Register temporary global Enter (Finish) & Escape (Cancel) shortcuts while focus lives in target window
+    registerScrollTempHotkeys();
+
+    // 4. Launch background auto/manual scroll & frame-settle stitching loop
+    sess.loopPromise = runScrollCaptureLoop(sess);
+    lastScrollSessionSummary = serializeScrollSessionState(sess, false);
+    return { ok: true, state: serializeScrollSessionState(sess, true) };
+  } catch (err) {
+    scrollCaptureSession = null;
+    await cleanupScrollNativeResources();
+    return { ok: false, error: err.message };
+  }
+}
+
+function toggleActiveScrollPause() {
+  const sess = scrollCaptureSession;
+  if (!sess || sess.finalized) return { ok: false };
+  if (sess.autoPaused || sess.mode === "manual" || sess.reachedEnd) {
+    sess.mode = "auto";
+    sess.autoPaused = false;
+    sess.reachedEnd = false;
+    sess.fastScrollWarning = false;
+    sess.status = "recording";
+  } else {
+    sess.autoPaused = true;
+    sess.mode = "manual";
+    sess.status = "paused";
+  }
+  const state = serializeScrollSessionState(sess, false);
+  lastScrollSessionSummary = state;
+  sendScrollProgressToRenderer(sess, false);
+  return { ok: true, state };
+}
+
+async function finalizeActiveScrollCapture() {
+  const sess = scrollCaptureSession;
+  if (!sess) return { ok: false, error: "no-active-scroll-session" };
+  if (sess.finalized) {
+    return { ok: true, state: serializeScrollSessionState(sess, true) };
+  }
+  if (sess.finalizingPromise) {
+    return await sess.finalizingPromise;
+  }
+
+  sess.finalizingPromise = (async () => {
+    sess.finalizeRequested = true;
+    if (sess.loopPromise) {
+      await Promise.race([sess.loopPromise.catch(() => {}), new Promise((r) => setTimeout(r, 420))]);
+    }
+
+    // Capture one final settled check in case user scrolled a few pixels right before pressing Enter
+    try {
+      const tailProbe = await captureRectFrameBgra(sess);
+      if (tailProbe && sess.lastAcceptedBgra) {
+        const tailMad = computeFrameMad(sess.lastAcceptedBgra, tailProbe, sess.physRect.w, sess.physRect.h, {
+          pixelFormat: "bgra"
+        });
+        if (tailMad >= 1.35) {
+          sess.stitcher.pushFrame(tailProbe, { pixelFormat: "bgra" });
+        }
+      }
+    } catch {}
+
+    // Always release global Enter/Escape & restore Snipper window region BEFORE entering delivery stage!
+    await cleanupScrollNativeResources();
+
+    const fin = sess.stitcher.finalize({ encodePng: true, compressionLevel: 3 });
+    fs.mkdirSync(SNAP_DIR, { recursive: true });
+    const pngFilePath = path.join(SNAP_DIR, `hcut_long_${Date.now()}.png`);
+    fs.writeFileSync(pngFilePath, fin.pngBuffer);
+
+    const finalThumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
+    if (finalThumb) sess.latestPreviewDataUrl = finalThumb.dataUrl;
+
+    sess.finalized = {
+      ...fin,
+      pngFilePath
+    };
+    sess.status = "ready";
+    const stateWithPreview = serializeScrollSessionState(sess, true);
+    lastScrollSessionSummary = serializeScrollSessionState(sess, false);
+
+    if (sess.snipperWin && !sess.snipperWin.isDestroyed()) {
+      try {
+        app.focus({ steal: true });
+        sess.snipperWin.focus();
+        sess.snipperWin.webContents.send("snipper-scroll-finalized", { state: stateWithPreview });
+      } catch {}
+    }
+
+    return { ok: true, state: stateWithPreview };
+  })();
+
+  try {
+    return await sess.finalizingPromise;
+  } finally {
+    sess.finalizingPromise = null;
+  }
+}
+
+async function cancelActiveScrollCapture() {
+  await abortScrollCaptureInternal();
+  if (snipperSessionStack.length > 0) {
+    const targetLayer = snipperSessionStack.length;
+    await popNestedSnipSession({ toastMsg: `已取消长截图 · 已返回第 ${targetLayer} 层`, resumeFromPark: true });
+    return { ok: true, poppedToLayer: targetLayer };
+  }
+  hideSnipperSession();
+  if (restoreStudioOnCancel) {
+    restoreStudioOnCancel = false;
+    setTimeout(() => showStudioWindow(), 35);
+  }
+  return { ok: true };
+}
+
+async function deliverActiveScrollCapture(action = "copy") {
+  const sess = scrollCaptureSession;
+  if (!sess) return { ok: false, error: "no-active-scroll-session" };
+  if (!sess.finalized) {
+    await finalizeActiveScrollCapture();
+  }
+  await cleanupScrollNativeResources();
+
+  const fin = sess.finalized;
+  if (!fin || !fin.pngBuffer) {
+    scrollCaptureSession = null;
+    hideSnipperSession();
+    return { ok: false, error: "finalize-failed" };
+  }
+
+  const sf = sess.scaleFactor || 1;
+  const dipFullW = Math.max(24, Math.round(fin.width / sf));
+  const dipFullH = Math.max(24, Math.round(fin.height / sf));
+  const screenX = (sess.displayBounds?.x || 0) + Math.round(sess.rect.x);
+  const screenY = (sess.displayBounds?.y || 0) + Math.round(sess.rect.y);
+  const fileUrl = `${pathToFileURL(fin.pngFilePath).href}?t=${Date.now()}`;
+  const inlineDataUrl =
+    fin.height <= 8192 && fin.pngBuffer.length <= 6 * 1024 * 1024
+      ? `data:image/png;base64,${fin.pngBuffer.toString("base64")}`
+      : null;
+
+  recordSnipHistory({
+    displayId: sess.displayId,
+    displayBounds: sess.displayBounds,
+    scaleFactor: sf,
+    rect: { x: sess.rect.x, y: sess.rect.y, w: dipFullW, h: dipFullH },
+    physRect: null,
+    screenX,
+    screenY,
+    dataUrl: inlineDataUrl || fileUrl,
+    imageFilePath: fin.pngFilePath,
+    isLongImage: true
+  });
+
+  const hasParentLayer = snipperSessionStack.length > 0;
+  const parentLayer = snipperSessionStack.length;
+  scrollCaptureSession = null;
+
+  if (action === "copy") {
+    const copied = await writeClipboardPngBuffer(fin.pngBuffer);
+    if (hasParentLayer) {
+      await popNestedSnipSession({
+        toastMsg: `已复制长截图 (${fin.width}×${fin.height}) · 已返回第 ${parentLayer} 层`,
+        resumeFromPark: true
+      });
+      return { ok: copied, width: fin.width, height: fin.height, poppedToLayer: parentLayer };
+    }
+    restoreStudioOnCancel = false;
+    hideSnipperSession();
+    return { ok: copied, width: fin.width, height: fin.height };
+  }
+
+  if (action === "save") {
+    if (hasParentLayer) {
+      if (!config.general?.quickSaveWithoutDialog) suspendSnippersForExternalUi();
+      const saveRes = await savePngBuffer(fin.pngBuffer, "Hcut_Long");
+      await popNestedSnipSession({
+        toastMsg: saveRes?.ok ? `已保存长截图 · 已返回第 ${parentLayer} 层` : `已返回第 ${parentLayer} 层`,
+        resumeFromPark: true
+      });
+      return { ...saveRes, width: fin.width, height: fin.height, poppedToLayer: parentLayer };
+    }
+    restoreStudioOnCancel = false;
+    hideSnipperSession();
+    const saveRes = await savePngBuffer(fin.pngBuffer, "Hcut_Long");
+    return { ...saveRes, width: fin.width, height: fin.height };
+  }
+
+  if (action === "pin") {
+    if (!hasParentLayer) {
+      restoreStudioOnCancel = false;
+      hideSnipperSession();
+    }
+    createPinWindow({
+      kind: "image",
+      imageDataUrl: inlineDataUrl,
+      imageSrc: fileUrl,
+      imageFilePath: fin.pngFilePath,
+      x: screenX,
+      y: screenY,
+      width: dipFullW,
+      height: dipFullH,
+      fullImageWidth: dipFullW,
+      fullImageHeight: dipFullH,
+      naturalWidth: fin.width,
+      naturalHeight: fin.height,
+      scaleFactor: sf,
+      isLongImage: true,
+      isScrollableLongPin: true,
+      exactOrigin: false,
+      autoOcr: false
+    });
+    if (hasParentLayer) {
+      await popNestedSnipSession({ toastMsg: `已贴出长截图 · 已返回第 ${parentLayer} 层`, resumeFromPark: true });
+      return { ok: true, width: fin.width, height: fin.height, poppedToLayer: parentLayer };
+    }
+    return { ok: true, width: fin.width, height: fin.height };
+  }
+
+  if (action === "ocr") {
+    if (hasParentLayer) {
+      suspendSnippersForExternalUi();
+      await popNestedSnipSession({ toastMsg: "", keepParked: true });
+      snipperSuspendedForStudio = true;
+    } else {
+      restoreStudioOnCancel = false;
+      hideSnipperSession();
+    }
+    sendStudioPayload({
+      mode: "image-ocr",
+      imageDataUrl: inlineDataUrl,
+      imageFilePath: fin.pngFilePath
+    });
+    return { ok: true, width: fin.width, height: fin.height };
+  }
+
+  restoreStudioOnCancel = false;
+  hideSnipperSession();
+  return { ok: true };
 }
 
 /* =========================================================================
@@ -1480,8 +2147,29 @@ function setPinExactBounds(rec, x, y, totalW, totalH) {
 
 function createPinWindow(payload) {
   const id = `pin_${nextPinId++}`;
-  const imgW = Math.max(12, Math.round(payload.width || 280));
-  const imgH = Math.max(12, Math.round(payload.height || 180));
+  const rawImgW = Math.max(12, Math.round(payload.width || 280));
+  const rawImgH = Math.max(12, Math.round(payload.height || 180));
+
+  let disp = null;
+  try {
+    disp = electron.screen.getDisplayNearestPoint({
+      x: Math.round((payload.x ?? 200) + rawImgW / 2),
+      y: Math.round((payload.y ?? 200) + Math.min(rawImgH, 400) / 2)
+    });
+  } catch {
+    disp = electron.screen.getPrimaryDisplay();
+  }
+  const wa = disp?.workArea || { x: 0, y: 0, width: 1920, height: 1040 };
+  const maxLongViewportH = Math.max(340, Math.round(wa.height * 0.80));
+  const shouldUseScrollViewport =
+    (payload.kind || "image") === "image" &&
+    (Boolean(payload.isLongImage) || Boolean(payload.isScrollableLongPin) || (rawImgH > maxLongViewportH * 1.15 && rawImgH / Math.max(1, rawImgW) >= 1.4));
+
+  const imgW = shouldUseScrollViewport ? Math.min(rawImgW, Math.round(wa.width * 0.85)) : rawImgW;
+  const scaledFullH = shouldUseScrollViewport ? Math.round(rawImgH * (imgW / Math.max(1, rawImgW))) : rawImgH;
+  const imgH = shouldUseScrollViewport ? Math.min(scaledFullH, maxLongViewportH) : rawImgH;
+  const isScrollableLongPin = shouldUseScrollViewport && scaledFullH > imgH + 4;
+
   const totalW = imgW + PIN_PAD * 2;
   const totalH = imgH + PIN_PAD * 2;
 
@@ -1490,7 +2178,7 @@ function createPinWindow(payload) {
 
   let exactPhysWinBounds = null;
   let physPad = null;
-  if (payload.exactOrigin && payload.physRect && payload.physRect.w > 0 && payload.physRect.h > 0) {
+  if (!isScrollableLongPin && payload.exactOrigin && payload.physRect && payload.physRect.w > 0 && payload.physRect.h > 0) {
     const sf = payload.scaleFactor || 1;
     physPad = Math.round(PIN_PAD * sf);
     exactPhysWinBounds = {
@@ -1501,11 +2189,9 @@ function createPinWindow(payload) {
     };
   }
 
-  // Clamp initial position safely inside nearest display bounds if spawned from clipboard (not exact snip origin)
-  if (!payload.exactOrigin) {
+  // Clamp initial position safely inside nearest display bounds if spawned from clipboard or scrollable long pin
+  if (!payload.exactOrigin || isScrollableLongPin) {
     try {
-      const disp = electron.screen.getDisplayNearestPoint({ x: x + totalW / 2, y: y + totalH / 2 });
-      const wa = disp.workArea;
       x = Math.max(wa.x, Math.min(wa.x + wa.width - totalW, x));
       y = Math.max(wa.y, Math.min(wa.y + wa.height - totalH, y));
     } catch {}
@@ -1548,7 +2234,18 @@ function createPinWindow(payload) {
     exactPhysWinBounds,
     hasZoomedOrRotated: false,
     dragState: null,
-    payload: { ...payload, id, width: imgW, height: imgH, pad: PIN_PAD, physPad },
+    payload: {
+      ...payload,
+      id,
+      width: imgW,
+      height: imgH,
+      fullImageWidth: payload.fullImageWidth || imgW,
+      fullImageHeight: isScrollableLongPin ? scaledFullH : (payload.fullImageHeight || imgH),
+      isScrollableLongPin,
+      exactOrigin: isScrollableLongPin ? false : Boolean(payload.exactOrigin),
+      pad: PIN_PAD,
+      physPad
+    },
     hiddenByToggle: false
   };
   pinWindows.set(id, record);
@@ -1581,8 +2278,17 @@ function createPinWindow(payload) {
   return record;
 }
 
-async function getImageDimensionsFromDataUrl(dataUrl) {
+async function getImageDimensionsFromDataUrl(dataUrl, imageFilePath = null) {
   try {
+    if (imageFilePath && fs.existsSync(imageFilePath)) {
+      const dim = readPngDimensions(fs.readFileSync(imageFilePath));
+      if (dim && dim.width > 0 && dim.height > 0) return { width: dim.width, height: dim.height };
+    }
+    const m = /^data:image\/png;base64,(.+)$/i.exec(dataUrl || "");
+    if (m) {
+      const dim = readPngDimensions(Buffer.from(m[1], "base64"));
+      if (dim && dim.width > 0 && dim.height > 0) return { width: dim.width, height: dim.height };
+    }
     const img = electron.nativeImage.createFromDataURL(dataUrl);
     const sz = img.getSize();
     if (sz && sz.width > 0 && sz.height > 0) return sz;
@@ -1969,15 +2675,26 @@ const DRAG_SEARCH_PNG = path.join(SNAP_DIR, "hcut_drag_search.png");
 let cachedDragSourceUrl = "";
 let cachedDragThumb = null;
 
-function ensureDragSearchPngSync(imageDataUrl) {
+function ensureDragSearchPngSync(input) {
   try {
-    if (imageDataUrl && imageDataUrl === cachedDragSourceUrl && fs.existsSync(DRAG_SEARCH_PNG) && cachedDragThumb) {
+    const imageDataUrl = typeof input === "string" ? input : input?.imageDataUrl || "";
+    const imageFilePath = typeof input === "object" && input ? input.imageFilePath || "" : "";
+    const cacheKey = imageFilePath || imageDataUrl;
+
+    if (cacheKey && cacheKey === cachedDragSourceUrl && fs.existsSync(DRAG_SEARCH_PNG) && cachedDragThumb) {
       return { filePath: DRAG_SEARCH_PNG, icon: cachedDragThumb };
     }
-    const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(imageDataUrl || "");
-    if (!m) return null;
+
+    let buf = null;
+    if (imageFilePath && fs.existsSync(imageFilePath)) {
+      buf = fs.readFileSync(imageFilePath);
+    } else {
+      const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(imageDataUrl || "");
+      if (!m) return null;
+      buf = Buffer.from(m[1], "base64");
+    }
+
     fs.mkdirSync(SNAP_DIR, { recursive: true });
-    const buf = Buffer.from(m[1], "base64");
     fs.writeFileSync(DRAG_SEARCH_PNG, buf);
 
     let img = electron.nativeImage.createFromBuffer(buf);
@@ -1988,7 +2705,7 @@ function ensureDragSearchPngSync(imageDataUrl) {
     } else {
       img = electron.nativeImage.createFromPath(ICON_PNG);
     }
-    cachedDragSourceUrl = imageDataUrl;
+    cachedDragSourceUrl = cacheKey;
     cachedDragThumb = img;
     return { filePath: DRAG_SEARCH_PNG, icon: img };
   } catch {
@@ -2095,7 +2812,11 @@ function setupIpcHandlers() {
     } catch {}
   });
 
-  ipcMain.on("snipper-cancel", (_e, opts) => {
+  ipcMain.on("snipper-cancel", async (_e, opts) => {
+    if (scrollCaptureSession) {
+      await cancelActiveScrollCapture();
+      return;
+    }
     const forceCloseAll = Boolean(opts && opts.forceCloseAll);
     if (!forceCloseAll && snipperSessionStack.length > 0) {
       const targetLayer = snipperSessionStack.length;
@@ -2244,6 +2965,13 @@ function setupIpcHandlers() {
     return { ok: true };
   });
 
+  // Long Screenshot (Scrolling Capture) IPC
+  ipcMain.handle("snipper-scroll-start", async (_e, payload) => await startScrollCaptureSession(payload));
+  ipcMain.handle("snipper-scroll-toggle-pause", () => toggleActiveScrollPause());
+  ipcMain.handle("snipper-scroll-finalize", async () => await finalizeActiveScrollCapture());
+  ipcMain.handle("snipper-scroll-deliver", async (_e, { action }) => await deliverActiveScrollCapture(action || "copy"));
+  ipcMain.handle("snipper-scroll-cancel", async () => await cancelActiveScrollCapture());
+
   // Pin (Paster) IPC — Zero-Distortion Win32 SWP_NOSIZE Dragging (NEVER calls Electron getBounds/setBounds!)
   ipcMain.on("pin-drag-start", (event) => {
     const rec = getPinRecordByWebContents(event.sender);
@@ -2288,8 +3016,8 @@ function setupIpcHandlers() {
     screenDaemon.nudgeWindowPhysical(rec.win, Number(dx) || 0, Number(dy) || 0);
   });
 
-  ipcMain.on("pin-start-drag-file", (event, { imageDataUrl }) => {
-    const prep = ensureDragSearchPngSync(imageDataUrl);
+  ipcMain.on("pin-start-drag-file", (event, payload) => {
+    const prep = ensureDragSearchPngSync(payload);
     if (!prep || !prep.filePath || !prep.icon) return;
     try {
       event.sender.startDrag({ file: prep.filePath, icon: prep.icon });
@@ -2391,16 +3119,29 @@ function setupIpcHandlers() {
     if (win && !win.isDestroyed()) win.close();
   });
 
-  ipcMain.handle("pin-copy-image", async (_e, dataUrl) => ({ ok: await writeClipboardDataUrlPng(dataUrl) }));
+  ipcMain.handle("pin-copy-image", async (_e, input) => {
+    if (input && typeof input === "object" && input.imageFilePath && fs.existsSync(input.imageFilePath)) {
+      return { ok: await writeClipboardPngBuffer(fs.readFileSync(input.imageFilePath)) };
+    }
+    const dataUrl = typeof input === "string" ? input : input?.imageDataUrl;
+    return { ok: await writeClipboardDataUrlPng(dataUrl) };
+  });
   ipcMain.handle("pin-copy-text", async (_e, text) => ({ ok: await writeClipboardText(text) }));
-  ipcMain.handle("pin-save-image", async (_e, dataUrl) => await savePngDataUrl(dataUrl, "Pin"));
-  ipcMain.handle("pin-run-ocr", async (_e, imageDataUrl) => await runHeadlessOcr(imageDataUrl));
+  ipcMain.handle("pin-save-image", async (_e, input) => {
+    if (input && typeof input === "object" && input.imageFilePath && fs.existsSync(input.imageFilePath)) {
+      return await savePngBuffer(fs.readFileSync(input.imageFilePath), "Pin");
+    }
+    const dataUrl = typeof input === "string" ? input : input?.imageDataUrl;
+    return await savePngDataUrl(dataUrl, "Pin");
+  });
+  ipcMain.handle("pin-run-ocr", async (_e, input) => await runHeadlessOcr(input));
 
-  ipcMain.on("pin-open-in-studio", (_e, { imageDataUrl, textContent, query, forceType }) => {
-    if (imageDataUrl) {
+  ipcMain.on("pin-open-in-studio", (_e, { imageDataUrl, imageFilePath, textContent, query, forceType }) => {
+    if (imageDataUrl || imageFilePath) {
       sendStudioPayload({
         mode: "image-ocr",
-        imageDataUrl,
+        imageDataUrl: imageDataUrl || null,
+        imageFilePath: imageFilePath || null,
         initialQuery: query || ""
       });
     } else {
@@ -2410,7 +3151,7 @@ function setupIpcHandlers() {
         autoSearch: Boolean(query || textContent)
       });
     }
-    const q = query || (!imageDataUrl ? textContent : "");
+    const q = query || (!(imageDataUrl || imageFilePath) ? textContent : "");
     if (q) {
       openSearchInStudio({ query: q, forceType: forceType || null, newTab: false });
     }
@@ -2446,12 +3187,12 @@ function setupIpcHandlers() {
   ipcMain.handle("clipboard-write-text", async (_e, text) => ({ ok: await writeClipboardText(text) }));
   ipcMain.handle("clipboard-write-image", async (_e, dataUrl) => ({ ok: await writeClipboardDataUrlPng(dataUrl) }));
 
-  ipcMain.on("studio-prepare-drag-file", (_e, imageDataUrl) => {
-    ensureDragSearchPngSync(imageDataUrl);
+  ipcMain.on("studio-prepare-drag-file", (_e, input) => {
+    ensureDragSearchPngSync(input);
   });
 
-  ipcMain.on("studio-start-image-drag", (event, { imageDataUrl }) => {
-    const prep = ensureDragSearchPngSync(imageDataUrl);
+  ipcMain.on("studio-start-image-drag", (event, payload) => {
+    const prep = ensureDragSearchPngSync(payload);
     if (!prep || !prep.filePath || !prep.icon) return;
     try {
       event.sender.startDrag({
@@ -2461,9 +3202,13 @@ function setupIpcHandlers() {
     } catch {}
   });
 
-  ipcMain.on("studio-visual-search", async (_e, { imageDataUrl, visualEngine }) => {
-    await writeClipboardDataUrlPng(imageDataUrl);
-    const prep = ensureDragSearchPngSync(imageDataUrl);
+  ipcMain.on("studio-visual-search", async (_e, { imageDataUrl, imageFilePath, visualEngine }) => {
+    if (imageFilePath && fs.existsSync(imageFilePath)) {
+      await writeClipboardPngBuffer(fs.readFileSync(imageFilePath));
+    } else if (imageDataUrl) {
+      await writeClipboardDataUrlPng(imageDataUrl);
+    }
+    const prep = ensureDragSearchPngSync({ imageDataUrl, imageFilePath });
     launchVisualSearchWithAutoUpload({
       filePath: prep ? prep.filePath : null,
       visualEngine: visualEngine || "google_lens"
@@ -2507,20 +3252,28 @@ function setupIpcHandlers() {
     });
   });
 
-  ipcMain.on("studio-pin-current-image", (_e, { imageDataUrl }) => {
-    if (!imageDataUrl) return;
-    getImageDimensionsFromDataUrl(imageDataUrl).then((sz) => {
+  ipcMain.on("studio-pin-current-image", (_e, { imageDataUrl, imageFilePath }) => {
+    if (!imageDataUrl && !imageFilePath) return;
+    getImageDimensionsFromDataUrl(imageDataUrl, imageFilePath).then((sz) => {
       const disp = electron.screen.getPrimaryDisplay();
-      const w = Math.min(520, Math.max(180, Math.round(sz.width / (disp.scaleFactor || 1))));
+      const sf = disp.scaleFactor || 1;
+      const w = Math.min(560, Math.max(180, Math.round(sz.width / sf)));
       const h = Math.round(w * (sz.height / Math.max(1, sz.width)));
+      const fileSrc = imageFilePath && fs.existsSync(imageFilePath)
+        ? `${pathToFileURL(imageFilePath).href}?t=${Date.now()}`
+        : null;
       createPinWindow({
         kind: "image",
-        imageDataUrl,
+        imageDataUrl: imageDataUrl || null,
+        imageSrc: fileSrc || imageDataUrl,
+        imageFilePath: imageFilePath || null,
+        naturalWidth: sz.width,
+        naturalHeight: sz.height,
         x: disp.bounds.x + 120,
         y: disp.bounds.y + 120,
         width: w,
         height: h,
-        autoOcr: true
+        autoOcr: sz.height <= 2400
       });
     });
   });
@@ -2644,14 +3397,67 @@ function startTestControlServer(port) {
           res.end(
             JSON.stringify({
               ok: true,
+              version: app.getVersion(),
               pid: process.pid,
               ocrStatus,
               hotkeyStatus,
               residentSnipperCount: residentSnippers.size,
               pinCount: pinWindows.size,
+              scrollActive: Boolean(scrollCaptureSession),
               general: config.general,
               resolvedTheme: getResolvedTheme(),
               tabs: serializeTabs()
+            })
+          );
+          return;
+        }
+        if (req.url === "/scroll-state") {
+          let actionResult = null;
+          if (parsed.cmd === "start") {
+            if (!snipperActive) {
+              await startSnipSession("normal");
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            const firstEntry = Array.from(residentSnippers.values()).find((e) => e.win && !e.win.isDestroyed());
+            if (firstEntry) {
+              const rectArg = parsed.rect ? JSON.stringify(parsed.rect) : "null";
+              await firstEntry.win.webContents.executeJavaScript(`(async () => {
+                const r = ${rectArg};
+                if (r) {
+                  sel = snapRectToPhys(clampRectToScreen(r));
+                  phase = "locked";
+                  renderUi(true);
+                } else if (!sel) {
+                  sel = snapRectToPhys({ x: 120, y: 120, w: Math.min(520, viewCssW - 260), h: Math.min(420, viewCssH - 220) });
+                  phase = "locked";
+                  renderUi(true);
+                }
+                await startLongScreenshotMode();
+                return true;
+              })()`);
+            }
+          } else if (parsed.cmd === "toggle-pause") {
+            actionResult = toggleActiveScrollPause();
+          } else if (parsed.cmd === "finalize") {
+            actionResult = await finalizeActiveScrollCapture();
+          } else if (parsed.cmd === "deliver") {
+            actionResult = await deliverActiveScrollCapture(parsed.action || "copy");
+          } else if (parsed.cmd === "cancel") {
+            actionResult = await cancelActiveScrollCapture();
+          }
+
+          res.end(
+            JSON.stringify({
+              ok: true,
+              version: app.getVersion(),
+              active: Boolean(scrollCaptureSession),
+              snipperActive,
+              tempShortcutsRegistered: Array.from(registeredScrollTempKeys),
+              state: scrollCaptureSession
+                ? serializeScrollSessionState(scrollCaptureSession, Boolean(parsed.includePreview))
+                : null,
+              lastSession: lastScrollSessionSummary,
+              actionResult
             })
           );
           return;
@@ -3607,6 +4413,7 @@ app.on("window-all-closed", () => {});
 
 app.on("before-quit", () => {
   isQuitting = true;
+  abortScrollCaptureSyncCleanup();
   if (mToolboxTrayTimer) {
     clearInterval(mToolboxTrayTimer);
     mToolboxTrayTimer = null;
@@ -3621,6 +4428,14 @@ app.on("before-quit", () => {
       } catch {}
     }
   }
+  screenDaemon.stop();
+});
+
+app.on("will-quit", () => {
+  abortScrollCaptureSyncCleanup();
+  try {
+    globalShortcut.unregisterAll();
+  } catch {}
   screenDaemon.stop();
 });
 

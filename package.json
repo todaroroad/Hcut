@@ -1,7 +1,7 @@
 {
   "name": "hcut",
   "productName": "Hcut",
-  "version": "1.1.5",
+  "version": "1.2.0",
   "description": "Hcut — Apple-Style Zero-Flicker Screenshot, Pinning & Offline PP-OCRv6 Search Workbench",
   "author": "todaroroad",
   "license": "MIT",
@@ -12,6 +12,7 @@
   },
   "scripts": {
     "compile:native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compile-native.ps1",
+    "test": "node scripts/test-scroll-stitcher.cjs",
     "start": "electron .",
     "dist:x64": "npm run compile:native && electron-builder --win nsis portable --x64 --publish never",
     "dist:arm64": "npm run compile:native && electron-builder --win nsis portable --arm64 --publish never",

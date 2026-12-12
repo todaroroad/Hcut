@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -7,14 +7,15 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using Accessibility;
 
 [assembly: AssemblyTitle("Hcut Native Helper")]
 [assembly: AssemblyDescription("Hcut Native Screen Capture & Window Engine")]
 [assembly: AssemblyProduct("Hcut")]
 [assembly: AssemblyCompany("Hcut")]
-[assembly: AssemblyVersion("1.1.5.0")]
-[assembly: AssemblyFileVersion("1.1.5.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 class NativeScreen {
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -51,9 +52,25 @@ class NativeScreen {
     [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT Point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
     [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassExW(ref WNDCLASSEX lpwcx);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateWindowExW(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProcW(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG lpMsg);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+    [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, byte[] pData, ref uint pcbSize, uint cbSizeHeader);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string lpModuleName);
 
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
     [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
@@ -62,6 +79,8 @@ class NativeScreen {
     [DllImport("gdi32.dll")] static extern bool GdiFlush();
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+    [DllImport("gdi32.dll")] static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
@@ -83,6 +102,89 @@ class NativeScreen {
 
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+
+    delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MOUSEINPUT {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct KEYBDINPUT {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct HARDWAREINPUT {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct INPUTUNION {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct INPUT {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASSEX {
+        public uint cbSize;
+        public uint style;
+        public WndProcDelegate lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public string lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSG {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RAWINPUTDEVICE {
+        public ushort usUsagePage;
+        public ushort usUsage;
+        public uint dwFlags;
+        public IntPtr hwndTarget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RAWINPUTHEADER {
+        public uint dwType;
+        public uint dwSize;
+        public IntPtr hDevice;
+        public IntPtr wParam;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct BITMAPINFOHEADER {
@@ -150,10 +252,16 @@ class NativeScreen {
     }
 
     static readonly Dictionary<int, MonitorCaptureSlot> s_slots = new Dictionary<int, MonitorCaptureSlot>();
+    static readonly Dictionary<string, MonitorCaptureSlot> s_rectSlots = new Dictionary<string, MonitorCaptureSlot>(StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<long> s_holeHwnds = new HashSet<long>();
     static List<CachedHwnd> s_lastTopHwnds = new List<CachedHwnd>();
     static List<CachedHwnd> s_lastHwnds = new List<CachedHwnd>();
     static readonly HashSet<long> s_slowAccHwnds = new HashSet<long>();
     static Guid IID_IAccessible = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+    static long s_hwWheelSeq = 0;
+    static long s_lastHwWheelDelta = 0;
+    static long s_lastHwWheelTicks = 0;
+    static WndProcDelegate s_rawWndProcKeepAlive = null;
 
     static bool IsBrowserOrWebSurfaceClass(string cls) {
         if (string.IsNullOrEmpty(cls)) return false;
@@ -783,6 +891,10 @@ class NativeScreen {
 
                 int ex = GetWindowLong(h, GWL_EXSTYLE);
                 SetWindowLong(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+                if (s_holeHwnds.Contains(h.ToInt64())) {
+                    try { SetWindowRgn(h, IntPtr.Zero, false); } catch {}
+                    s_holeHwnds.Remove(h.ToInt64());
+                }
 
                 RECT cur;
                 bool sameSize = GetWindowRect(h, out cur) && (cur.Right - cur.Left == w) && (cur.Bottom - cur.Top == hh);
@@ -951,6 +1063,329 @@ class NativeScreen {
         }
     }
 
+    const int RGN_DIFF = 4;
+    const uint INPUT_MOUSE = 0;
+    const uint MOUSEEVENTF_WHEEL = 0x0800;
+    const uint WM_MOUSEWHEEL = 0x020A;
+    const uint WM_INPUT = 0x00FF;
+    const uint RID_INPUT = 0x10000003;
+    const uint RIDEV_INPUTSINK = 0x00000100;
+    const uint GA_ROOT = 2;
+
+    static void StartRawWheelWatcher() {
+        try {
+            var th = new Thread(() => {
+                try {
+                    byte[] rawBuf = new byte[128];
+                    uint hdrSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+                    s_rawWndProcKeepAlive = (IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) => {
+                        if (msg == WM_INPUT) {
+                            try {
+                                uint sz = (uint)rawBuf.Length;
+                                uint copied = GetRawInputData(lParam, RID_INPUT, rawBuf, ref sz, hdrSize);
+                                if (copied >= hdrSize + 8 && copied != unchecked((uint)-1)) {
+                                    uint dwType = BitConverter.ToUInt32(rawBuf, 0);
+                                    long hDevice = IntPtr.Size == 8 ? BitConverter.ToInt64(rawBuf, 8) : BitConverter.ToInt32(rawBuf, 8);
+                                    // Hardware wheel events have non-null hDevice; synthetic SendInput events have hDevice == 0!
+                                    if (dwType == 0 && hDevice != 0) {
+                                        ushort btnFlags = BitConverter.ToUInt16(rawBuf, (int)hdrSize + 4);
+                                        if ((btnFlags & 0x0400) != 0 || (btnFlags & 0x0800) != 0) {
+                                            short wheelDelta = BitConverter.ToInt16(rawBuf, (int)hdrSize + 6);
+                                            Interlocked.Increment(ref s_hwWheelSeq);
+                                            Interlocked.Exchange(ref s_lastHwWheelDelta, wheelDelta);
+                                            Interlocked.Exchange(ref s_lastHwWheelTicks, DateTime.UtcNow.Ticks);
+                                        }
+                                    }
+                                }
+                            } catch {}
+                        }
+                        return DefWindowProcW(hWnd, msg, wParam, lParam);
+                    };
+
+                    IntPtr hInst = GetModuleHandleW(null);
+                    string clsName = "HcutRawWheelSink_" + System.Diagnostics.Process.GetCurrentProcess().Id;
+                    var wc = new WNDCLASSEX {
+                        cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEX)),
+                        lpfnWndProc = s_rawWndProcKeepAlive,
+                        hInstance = hInst,
+                        lpszClassName = clsName
+                    };
+                    RegisterClassExW(ref wc);
+                    IntPtr hwndMsg = CreateWindowExW(0, clsName, "", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, hInst, IntPtr.Zero);
+                    if (hwndMsg == IntPtr.Zero) return;
+
+                    var rid = new RAWINPUTDEVICE[] {
+                        new RAWINPUTDEVICE {
+                            usUsagePage = 0x01,
+                            usUsage = 0x02,
+                            dwFlags = RIDEV_INPUTSINK,
+                            hwndTarget = hwndMsg
+                        }
+                    };
+                    if (!RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)))) return;
+
+                    MSG m;
+                    while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) {
+                        TranslateMessage(ref m);
+                        DispatchMessageW(ref m);
+                    }
+                } catch {}
+            });
+            th.IsBackground = true;
+            th.Name = "HcutRawWheelWatcher";
+            th.Start();
+        } catch {}
+    }
+
+    static MonitorCaptureSlot EnsureRectSlot(string outPath, int w, int h, IntPtr hdcScreen) {
+        string fullPath = Path.GetFullPath(outPath);
+        MonitorCaptureSlot slot;
+        if (s_rectSlots.TryGetValue(fullPath, out slot)) {
+            if (slot.W == w && slot.H == h && slot.HdcMem != IntPtr.Zero && slot.HDib != IntPtr.Zero && File.Exists(slot.FilePath)) {
+                return slot;
+            }
+            slot.Dispose();
+            s_rectSlots.Remove(fullPath);
+        }
+
+        if (s_rectSlots.Count >= 6) {
+            foreach (var kv in s_rectSlots) kv.Value.Dispose();
+            s_rectSlots.Clear();
+        }
+
+        string dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        int pixelBytes = w * h * 4;
+        int totalBytes = (int)BMP_HEADER_OFFSET + pixelBytes;
+        var ns = new MonitorCaptureSlot { Index = -1, W = w, H = h, TotalBytes = totalBytes, FilePath = fullPath };
+        try {
+            ns.HFile = CreateFileW(fullPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, IntPtr.Zero);
+            if (ns.HFile == new IntPtr(-1) || ns.HFile == IntPtr.Zero) { ns.Dispose(); return null; }
+
+            ns.HMap = CreateFileMappingW(ns.HFile, IntPtr.Zero, PAGE_READWRITE, 0, (uint)totalBytes, null);
+            if (ns.HMap == IntPtr.Zero) { ns.Dispose(); return null; }
+
+            ns.PView = MapViewOfFile(ns.HMap, FILE_MAP_ALL_ACCESS, 0, 0, (UIntPtr)totalBytes);
+            if (ns.PView == IntPtr.Zero) { ns.Dispose(); return null; }
+
+            WriteBmpHeader64(ns.PView, w, h, pixelBytes, totalBytes);
+
+            ns.HdcMem = CreateCompatibleDC(hdcScreen);
+            var bmi = new BITMAPINFOHEADER {
+                biSize = 40,
+                biWidth = w,
+                biHeight = -h,
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0,
+                biSizeImage = (uint)pixelBytes
+            };
+
+            IntPtr bits;
+            ns.HDib = CreateDIBSection(hdcScreen, ref bmi, 0, out bits, ns.HMap, BMP_HEADER_OFFSET);
+            if (ns.HDib != IntPtr.Zero && bits != IntPtr.Zero) {
+                ns.DirectMappedSection = true;
+                ns.PpvBits = bits;
+            } else {
+                ns.HDib = CreateDIBSection(hdcScreen, ref bmi, 0, out bits, IntPtr.Zero, 0);
+                if (ns.HDib == IntPtr.Zero || bits == IntPtr.Zero) { ns.Dispose(); return null; }
+                ns.DirectMappedSection = false;
+                ns.PpvBits = bits;
+            }
+
+            ns.HOld = SelectObject(ns.HdcMem, ns.HDib);
+            s_rectSlots[fullPath] = ns;
+            return ns;
+        } catch {
+            ns.Dispose();
+            return null;
+        }
+    }
+
+    // Ultra-low-latency (< 3ms) physical rectangle BitBlt using SRCCOPY ONLY (NO CAPTUREBLT!)
+    // so Windows 11 DirectComposition layered/transparent overlays are naturally omitted without hiding windows.
+    static string CapturePhysicalRectJson(int x, int y, int w, int h, string outPath) {
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || string.IsNullOrEmpty(outPath)) {
+            return "{\"ok\":false,\"error\":\"invalid rect or outPath\"}";
+        }
+        long t0 = DateTime.UtcNow.Ticks;
+        IntPtr hdcScreen = GetDC(IntPtr.Zero);
+        if (hdcScreen == IntPtr.Zero) return "{\"ok\":false,\"error\":\"GetDC failed\"}";
+        try {
+            var slot = EnsureRectSlot(outPath, w, h, hdcScreen);
+            if (slot == null) return "{\"ok\":false,\"error\":\"EnsureRectSlot failed\"}";
+
+            if (!BitBlt(slot.HdcMem, 0, 0, w, h, hdcScreen, x, y, SRCCOPY)) {
+                return "{\"ok\":false,\"error\":\"BitBlt failed\"}";
+            }
+            GdiFlush();
+            int pixelBytes = w * h * 4;
+            if (!slot.DirectMappedSection) {
+                CopyMemory(new IntPtr(slot.PView.ToInt64() + BMP_HEADER_OFFSET), slot.PpvBits, (UIntPtr)pixelBytes);
+            }
+            double elapsedMs = (DateTime.UtcNow.Ticks - t0) / 10000.0;
+            long wheelSeq = Interlocked.Read(ref s_hwWheelSeq);
+            long wheelDelta = Interlocked.Read(ref s_lastHwWheelDelta);
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"x\":{0},\"y\":{1},\"w\":{2},\"h\":{3},\"path\":\"{4}\",\"headerOffset\":64,\"pixelBytes\":{5},\"totalBytes\":{6},\"directMap\":{7},\"hwWheelSeq\":{8},\"lastHwWheelDelta\":{9},\"elapsedMs\":{10}}}",
+                x, y, w, h, JsonEscape(slot.FilePath), pixelBytes, slot.TotalBytes,
+                slot.DirectMappedSection ? "true" : "false", wheelSeq, wheelDelta,
+                elapsedMs.ToString("F2", CultureInfo.InvariantCulture)
+            );
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        } finally {
+            ReleaseDC(IntPtr.Zero, hdcScreen);
+        }
+    }
+
+    // Punches a click-through & wheel-through hole inside Snipper fullscreen HWND at virtual-desktop physical rect [screenX, screenY, w, h]
+    static string ApplyWindowHoleRegionJson(long hwndVal, int screenX, int screenY, int w, int h) {
+        IntPtr fullRgn = IntPtr.Zero;
+        IntPtr holeRgn = IntPtr.Zero;
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            RECT winRect;
+            if (!GetWindowRect(hwnd, out winRect)) {
+                return "{\"ok\":false,\"error\":\"GetWindowRect failed\"}";
+            }
+            int winW = Math.Max(1, winRect.Right - winRect.Left);
+            int winH = Math.Max(1, winRect.Bottom - winRect.Top);
+
+            // Translate virtual-desktop physical screen coordinates -> window-local physical pixel coordinates
+            int lx0 = Math.Max(0, Math.Min(winW, screenX - winRect.Left));
+            int ly0 = Math.Max(0, Math.Min(winH, screenY - winRect.Top));
+            int lx1 = Math.Max(lx0, Math.Min(winW, screenX + w - winRect.Left));
+            int ly1 = Math.Max(ly0, Math.Min(winH, screenY + h - winRect.Top));
+
+            fullRgn = CreateRectRgn(0, 0, winW, winH);
+            if (fullRgn == IntPtr.Zero) return "{\"ok\":false,\"error\":\"CreateRectRgn full failed\"}";
+
+            if (lx1 > lx0 && ly1 > ly0) {
+                holeRgn = CreateRectRgn(lx0, ly0, lx1, ly1);
+                if (holeRgn != IntPtr.Zero) {
+                    CombineRgn(fullRgn, fullRgn, holeRgn, RGN_DIFF);
+                    DeleteObject(holeRgn);
+                    holeRgn = IntPtr.Zero;
+                }
+            }
+
+            int res = SetWindowRgn(hwnd, fullRgn, true);
+            if (res == 0) {
+                DeleteObject(fullRgn);
+                fullRgn = IntPtr.Zero;
+                return "{\"ok\":false,\"error\":\"SetWindowRgn failed\"}";
+            }
+            // Ownership of fullRgn now belongs to Windows; DO NOT DeleteObject(fullRgn)!
+            fullRgn = IntPtr.Zero;
+            s_holeHwnds.Add(hwndVal);
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"winX\":{0},\"winY\":{1},\"winW\":{2},\"winH\":{3},\"localX\":{4},\"localY\":{5},\"localW\":{6},\"localH\":{7}}}",
+                winRect.Left, winRect.Top, winW, winH, lx0, ly0, lx1 - lx0, ly1 - ly0
+            );
+        } catch (Exception ex) {
+            if (holeRgn != IntPtr.Zero) DeleteObject(holeRgn);
+            if (fullRgn != IntPtr.Zero) DeleteObject(fullRgn);
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    static string ClearWindowRegionJson(long hwndVal) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            SetWindowRgn(hwnd, IntPtr.Zero, true);
+            s_holeHwnds.Remove(hwndVal);
+            return "{\"ok\":true}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    static void ClearAllHoleRegionsSafe() {
+        foreach (long hv in new List<long>(s_holeHwnds)) {
+            try { SetWindowRgn(new IntPtr(hv), IntPtr.Zero, true); } catch {}
+        }
+        s_holeHwnds.Clear();
+    }
+
+    static IntPtr MakeWheelWParam(int delta) {
+        int hi = ((short)delta) << 16;
+        return new IntPtr(hi);
+    }
+
+    static IntPtr MakePointLParam(int px, int py) {
+        int packed = (((int)(short)py) << 16) | ((ushort)(short)px);
+        return new IntPtr(packed);
+    }
+
+    // Safely delivers fine-grained mouse wheel delta (e.g. -48 ~ -60) to virtual-desktop physical point (px, py)
+    static string SendWheelAtPhysicalPointJson(int px, int py, int delta) {
+        try {
+            POINT targetPt = new POINT { X = px, Y = py };
+            IntPtr targetHwnd = WindowFromPoint(targetPt);
+
+            POINT curPt;
+            bool hasCur = GetCursorPos(out curPt);
+            IntPtr curHwnd = hasCur ? WindowFromPoint(curPt) : IntPtr.Zero;
+
+            bool cursorOverSnipperChrome = false;
+            if (curHwnd != IntPtr.Zero) {
+                IntPtr rootCur = GetAncestor(curHwnd, GA_ROOT);
+                if (rootCur == IntPtr.Zero) rootCur = curHwnd;
+                var sb = new StringBuilder(64);
+                GetWindowText(rootCur, sb, 64);
+                string t = sb.ToString();
+                if (t.Contains("Snipper - Hcut")) {
+                    cursorOverSnipperChrome = true;
+                }
+            }
+
+            string mode = "sendinput";
+            if (cursorOverSnipperChrome && targetHwnd != IntPtr.Zero) {
+                // Keep user's cursor steady over Snipper floating controls while posting wheel directly to target window!
+                PostMessage(targetHwnd, WM_MOUSEWHEEL, MakeWheelWParam(delta), MakePointLParam(px, py));
+                mode = "postmessage";
+            } else {
+                if (!hasCur) {
+                    SetCursorPos(px, py);
+                } else if (curHwnd != targetHwnd && targetHwnd != IntPtr.Zero) {
+                    IntPtr rootCur = curHwnd != IntPtr.Zero ? GetAncestor(curHwnd, GA_ROOT) : IntPtr.Zero;
+                    IntPtr rootTgt = GetAncestor(targetHwnd, GA_ROOT);
+                    if (rootCur != rootTgt) {
+                        SetCursorPos(px, py);
+                    }
+                }
+
+                var inputs = new INPUT[1];
+                inputs[0].type = INPUT_MOUSE;
+                inputs[0].u.mi.dx = 0;
+                inputs[0].u.mi.dy = 0;
+                inputs[0].u.mi.mouseData = unchecked((uint)delta);
+                inputs[0].u.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                inputs[0].u.mi.time = 0;
+                inputs[0].u.mi.dwExtraInfo = IntPtr.Zero;
+
+                uint sent = SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+                if (sent == 0 && targetHwnd != IntPtr.Zero) {
+                    PostMessage(targetHwnd, WM_MOUSEWHEEL, MakeWheelWParam(delta), MakePointLParam(px, py));
+                    mode = "postmessage-fallback";
+                }
+            }
+
+            long wheelSeq = Interlocked.Read(ref s_hwWheelSeq);
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"mode\":\"{0}\",\"px\":{1},\"py\":{2},\"delta\":{3},\"targetHwnd\":{4},\"hwWheelSeq\":{5}}}",
+                mode, px, py, delta, targetHwnd.ToInt64(), wheelSeq
+            );
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
     [STAThread]
     public static void Main(string[] args) {
         EnablePerMonitorDpiV2();
@@ -973,6 +1408,8 @@ class NativeScreen {
             foreach (var kv in s_slots) kv.Value.Dispose();
             return;
         }
+
+        StartRawWheelWatcher();
 
         string line;
         while ((line = Console.ReadLine()) != null) {
@@ -1071,9 +1508,48 @@ class NativeScreen {
             } else if (line.StartsWith("dragend_nr|")) {
                 var parts = line.Split('|');
                 if (parts.Length >= 2) EndDragNoReply(long.Parse(parts[1]));
+            } else if (line.StartsWith("rectcap|")) {
+                var parts = line.Split(new char[] { '|' }, 6);
+                if (parts.Length >= 6) {
+                    Console.WriteLine(CapturePhysicalRectJson(int.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]), int.Parse(parts[4]), parts[5]));
+                } else {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"rectcap requires 5 args\"}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("holergn|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 6) {
+                    Console.WriteLine(ApplyWindowHoleRegionJson(long.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]), int.Parse(parts[4]), int.Parse(parts[5])));
+                } else {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"holergn requires 5 args\"}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("clearrgn|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 2) {
+                    Console.WriteLine(ClearWindowRegionJson(long.Parse(parts[1])));
+                } else {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"clearrgn requires hwnd\"}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("wheel|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 4) {
+                    Console.WriteLine(SendWheelAtPhysicalPointJson(int.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3])));
+                } else {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"wheel requires px|py|delta\"}");
+                }
+                Console.Out.Flush();
+            } else if (line == "wheelstate") {
+                long seq = Interlocked.Read(ref s_hwWheelSeq);
+                long d = Interlocked.Read(ref s_lastHwWheelDelta);
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "{{\"ok\":true,\"hwWheelSeq\":{0},\"lastHwWheelDelta\":{1}}}", seq, d));
+                Console.Out.Flush();
             }
         }
 
+        ClearAllHoleRegionsSafe();
         foreach (var kv in s_slots) kv.Value.Dispose();
+        foreach (var kv in s_rectSlots) kv.Value.Dispose();
     }
 }

@@ -102,6 +102,18 @@
 
     <span class="sp-sep"></span>
 
+    <!-- Long Screenshot / Scrolling Capture Native Slot -->
+    <button class="sp-btn sp-ocr-btn" id="btn-long-snip" title="长截图 / 滚动截屏 (L)">
+      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 4.2V2.6a1 1 0 011-1h8a1 1 0 011 1v1.6"/>
+        <path d="M3 11.8v1.6a1 1 0 001 1h8a1 1 0 001-1v-1.6"/>
+        <line x1="3" y1="6.4" x2="3" y2="9.6" stroke-dasharray="1.5 1.5"/>
+        <line x1="13" y1="6.4" x2="13" y2="9.6" stroke-dasharray="1.5 1.5"/>
+        <line x1="8" y1="4.1" x2="8" y2="11.3"/>
+        <polyline points="5.6 9.1 8 11.6 10.4 9.1"/>
+      </svg>
+    </button>
+
     <!-- eSearch Offline PP-OCRv6 & Select-to-Search Native Slot -->
     <button class="sp-btn sp-ocr-btn" id="btn-ocr" title="离线 PP-OCRv6 识屏并进入划词工作台 (O)">
       <svg viewBox="0 0 16 16" width="15" height="15">
@@ -304,6 +316,93 @@
         </div>
       </div>
       <div id="palette-grid"></div>
+    </div>
+  </div>
+
+  <!-- Apple Liquid Glass Floating Long-Screenshot Preview & Control Panel (Strictly Outside Selection!) -->
+  <div id="scroll-panel" class="hidden" role="region" aria-label="长截图控制面板">
+    <div class="scp-head">
+      <div id="scroll-status-pill" class="scp-status scp-auto">
+        <span class="scp-dot" aria-hidden="true"></span>
+        <span id="scroll-status-text">自动滚动中</span>
+      </div>
+      <div id="scroll-metrics" class="scp-metrics">0 px · 1 帧</div>
+    </div>
+
+    <div id="scroll-thumb-wrap" class="scp-thumb-wrap">
+      <img id="scroll-thumb-img" draggable="false" alt="长截图实时拼接预览" />
+    </div>
+
+    <div id="scroll-tall-hint" class="scp-tall-hint hidden">
+      长图已超 12,000px，建议优先「保存 PNG」避免聊天软件剪贴板压缩
+    </div>
+
+    <!-- Recording State Controls -->
+    <div id="scroll-rec-actions" class="scp-actions">
+      <button type="button" class="scp-btn scp-secondary" id="btn-scroll-toggle" title="暂停或恢复自动滚动（滚轮手动滚动时自动切换）">
+        <svg id="icon-scroll-pause" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+          <rect x="3.5" y="3" width="3" height="10" rx="0.9"/>
+          <rect x="9.5" y="3" width="3" height="10" rx="0.9"/>
+        </svg>
+        <svg id="icon-scroll-play" class="hidden" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+          <path d="M4.2 2.8l8.6 5.2-8.6 5.2V2.8z"/>
+        </svg>
+        <span id="lbl-scroll-toggle">暂停自动</span>
+      </button>
+      <div class="scp-row">
+        <button type="button" class="scp-btn scp-cancel" id="btn-scroll-cancel" title="取消长截图 (Esc)">
+          <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l8 8M11 3l-8 8"/>
+          </svg>
+          <span>取消 (Esc)</span>
+        </button>
+        <button type="button" class="scp-btn scp-primary" id="btn-scroll-done" title="完成拼接并选择输出方式 (Enter)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="3 8.5 6.5 12 13 4.5"/>
+          </svg>
+          <span>完成 (Enter)</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Post-Finish Delivery Controls -->
+    <div id="scroll-done-actions" class="scp-actions hidden">
+      <div class="scp-row">
+        <button type="button" class="scp-btn scp-primary" id="btn-scroll-copy" title="复制完整长图到剪贴板 (Enter / Ctrl+C)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="5" y="5" width="8.5" height="9" rx="1.5"/>
+            <path d="M3.5 11H3a1.5 1.5 0 01-1.5-1.5V3A1.5 1.5 0 013 1.5h6.5A1.5 1.5 0 0111 3v.5"/>
+          </svg>
+          <span>复制</span>
+        </button>
+        <button type="button" class="scp-btn scp-secondary" id="btn-scroll-save" title="保存无损 PNG 长图 (Ctrl+S)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 2.5h8.8l2.2 2.2v8.8a1 1 0 01-1 1h-10a1 1 0 01-1-1v-10a1 1 0 011-1z"/>
+            <path d="M5 2.5v3.8h5.5V2.5M4.8 14.5V9.5h6.4v5"/>
+          </svg>
+          <span>保存 PNG</span>
+        </button>
+      </div>
+      <div class="scp-row">
+        <button type="button" class="scp-btn scp-secondary" id="btn-scroll-pin" title="贴到桌面并支持滚轮浏览 (Ctrl+T / F3)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+            <path d="M9.344 1.343L10.763-.075 16 5.162l-1.418 1.418zM1.292 5.805L2.71 4.387l8.828 8.828-1.418 1.418z"/>
+            <path d="M14.038 4.616l-1.367-1.364-1.364-1.367-7.537 5.03 2.644 2.594 2.594 2.644M0 16l4.158-5.338 1.04-1.267 1.33 1.33-1.253 1.053z"/>
+          </svg>
+          <span>贴图</span>
+        </button>
+        <button type="button" class="scp-btn scp-secondary" id="btn-scroll-ocr" title="送入工作台分段 PP-OCRv6 识字 (O)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true">
+            <path d="M2 5V3a1 1 0 011-1h2M11 2h2a1 1 0 011 1v2M14 11v2a1 1 0 01-1 1h-2M5 14H3a1 1 0 01-1-1v-2M5 6h6M8 6v4.5"/>
+          </svg>
+          <span>识字</span>
+        </button>
+        <button type="button" class="scp-btn scp-cancel scp-icon-only" id="btn-scroll-discard" title="关闭 (Esc)" aria-label="关闭">
+          <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l8 8M11 3l-8 8"/>
+          </svg>
+        </button>
+      </div>
     </div>
   </div>
 

@@ -56,6 +56,20 @@ const textEditor = document.getElementById("text-editor");
 const imgSearchDropdown = document.getElementById("img-search-dropdown");
 const arrowStyleList = document.getElementById("arrow-style-list");
 
+const scrollPanel = document.getElementById("scroll-panel");
+const scrollStatusPill = document.getElementById("scroll-status-pill");
+const scrollStatusText = document.getElementById("scroll-status-text");
+const scrollMetrics = document.getElementById("scroll-metrics");
+const scrollThumbWrap = document.getElementById("scroll-thumb-wrap");
+const scrollThumbImg = document.getElementById("scroll-thumb-img");
+const scrollTallHint = document.getElementById("scroll-tall-hint");
+const scrollRecActions = document.getElementById("scroll-rec-actions");
+const scrollDoneActions = document.getElementById("scroll-done-actions");
+const btnScrollToggle = document.getElementById("btn-scroll-toggle");
+const lblScrollToggle = document.getElementById("lbl-scroll-toggle");
+const iconScrollPause = document.getElementById("icon-scroll-pause");
+const iconScrollPlay = document.getElementById("icon-scroll-play");
+
 const SNIPASTE_20_COLORS = [
   "#1D1D1F", "#8E8E93", "#8B1A1A", "#FF3B30", "#FF9500", "#FFCC00", "#34C759", "#007AFF", "#5856D6", "#AF52DE",
   "#FFFFFF", "#D1D1D6", "#C48A69", "#FFB3C6", "#FFD56B", "#F5E6B3", "#A8E65B", "#70D7FF", "#8E9BFF", "#D4B8FF"
@@ -112,6 +126,8 @@ let lastAppliedCursor = "crosshair";
 let currentLayerDepth = 1;
 let toastTimer = null;
 let idleMemoryTimer = null;
+let scrollBusy = false;
+let scrollUiState = null;
 
 // Dirty-state memoization keys (eliminates 5-Megapixel full-screen uiCanvas redraws & PaintBar offsetWidth reflows!)
 let lastRenderedUiMaskKey = "";
@@ -495,7 +511,11 @@ ipcRenderer.on("snipper-reset", () => {
   if (annoRafId) { cancelAnimationFrame(annoRafId); annoRafId = 0; }
   if (msaaDebounceTimer) { clearTimeout(msaaDebounceTimer); msaaDebounceTimer = null; }
   if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
-  document.body.classList.remove("snip-active");
+  document.body.classList.remove("snip-active", "snip-scrolling");
+  scrollBusy = false;
+  scrollUiState = null;
+  if (scrollPanel) scrollPanel.classList.add("hidden");
+  if (scrollThumbImg) scrollThumbImg.removeAttribute("src");
   sel = null;
   hoverWin = null;
   isPressingDetect = false;
@@ -795,6 +815,10 @@ ipcRenderer.on("snipper-pop-session", (_e, payload) => {
   customColorPopover.classList.add("hidden");
   imgSearchDropdown.classList.add("hidden");
   arrowStyleList.classList.add("hidden");
+  document.body.classList.remove("snip-scrolling");
+  scrollBusy = false;
+  scrollUiState = null;
+  if (scrollPanel) scrollPanel.classList.add("hidden");
 
   detectChainDirty = false;
   lastRenderedUiMaskKey = "";
@@ -815,7 +839,11 @@ ipcRenderer.on("snipper-pop-session", (_e, payload) => {
 
 ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   if (idleMemoryTimer) { clearTimeout(idleMemoryTimer); idleMemoryTimer = null; }
+  document.body.classList.remove("snip-scrolling");
   document.body.classList.add("snip-active");
+  scrollBusy = false;
+  scrollUiState = null;
+  if (scrollPanel) scrollPanel.classList.add("hidden");
 
   const isNestedPush = Boolean(payload.pushNested);
   const parentUiSnapRects = isNestedPush ? collectVisibleUiSnapRects() : [];
@@ -1000,6 +1028,10 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
 });
 
 ipcRenderer.on("snipper-clear-other-selection", () => {
+  document.body.classList.remove("snip-scrolling");
+  scrollBusy = false;
+  scrollUiState = null;
+  if (scrollPanel) scrollPanel.classList.add("hidden");
   sel = null;
   hoverWin = null;
   isPressingDetect = false;
@@ -1556,6 +1588,38 @@ function renderUi(forceMaskRedraw = false) {
 
   const rawActiveRect = phase === "detecting" ? hoverWin : sel;
   const sr = rawActiveRect && rawActiveRect.w > 0 && rawActiveRect.h > 0 ? snapRectToPhys(rawActiveRect) : null;
+
+  if (phase === "scrolling" || phase === "scroll-done") {
+    const scrollMaskKey = `${phase}|${sr ? `${sr.physX0},${sr.physY0},${sr.physW},${sr.physH}` : "none"}`;
+    if (forceMaskRedraw || scrollMaskKey !== lastRenderedUiMaskKey) {
+      lastRenderedUiMaskKey = scrollMaskKey;
+      uiCtx.clearRect(0, 0, W + 2, H + 2);
+      if (sr) {
+        uiCtx.save();
+        uiCtx.setTransform(1, 0, 0, 1, 0, 0);
+        // Strictly exterior hollow recording border (0 pixels drawn inside [physX0, physX0+physW) x [physY0, physY0+physH)!)
+        uiCtx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+        uiCtx.lineWidth = 1;
+        uiCtx.strokeRect(sr.physX0 - 2.5, sr.physY0 - 2.5, sr.physW + 5, sr.physH + 5);
+        uiCtx.strokeStyle = phase === "scroll-done" ? "#34C759" : APPLE_BLUE;
+        uiCtx.lineWidth = 2;
+        uiCtx.strokeRect(sr.physX0 - 1, sr.physY0 - 1, sr.physW + 2, sr.physH + 2);
+        uiCtx.restore();
+      }
+    }
+    if (!magHudCanvas.classList.contains("hidden")) magHudCanvas.classList.add("hidden");
+    if (!magnifier.classList.contains("hidden")) magnifier.classList.add("hidden");
+    if (!paintbar.classList.contains("hidden")) paintbar.classList.add("hidden");
+    if (!subbar.classList.contains("hidden")) subbar.classList.add("hidden");
+    if (!sizeBadge.classList.contains("hidden")) sizeBadge.classList.add("hidden");
+    customColorPopover.classList.add("hidden");
+    imgSearchDropdown.classList.add("hidden");
+    arrowStyleList.classList.add("hidden");
+    if (scrollPanel && !scrollPanel.classList.contains("hidden")) {
+      positionScrollPanel();
+    }
+    return;
+  }
 
   let selActKey = "";
   if (phase === "locked" && !activeGroup && selectedActionIdx >= 0 && selectedActionIdx < actions.length) {
@@ -2315,6 +2379,7 @@ function isSnipUiChromeTarget(target) {
   return Boolean(
     target.closest("#paintbar") ||
     target.closest("#subbar") ||
+    target.closest("#scroll-panel") ||
     target.closest("#custom-color-popover") ||
     target.closest("#img-search-dropdown") ||
     target.closest("#arrow-style-list") ||
@@ -2325,6 +2390,7 @@ function isSnipUiChromeTarget(target) {
 // Listen on window (NOT just uiCanvas) so outermost 0px/1px screen edges on fractional DPI monitors ALWAYS start dragging!
 window.addEventListener("pointerdown", (e) => {
   if (isSnipUiChromeTarget(e.target)) return;
+  if (phase === "scrolling" || phase === "scroll-done") return;
   imgSearchDropdown.classList.add("hidden");
   arrowStyleList.classList.add("hidden");
   customColorPopover.classList.add("hidden");
@@ -2547,8 +2613,9 @@ window.addEventListener("pointerdown", (e) => {
   }
 });
 
-// Prevent clicks on PaintBar / SubBar / dropdowns from bubbling into window pointer/mouse selection handlers!
-for (const barEl of [paintbar, subbar, customColorPopover, imgSearchDropdown, arrowStyleList]) {
+// Prevent clicks on PaintBar / SubBar / ScrollPanel / dropdowns from bubbling into window pointer/mouse selection handlers!
+for (const barEl of [paintbar, subbar, scrollPanel, customColorPopover, imgSearchDropdown, arrowStyleList]) {
+  if (!barEl) continue;
   barEl.addEventListener("pointerdown", (e) => e.stopPropagation());
   barEl.addEventListener("pointerup", (e) => e.stopPropagation());
   barEl.addEventListener("mousedown", (e) => e.stopPropagation());
@@ -2557,6 +2624,7 @@ for (const barEl of [paintbar, subbar, customColorPopover, imgSearchDropdown, ar
 }
 
 window.addEventListener("pointermove", (e) => {
+  if (phase === "scrolling" || phase === "scroll-done") return;
   const mx = Math.max(0, Math.min(viewCssW, e.clientX));
   const my = Math.max(0, Math.min(viewCssH, e.clientY));
   const wasInactive = !hasCursor;
@@ -2731,6 +2799,7 @@ window.addEventListener("pointermove", (e) => {
 });
 
 window.addEventListener("pointerup", (e) => {
+  if (phase === "scrolling" || phase === "scroll-done") return;
   if (e && e.pointerId !== undefined) {
     try { uiCanvas.releasePointerCapture(e.pointerId); } catch {}
   }
@@ -2796,6 +2865,7 @@ window.addEventListener("pointerup", (e) => {
 
 window.addEventListener("dblclick", (e) => {
   if (isSnipUiChromeTarget(e.target)) return;
+  if (phase === "scrolling" || phase === "scroll-done") return;
   if (draftAction && draftAction.tool === "linestrip" && polylineMode) {
     pushUndoSnapshot();
     actions.push(draftAction);
@@ -2830,6 +2900,10 @@ window.addEventListener("dblclick", (e) => {
 window.addEventListener(
   "wheel",
   (e) => {
+    if (e.target && typeof e.target.closest === "function" && e.target.closest("#scroll-thumb-wrap")) {
+      return;
+    }
+    if (phase === "scrolling" || phase === "scroll-done") return;
     e.preventDefault();
     const dir = e.deltaY < 0 ? 1 : -1;
     if (phase === "detecting" && candidateChain.length > 1) {
@@ -2958,6 +3032,7 @@ document.getElementById("btn-txt-outline").addEventListener("click", (e) => {
 
 document.getElementById("btn-undo").addEventListener("click", () => undoAnnotation());
 document.getElementById("btn-redo").addEventListener("click", () => redoAnnotation());
+document.getElementById("btn-long-snip").addEventListener("click", () => startLongScreenshotMode());
 document.getElementById("btn-ocr").addEventListener("click", () => finishWithAction("ocr"));
 document.getElementById("btn-pin-ocr").addEventListener("click", () => finishWithAction("pin-ocr"));
 document.getElementById("btn-ocr-search").addEventListener("click", () => finishWithAction("ocr-search"));
@@ -3037,6 +3112,223 @@ function finishWithAction(action, visualEngine = null) {
   });
 }
 
+/* =========================================================================
+ * Long Screenshot (Scrolling Capture) Recording & Delivery Controller
+ * ========================================================================= */
+function positionScrollPanel() {
+  if (!sel || !scrollPanel || scrollPanel.classList.contains("hidden")) return;
+  const W = viewCssW || window.innerWidth;
+  const H = viewCssH || window.innerHeight;
+  const GAP = 12;
+
+  const rightSpace = W - (sel.x + sel.w);
+  const leftSpace = sel.x;
+  const bottomSpace = H - (sel.y + sel.h);
+  const topSpace = sel.y;
+
+  const useVerticalSide = rightSpace >= 204 || leftSpace >= 204;
+  scrollPanel.classList.toggle("compact-horiz", !useVerticalSide);
+
+  const panelW = scrollPanel.offsetWidth || (useVerticalSide ? 192 : 356);
+  const panelH = scrollPanel.offsetHeight || (useVerticalSide ? 280 : 76);
+
+  let left = 8;
+  let top = 8;
+  if (rightSpace >= panelW + GAP) {
+    left = Math.min(W - panelW - 6, Math.round(sel.x + sel.w + GAP));
+    top = Math.max(8, Math.min(H - panelH - 8, Math.round(sel.y)));
+  } else if (leftSpace >= panelW + GAP) {
+    left = Math.max(6, Math.round(sel.x - panelW - GAP));
+    top = Math.max(8, Math.min(H - panelH - 8, Math.round(sel.y)));
+  } else if (bottomSpace >= panelH + GAP) {
+    top = Math.min(H - panelH - 6, Math.round(sel.y + sel.h + GAP));
+    left = Math.max(8, Math.min(W - panelW - 8, Math.round(sel.x + sel.w - panelW)));
+  } else {
+    top = Math.max(6, Math.round(sel.y - panelH - GAP));
+    left = Math.max(8, Math.min(W - panelW - 8, Math.round(sel.x + sel.w - panelW)));
+  }
+
+  scrollPanel.style.left = `${left}px`;
+  scrollPanel.style.top = `${top}px`;
+}
+
+function applyScrollUiState(st) {
+  if (!st || !scrollPanel) return;
+  scrollUiState = st;
+  const hPx = Number(st.totalHeight || 0);
+  const frames = Number(st.frameCount || 1);
+  scrollMetrics.textContent = `${hPx.toLocaleString()} px · ${frames} 帧`;
+
+  let pillCls = "scp-status scp-auto";
+  let pillTxt = "自动滚动中";
+  if (st.status === "ready" || phase === "scroll-done") {
+    pillCls = "scp-status scp-done";
+    pillTxt = "拼接完成";
+  } else if (st.fastScrollWarning) {
+    pillCls = "scp-status scp-warn";
+    pillTxt = "滚动过快，请放慢";
+  } else if (st.reachedEnd || st.status === "reached-end") {
+    pillCls = "scp-status scp-end";
+    pillTxt = st.reachedMaxHeight ? "已达 30,000px 上限" : "已到底部";
+  } else if (st.mode === "manual" || st.autoPaused) {
+    pillCls = "scp-status scp-manual";
+    pillTxt = "手动滚轮模式";
+  }
+  scrollStatusPill.className = pillCls;
+  scrollStatusText.textContent = pillTxt;
+
+  const isPausedOrManual = Boolean(st.autoPaused || st.mode === "manual" || st.reachedEnd);
+  if (lblScrollToggle) lblScrollToggle.textContent = isPausedOrManual ? "继续自动" : "暂停自动";
+  if (iconScrollPause) iconScrollPause.classList.toggle("hidden", isPausedOrManual);
+  if (iconScrollPlay) iconScrollPlay.classList.toggle("hidden", !isPausedOrManual);
+
+  if (st.previewDataUrl && scrollThumbImg) {
+    scrollThumbImg.onload = () => {
+      if (scrollThumbWrap) scrollThumbWrap.scrollTop = scrollThumbWrap.scrollHeight;
+      positionScrollPanel();
+    };
+    scrollThumbImg.src = st.previewDataUrl;
+  }
+
+  if (scrollTallHint) {
+    scrollTallHint.classList.toggle("hidden", hPx <= 12000);
+  }
+
+  const isDone = st.status === "ready" || phase === "scroll-done";
+  if (scrollRecActions) scrollRecActions.classList.toggle("hidden", isDone);
+  if (scrollDoneActions) scrollDoneActions.classList.toggle("hidden", !isDone);
+  positionScrollPanel();
+}
+
+async function startLongScreenshotMode() {
+  if (scrollBusy || phase !== "locked" || !sel) return;
+  commitTextEditor();
+
+  // Ensure selection is large enough for reliable overlap stitching
+  let targetSel = snapRectToPhys(sel);
+  if (targetSel.physW < 80 || targetSel.physH < 90) {
+    showSnipToast("长截图选区过小，请框选至少 80 × 90 像素的滚动区域", 1600);
+    return;
+  }
+
+  // Guarantee floating control panel ALWAYS has room strictly OUTSIDE sel so it never occludes sel or falls inside holergn!
+  const W = viewCssW || window.innerWidth;
+  const H = viewCssH || window.innerHeight;
+  const rSpace = W - (targetSel.x + targetSel.w);
+  const lSpace = targetSel.x;
+  const bSpace = H - (targetSel.y + targetSel.h);
+  const tSpace = targetSel.y;
+  if (rSpace < 206 && lSpace < 206 && bSpace < 92 && tSpace < 92) {
+    const trimmedW = Math.max(120, W - targetSel.x - 208);
+    targetSel = snapRectToPhys({ x: targetSel.x, y: targetSel.y, w: trimmedW, h: targetSel.h });
+    showSnipToast("已为长截图控制栏预留侧边空间，避免遮挡录制区", 1500);
+  }
+  sel = targetSel;
+
+  scrollBusy = true;
+  activeGroup = null;
+  selectedActionIdx = -1;
+  phase = "scrolling";
+  document.body.classList.add("snip-scrolling");
+
+  // Clear frozen desktop snapshot & annotations so Snipper becomes a 100% live transparent hollow recording frame!
+  bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+  annoCtx.clearRect(0, 0, viewCssW + 4, viewCssH + 4);
+  scrollPanel.classList.remove("hidden");
+  if (scrollRecActions) scrollRecActions.classList.remove("hidden");
+  if (scrollDoneActions) scrollDoneActions.classList.add("hidden");
+  if (scrollTallHint) scrollTallHint.classList.add("hidden");
+  renderUi(true);
+  positionScrollPanel();
+
+  await new Promise((r) => requestAnimationFrame(r));
+
+  const dispPhysX = displayInfo?.physBounds?.x ?? Math.round((displayInfo?.bounds?.x || 0) * sf);
+  const dispPhysY = displayInfo?.physBounds?.y ?? Math.round((displayInfo?.bounds?.y || 0) * sf);
+  const physRect = {
+    x: dispPhysX + sel.physX0,
+    y: dispPhysY + sel.physY0,
+    w: sel.physW,
+    h: sel.physH
+  };
+
+  try {
+    const res = await ipcRenderer.invoke("snipper-scroll-start", {
+      sessionId,
+      displayId: displayInfo?.id,
+      displayBounds: displayInfo?.bounds,
+      scaleFactor: sf,
+      rect: { x: sel.x, y: sel.y, w: sel.w, h: sel.h },
+      physRect
+    });
+    if (!res || !res.ok) {
+      showSnipToast(`无法启动长截图: ${res?.error || "未知错误"}`, 1800);
+      await ipcRenderer.invoke("snipper-scroll-cancel");
+      return;
+    }
+    if (res.state) applyScrollUiState(res.state);
+  } finally {
+    scrollBusy = false;
+  }
+}
+
+async function toggleLongScreenshotPause() {
+  if (phase !== "scrolling") return;
+  const res = await ipcRenderer.invoke("snipper-scroll-toggle-pause");
+  if (res && res.ok && res.state) applyScrollUiState(res.state);
+}
+
+async function completeLongScreenshotRecording() {
+  if (scrollBusy || phase !== "scrolling") return;
+  scrollBusy = true;
+  try {
+    const res = await ipcRenderer.invoke("snipper-scroll-finalize");
+    if (res && res.ok && res.state) {
+      phase = "scroll-done";
+      renderUi(true);
+      applyScrollUiState(res.state);
+    }
+  } finally {
+    scrollBusy = false;
+  }
+}
+
+async function deliverLongScreenshot(action) {
+  if (scrollBusy || (phase !== "scrolling" && phase !== "scroll-done")) return;
+  scrollBusy = true;
+  try {
+    await ipcRenderer.invoke("snipper-scroll-deliver", { action });
+  } finally {
+    scrollBusy = false;
+  }
+}
+
+async function cancelLongScreenshot() {
+  if (phase !== "scrolling" && phase !== "scroll-done") return;
+  await ipcRenderer.invoke("snipper-scroll-cancel");
+}
+
+ipcRenderer.on("snipper-scroll-progress", (_e, { state }) => {
+  if (phase !== "scrolling" && phase !== "scroll-done") return;
+  applyScrollUiState(state);
+});
+
+ipcRenderer.on("snipper-scroll-finalized", (_e, { state }) => {
+  if (phase !== "scrolling" && phase !== "scroll-done") return;
+  phase = "scroll-done";
+  renderUi(true);
+  applyScrollUiState(state);
+});
+
+if (btnScrollToggle) btnScrollToggle.addEventListener("click", () => toggleLongScreenshotPause());
+document.getElementById("btn-scroll-done")?.addEventListener("click", () => completeLongScreenshotRecording());
+document.getElementById("btn-scroll-cancel")?.addEventListener("click", () => cancelLongScreenshot());
+document.getElementById("btn-scroll-copy")?.addEventListener("click", () => deliverLongScreenshot("copy"));
+document.getElementById("btn-scroll-save")?.addEventListener("click", () => deliverLongScreenshot("save"));
+document.getElementById("btn-scroll-pin")?.addEventListener("click", () => deliverLongScreenshot("pin"));
+document.getElementById("btn-scroll-ocr")?.addEventListener("click", () => deliverLongScreenshot("ocr"));
+document.getElementById("btn-scroll-discard")?.addEventListener("click", () => cancelLongScreenshot());
+
 textEditor.addEventListener("keydown", (e) => {
   e.stopPropagation();
   if (e.key === "Escape") {
@@ -3050,6 +3342,40 @@ textEditor.addEventListener("keydown", (e) => {
 
 window.addEventListener("keydown", (e) => {
   if (!textEditor.classList.contains("hidden") || document.activeElement === cpHexInput) return;
+
+  if (phase === "scrolling") {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancelLongScreenshot();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      completeLongScreenshotRecording();
+    } else if (e.code === "Space") {
+      e.preventDefault();
+      toggleLongScreenshotPause();
+    }
+    return;
+  }
+
+  if (phase === "scroll-done") {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancelLongScreenshot();
+    } else if (e.key === "Enter" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c")) {
+      e.preventDefault();
+      deliverLongScreenshot("copy");
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      deliverLongScreenshot("save");
+    } else if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t") || e.key === "F3") {
+      e.preventDefault();
+      deliverLongScreenshot("pin");
+    } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "o") {
+      e.preventDefault();
+      deliverLongScreenshot("ocr");
+    }
+    return;
+  }
 
   if (e.key === "Escape") {
     ipcRenderer.send("snipper-cancel", { forceCloseAll: Boolean(e.shiftKey) });
@@ -3222,7 +3548,8 @@ window.addEventListener("keydown", (e) => {
       applyToolPreset(activeGroup, "thick", true);
       const spec = TOOL_WIDTH_PRESETS[activeGroup];
       showSnipToast(`已切换：${spec.thickLabel} (${spec.thick}px)`, 800);
-    } else if (k === "o") finishWithAction("ocr");
+    } else if (k === "l") startLongScreenshotMode();
+    else if (k === "o") finishWithAction("ocr");
     else if (k === "g") finishWithAction("pin-ocr");
     else if (k === "s") finishWithAction("ocr-search");
     else if (k === "r") { activeGroup = "shapes"; updateToolButtons(); }

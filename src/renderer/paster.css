@@ -47,12 +47,51 @@ body:focus-within #pin-frame {
   transform-origin: center center;
 }
 
+#pin-scroll-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  will-change: transform;
+}
+
 #pin-img {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;
   pointer-events: none;
+}
+
+#pin-frame.long-scroll-pin #pin-img {
+  height: auto;
+  object-fit: fill;
+}
+
+#pin-scroll-track {
+  position: absolute;
+  top: 6px;
+  right: 3px;
+  bottom: 6px;
+  width: 4px;
+  z-index: 14;
+  border-radius: 999px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+body:hover #pin-scroll-track,
+#pin-scroll-track.scrolling {
+  opacity: 1;
+}
+
+#pin-scroll-thumb {
+  width: 100%;
+  min-height: 22px;
+  border-radius: 999px;
+  background: rgba(128, 128, 134, 0.62);
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.32);
+  will-change: transform;
 }
 
 #pin-text-card {
