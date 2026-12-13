@@ -147,39 +147,56 @@ body:hover #pin-scroll-track,
   color: var(--text-tertiary);
 }
 
-/* In-Place PP-OCRv6 Rotated Text Layer */
+/* In-Place PP-OCRv6 Spatial Live-Text Layer (zero-flicker single surface) */
 #ocr-layer {
   position: absolute;
   inset: 0;
   z-index: 5;
+  pointer-events: auto;
+  user-select: none;
+  cursor: grab;
+}
+
+#ocr-layer.ocr-hover-text,
+#ocr-layer.ocr-dragging-text {
+  cursor: text !important;
+}
+
+#pin-frame.space-pan,
+#pin-frame.space-pan #ocr-layer {
+  cursor: grab !important;
+}
+
+#pin-frame.dragging,
+#pin-frame.dragging #ocr-layer {
+  cursor: grabbing !important;
+}
+
+.ocr-line-guide {
+  position: absolute;
+  transform-origin: left top;
+  background: rgba(0, 122, 255, 0.035);
+  border-bottom: 1px dashed rgba(0, 122, 255, 0.30);
+  border-radius: 2px;
   pointer-events: none;
 }
 
-.ocr-box {
+.ocr-sel-quad {
   position: absolute;
-  margin: 0;
-  padding: 0;
-  color: transparent;
-  background: rgba(0, 122, 255, 0.06);
-  border-bottom: 1px dashed rgba(0, 122, 255, 0.42);
-  white-space: nowrap;
-  line-height: 1;
   transform-origin: left top;
-  user-select: text;
-  pointer-events: auto;
-  cursor: text;
-}
-.ocr-box::selection {
-  background: rgba(0, 122, 255, 0.38);
-  color: transparent;
+  background: rgba(10, 132, 255, 0.38);
+  box-shadow: inset 0 0 0 0.5px rgba(10, 132, 255, 0.55);
+  border-radius: 2.5px;
+  pointer-events: none;
 }
 
-/* Top-left Apple Glass HUD Pill */
+/* Bottom-left Apple Glass HUD Pill (zero collision with top-right #hover-bar) */
 #hud-pill {
   position: absolute;
   left: 8px;
-  top: 8px;
+  bottom: 8px;
   z-index: 15;
+  max-width: calc(100% - 20px);
   padding: 3px 9px;
   border-radius: var(--radius-pill);
   background: var(--bg-glass-strong);
@@ -189,6 +206,9 @@ body:hover #pin-scroll-track,
   font-size: 11px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   pointer-events: none;
 }
 
@@ -207,10 +227,18 @@ body:hover #pin-scroll-track,
   backdrop-filter: var(--blur-glass);
   box-shadow: var(--shadow-md), var(--specular-top);
   opacity: 0;
+  transition: opacity 140ms ease;
 }
 
 body:hover #hover-bar {
   opacity: 1;
+}
+
+/* Hide top-right hover capsule during active OCR text drag or when #sel-bar occupies top-right */
+#pin-frame.is-selecting-ocr #hover-bar,
+#pin-frame.sel-bar-blocks-hover #hover-bar {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 .hb-btn {
@@ -237,7 +265,7 @@ body:hover #hover-bar {
   transform: scale(0.95);
 }
 .hb-btn.active {
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #FFFFFF;
 }
 .hb-close {
@@ -267,16 +295,38 @@ body:hover #hover-bar {
 
 /* Floating Selection Action Bar */
 #sel-bar {
-  position: absolute;
-  z-index: 20;
+  position: fixed;
+  z-index: 30;
   display: flex;
   align-items: center;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  width: max-content;
+  max-width: calc(100vw - 4px);
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 2px;
   padding: 3px;
   border-radius: 9px;
   background: var(--bg-glass-strong);
   backdrop-filter: var(--blur-glass);
   box-shadow: var(--shadow-glass), var(--specular-top);
+}
+#sel-bar::-webkit-scrollbar {
+  display: none;
+}
+
+#sel-bar.sb-compact {
+  padding: 2px;
+  gap: 1.5px;
+  border-radius: 7px;
+}
+#sel-bar.sb-compact .sb-btn {
+  height: 23px;
+  padding: 0 6px;
+}
+#sel-bar.sb-compact .sb-btn span {
+  display: none;
 }
 
 .sb-btn {
@@ -303,9 +353,9 @@ body:hover #hover-bar {
   transform: scale(0.96);
 }
 .sb-primary {
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #FFFFFF;
 }
 .sb-primary:hover {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }

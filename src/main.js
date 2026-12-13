@@ -430,13 +430,22 @@ function createStudioWindow() {
   return studioWin;
 }
 
-function showStudioWindow() {
+function showStudioWindow({ focus = true } = {}) {
   const win = createStudioWindow();
   setStudioTabsBackgroundThrottling(false);
-  if (win.isMinimized()) win.restore();
   try { win.setOpacity(1); } catch {}
-  win.show();
-  win.focus();
+  if (focus) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  } else {
+    // Preserve foreground focus (e.g. Paster autoSelectSearch):
+    // - If minimized, do NOT call win.restore() (Win32 SC_RESTORE steals foreground focus); load tab in background.
+    // - If hidden in tray, showInactive() uses Win32 SW_SHOWNOACTIVATE behind the always-on-top Pin without stealing focus.
+    if (!win.isMinimized() && !win.isVisible()) {
+      win.showInactive();
+    }
+  }
   syncActiveSearchTabBounds();
   return win;
 }
@@ -517,6 +526,33 @@ function detachAllSearchViews() {
       studioWin.contentView.removeChildView(tab.view);
     } catch {}
   }
+}
+
+function closeStudioSearchTabById(tabId, { syncUi = true } = {}) {
+  const tab = tabId ? searchTabs.get(tabId) : null;
+  if (!tab) return false;
+  try {
+    if (studioWin && !studioWin.isDestroyed()) {
+      studioWin.contentView.removeChildView(tab.view);
+    }
+  } catch {}
+  try {
+    tab.view.webContents.close();
+  } catch {}
+  searchTabs.delete(tabId);
+  if (activeSearchTabId === tabId) {
+    const remaining = Array.from(searchTabs.keys());
+    activeSearchTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+  }
+  if (attachedSearchTabId === tabId) {
+    attachedSearchTabId = null;
+    lastAppliedBrowserBounds = null;
+  }
+  if (syncUi) {
+    syncActiveSearchTabBounds();
+    broadcastTabsToStudio();
+  }
+  return true;
 }
 
 function setViewVisibleSafe(view, visible) {
@@ -783,7 +819,7 @@ function scheduleEngineTextInjection(tab, engineId, text, onlyIfEmpty = false) {
   });
 }
 
-function openSearchInStudio({ query, engineId = null, forceType = null, newTab = false, directUrl = null, titlePrefix = "" }) {
+function openSearchInStudio({ query, engineId = null, forceType = null, newTab = false, directUrl = null, titlePrefix = "", focusWindow = true }) {
   const resolved = directUrl
     ? { url: directUrl, engineName: titlePrefix || "网页", engineId: "direct", query: query || directUrl, effectiveQuery: query || directUrl }
     : resolveSearchUrl(config, query, engineId, forceType);
@@ -795,7 +831,12 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
   const needsDirectInject = Boolean(spec && encodedQueryLen > spec.maxUrlEncoded);
   const targetNavUrl = needsDirectInject ? spec.baseUrl : resolved.url;
 
-  if (!config.search.openInBuiltinTab && !TEST_PORT) {
+  if (!config.search.openInBuiltinTab && (!TEST_PORT || config.search.__testForceExternalMode)) {
+    if (!focusWindow) {
+      // Automatic mouseup select-to-search from a floating Pin must NEVER pop an external OS browser over the Pin
+      // and steal foreground focus; external launch fires when user explicitly clicks 搜索 / 翻译 / 去换行 on #sel-bar!
+      return { mode: "external-deferred-preserve-focus", ...resolved };
+    }
     if (needsDirectInject && effectiveText) {
       writeClipboardText(effectiveText).catch(() => {});
       if (studioWin && !studioWin.isDestroyed()) {
@@ -804,14 +845,14 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
           "文本超出外部浏览器链接长度，已自动复制到剪贴板，可直接粘贴或开启内置视窗"
         );
       }
-      shell.openExternal(targetNavUrl);
+      if (!TEST_PORT) shell.openExternal(targetNavUrl);
       return { mode: "external-clipboard-fallback", ...resolved };
     }
-    shell.openExternal(targetNavUrl);
+    if (!TEST_PORT) shell.openExternal(targetNavUrl);
     return { mode: "external", ...resolved };
   }
 
-  showStudioWindow();
+  showStudioWindow({ focus: focusWindow });
 
   let tab = !newTab && activeSearchTabId ? searchTabs.get(activeSearchTabId) : null;
   if (!tab) {
@@ -850,6 +891,13 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
     view.webContents.on("will-navigate", (e, navUrl) => {
       if (/^file:/i.test(navUrl || "")) {
         e.preventDefault();
+      }
+    });
+    view.webContents.on("input-event", (_e, input) => {
+      if (input && (input.type === "mouseDown" || input.type === "gestureTapDown")) {
+        if (studioWin && !studioWin.isDestroyed()) {
+          studioWin.webContents.send("studio-webview-pointerdown");
+        }
       }
     });
     view.webContents.setWindowOpenHandler(({ url }) => {
@@ -3570,8 +3618,14 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.on("trigger-search", (_e, { query, engineId, forceType, newTab }) => {
-    openSearchInStudio({ query, engineId, forceType, newTab: Boolean(newTab) });
+  ipcMain.on("trigger-search", (_e, { query, engineId, forceType, newTab, preserveFocus }) => {
+    openSearchInStudio({
+      query,
+      engineId,
+      forceType,
+      newTab: Boolean(newTab),
+      focusWindow: !preserveFocus
+    });
   });
 
   // Studio & Headless OCR IPC
@@ -3768,25 +3822,7 @@ function setupIpcHandlers() {
   });
 
   ipcMain.on("browser-close-tab", (_e, tabId) => {
-    const tab = searchTabs.get(tabId);
-    if (!tab) return;
-    try {
-      if (studioWin && !studioWin.isDestroyed()) {
-        studioWin.contentView.removeChildView(tab.view);
-      }
-      tab.view.webContents.close();
-    } catch {}
-    searchTabs.delete(tabId);
-    if (activeSearchTabId === tabId) {
-      const remaining = Array.from(searchTabs.keys());
-      activeSearchTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
-    }
-    if (attachedSearchTabId === tabId) {
-      attachedSearchTabId = null;
-      lastAppliedBrowserBounds = null;
-    }
-    syncActiveSearchTabBounds();
-    broadcastTabsToStudio();
+    closeStudioSearchTabById(tabId, { syncUi: true });
   });
 
   ipcMain.on("browser-nav", (_e, action) => {
@@ -4347,6 +4383,9 @@ function startTestControlServer(port) {
         }
         if (req.url === "/test-split-drag") {
           const sw = showStudioWindow();
+          if (sw.webContents.isLoading() || !sw.webContents.getURL()) {
+            await new Promise((r) => sw.webContents.once("did-finish-load", r));
+          }
           const origBounds = sw.getBounds();
           let openedTabId = null;
           try {
@@ -4361,7 +4400,7 @@ function startTestControlServer(port) {
               titlePrefix: "测试标签",
               newTab: true
             });
-            openedTabId = tab?.id || null;
+            openedTabId = tab?.tabId || tab?.id || null;
             await new Promise((r) => setTimeout(r, 450));
 
             const startInfo = await sw.webContents.executeJavaScript(`(() => {
@@ -4434,14 +4473,7 @@ function startTestControlServer(port) {
             );
           } finally {
             if (openedTabId && searchTabs.has(openedTabId)) {
-              const t = searchTabs.get(openedTabId);
-              try { studioWin.contentView.removeChildView(t.view); } catch {}
-              try { t.view.webContents.close(); } catch {}
-              searchTabs.delete(openedTabId);
-              if (activeSearchTabId === openedTabId) activeSearchTabId = null;
-              attachedSearchTabId = null;
-              lastAppliedBrowserBounds = null;
-              broadcastTabsToStudio();
+              closeStudioSearchTabById(openedTabId, { syncUi: true });
             }
             try { sw.setBounds(origBounds); sw.hide(); } catch {}
           }
@@ -4451,6 +4483,9 @@ function startTestControlServer(port) {
           const outDir = parsed.outDir;
           if (outDir) fs.mkdirSync(outDir, { recursive: true });
           const sw = showStudioWindow();
+          if (sw.webContents.isLoading() || !sw.webContents.getURL()) {
+            await new Promise((r) => sw.webContents.once("did-finish-load", r));
+          }
           const origBounds = sw.getBounds();
           const origThemePref = config.general?.theme || "light";
           let pw = null;
@@ -4472,7 +4507,7 @@ function startTestControlServer(port) {
             let boxCount = 0;
             while (Date.now() - ocrWaitStart < 12000) {
               boxCount = await sw.webContents.executeJavaScript(
-                `document.querySelectorAll('#studio-ocr-layer .studio-ocr-box').length`
+                `document.querySelectorAll('#studio-ocr-layer .ocr-line-guide').length`
               );
               if (boxCount >= 2) break;
               await new Promise((r) => setTimeout(r, 150));
@@ -4483,27 +4518,19 @@ function startTestControlServer(port) {
             }
             await new Promise((r) => setTimeout(r, 200));
 
-            // 1) Set 360px minimum left pane width, select all OCR lines, show popover
+            // 1) Set 360px minimum left pane width, select all OCR lines via spatial Live-Text engine, show popover
             await sw.webContents.executeJavaScript(`(() => {
               const lp = document.getElementById('left-pane');
               lp.style.width = '360px';
-              fitStudioOverlayFonts();
               reportBrowserSlotBounds();
             })()`);
             await new Promise((r) => setTimeout(r, 120));
 
             await sw.webContents.executeJavaScript(`(() => {
-              fitStudioOverlayFonts();
-              const boxes = Array.from(document.querySelectorAll('#studio-ocr-layer .studio-ocr-box'));
-              const sel = window.getSelection();
-              sel.removeAllRanges();
-              const range = document.createRange();
-              range.setStart(boxes[0].firstChild, 0);
-              const lastNode = boxes[boxes.length - 1].firstChild;
-              range.setEnd(lastNode, lastNode.textContent.length);
-              sel.addRange(range);
-              const unionRect = getDomSelectionUnionRect();
-              const txt = boxes.map((b) => b.textContent).join('\\n');
+              const model = studioOcrSelection.getModel();
+              const sel = studioOcrSelection.selectRangeProgrammatically(0, 0, model.lines.length - 1, 9999);
+              const unionRect = sel ? sel.unionRect : getDomSelectionUnionRect();
+              const txt = sel ? sel.text : model.lines.map((l) => l.text).join('\\n');
               showFloatingEditBar(unionRect ? unionRect.right : 180, unionRect ? unionRect.bottom : 180, txt, { anchorRect: unionRect, source: 'image' });
             })()`);
             await new Promise((r) => setTimeout(r, 240));
@@ -4528,7 +4555,7 @@ function startTestControlServer(port) {
                 : true;
               return {
                 windowSize: { w: window.innerWidth, h: window.innerHeight },
-                boxCount: document.querySelectorAll('#studio-ocr-layer .studio-ocr-box').length,
+                boxCount: document.querySelectorAll('#studio-ocr-layer .ocr-line-guide').length,
                 pane: { left: paneR.left, right: paneR.right, width: paneR.width },
                 unionRect,
                 editB: { left: ebR.left, top: ebR.top, right: ebR.right, bottom: ebR.bottom, width: ebR.width, height: ebR.height },
@@ -4615,6 +4642,484 @@ function startTestControlServer(port) {
             res.end(JSON.stringify({ ok: true, settledMetrics, chunkMetrics, f2Metrics, prefsMetrics }));
           } finally {
             try { if (pw && !pw.isDestroyed()) pw.close(); } catch {}
+            try {
+              sw.setBounds(origBounds);
+              sw.hide();
+            } catch {}
+            try { applyThemePreference(origThemePref); } catch {}
+          }
+          return;
+        }
+        if (req.url === "/test-ocr-live-selection-e2e") {
+          const outDir = parsed.outDir;
+          if (outDir) fs.mkdirSync(outDir, { recursive: true });
+          const sw = showStudioWindow();
+          if (sw.webContents.isLoading() || !sw.webContents.getURL()) {
+            await new Promise((r) => sw.webContents.once("did-finish-load", r));
+          }
+          const origBounds = sw.getBounds();
+          const origThemePref = config.general?.theme || "light";
+          const origSearchCfg = JSON.parse(JSON.stringify(config.search || {}));
+          const preExistingTabIds = new Set(searchTabs.keys());
+          const prevActiveTabId = activeSearchTabId;
+          let pinRec = null;
+
+          try {
+            const failures = [];
+            const check = (cond, label) => {
+              if (!cond) failures.push(label);
+            };
+
+            // Configure a local focus-stealing search page (simulates Google/DeepL focusing <input> on load!)
+            const focusStealHtml = encodeURIComponent(
+              `<!doctype html><html><body style="margin:0;background:#1c1c1e;color:#f5f5f7;font-family:sans-serif;padding:20px;">` +
+              `<div style="font-size:13px;opacity:0.7;margin-bottom:8px;">Local Auto-Focus Search Target</div>` +
+              `<input id="q" style="width:90%;padding:10px;border-radius:8px;border:1px solid #444;background:#2c2c2e;color:#fff;" value="focused" />` +
+              `<div id="qtext" style="margin-top:12px;font-size:14px;"></div>` +
+              `<script>document.getElementById('qtext').textContent=location.hash;const inp=document.getElementById('q');inp.focus();setTimeout(()=>inp.focus(),60);</script>` +
+              `</body></html>`
+            );
+            config.search = {
+              ...(config.search || {}),
+              autoSelectSearch: true,
+              openInBuiltinTab: true,
+              defaultSearchEngine: "local_focus_test",
+              defaultTranslateEngine: "local_tr_test",
+              engines: [
+                {
+                  id: "local_focus_test",
+                  name: "LocalFocusSearch",
+                  type: "search",
+                  url: `data:text/html;charset=utf-8,${focusStealHtml}#q=%s`
+                },
+                {
+                  id: "deepl",
+                  name: "DeepLTest",
+                  type: "translate",
+                  url: `data:text/html;charset=utf-8,${focusStealHtml}#tr=%s`
+                },
+                ...((origSearchCfg.engines || []).filter((e) => e.id !== "local_focus_test" && e.id !== "deepl"))
+              ]
+            };
+
+            sw.setBounds({ x: origBounds.x, y: origBounds.y, width: 1180, height: 720 });
+            applyThemePreference("dark");
+            sw.focus();
+            await sw.webContents.executeJavaScript(`(() => {
+              window.__e2eHostBlurCount = 0;
+              if (!window.__e2eHostBlurHooked) {
+                window.__e2eHostBlurHooked = true;
+                window.addEventListener('blur', () => { window.__e2eHostBlurCount = (window.__e2eHostBlurCount || 0) + 1; });
+              }
+            })()`);
+
+            // --- PART A: Downscaled Studio 2-Column + Spanning Header OCR Drag (5 CSS px left of char 0) ---
+            sw.webContents.send("studio-load-task", {
+              mode: "image-ocr",
+              imageDataUrl: parsed.twoColImageDataUrl,
+              config,
+              resolvedTheme: "dark"
+            });
+
+            const tWait0 = Date.now();
+            let studioGuides = 0;
+            while (Date.now() - tWait0 < 15000) {
+              studioGuides = await sw.webContents.executeJavaScript(
+                `document.querySelectorAll('#studio-ocr-layer .ocr-line-guide').length`
+              );
+              if (studioGuides >= 4) break;
+              await new Promise((r) => setTimeout(r, 140));
+            }
+            if (studioGuides < 4) {
+              res.end(JSON.stringify({ ok: false, error: "studio-ocr-insufficient-guides", studioGuides }));
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 200));
+
+            await sw.webContents.executeJavaScript(`(() => {
+              const lp = document.getElementById('left-pane');
+              lp.style.width = '460px';
+              reportBrowserSlotBounds({ sync: true });
+            })()`);
+            await new Promise((r) => setTimeout(r, 90));
+
+            const studioDragPlan = await sw.webContents.executeJavaScript(`(() => {
+              window.__e2eHostBlurCount = 0;
+              const r = document.getElementById('studio-ocr-layer').getBoundingClientRect();
+              const model = studioOcrSelection.getModel();
+              // Find rightmost non-banner reading block (main paragraph column)
+              const nonBannerBlocks = model.blocks.filter((b) => !b.isSpanningBanner);
+              const rightBlk = [...(nonBannerBlocks.length ? nonBannerBlocks : model.blocks)].sort((a, b) => b.minX - a.minX)[0];
+              const firstLn = rightBlk.lines[0];
+              const lastLn = rightBlk.lines[rightBlk.lines.length - 1];
+              const toClient = (ix, iy) => ({
+                x: Math.round(r.left + (ix / model.natW) * r.width),
+                y: Math.round(r.top + (iy / model.natH) * r.height)
+              });
+              const char0Client = toClient(firstLn.x0, firstLn.y0 + firstLn.hPx * 0.5);
+              // Offset 5 CSS pixels LEFT of char 0 (tests P1-3 screen-pixel lead-in on downscaled image!)
+              const startPt = { x: char0Client.x - 5, y: char0Client.y };
+              const midPt = toClient(firstLn.x0 + firstLn.wPx * 0.45, (firstLn.cy + lastLn.cy) * 0.5);
+              const endPt = toClient(lastLn.x0 + lastLn.wPx * 0.42, lastLn.y0 + lastLn.hPx * 0.55);
+              return {
+                displayScale: Number((r.width / model.natW).toFixed(3)),
+                blockCount: model.blocks.length,
+                rightLineCount: rightBlk.lines.length,
+                firstLineText: firstLn.text,
+                startPt,
+                midPt,
+                endPt
+              };
+            })()`);
+
+            await new Promise((r) => setTimeout(r, 80));
+            sw.webContents.sendInputEvent({ type: "mouseMove", x: studioDragPlan.startPt.x, y: studioDragPlan.startPt.y });
+            sw.webContents.sendInputEvent({
+              type: "mouseDown",
+              button: "left",
+              x: studioDragPlan.startPt.x,
+              y: studioDragPlan.startPt.y,
+              clickCount: 1
+            });
+            for (const pt of [studioDragPlan.midPt, studioDragPlan.endPt]) {
+              sw.webContents.sendInputEvent({ type: "mouseMove", button: "left", x: pt.x, y: pt.y });
+              await new Promise((r) => setTimeout(r, 35));
+            }
+            sw.webContents.sendInputEvent({
+              type: "mouseUp",
+              button: "left",
+              x: studioDragPlan.endPt.x,
+              y: studioDragPlan.endPt.y,
+              clickCount: 1
+            });
+
+            await new Promise((r) => setTimeout(r, 260));
+            const activeTab = activeSearchTabId ? searchTabs.get(activeSearchTabId) : null;
+            // Explicitly focus the child WebContentsView (just as Google/DeepL autofocus steals focus from Studio's host DOM!)
+            if (activeTab && activeTab.view && !activeTab.view.webContents.isDestroyed()) {
+              activeTab.view.webContents.focus();
+            }
+            await new Promise((r) => setTimeout(r, 320));
+
+            let viewInputFocused = false;
+            let dispatchedHash = "";
+            if (activeTab && activeTab.view && !activeTab.view.webContents.isDestroyed()) {
+              try {
+                const vState = await activeTab.view.webContents.executeJavaScript(
+                  `({ activeTag: document.activeElement?.tagName || '', hash: decodeURIComponent(location.hash || '') })`
+                );
+                viewInputFocused = vState.activeTag === "INPUT";
+                dispatchedHash = vState.hash;
+              } catch {}
+            }
+
+            const studioAfterSelect = await sw.webContents.executeJavaScript(`(() => {
+              const eb = document.getElementById('edit_b');
+              const ebR = eb.getBoundingClientRect();
+              const paneR = document.getElementById('left-pane').getBoundingClientRect();
+              const unionRect = studioOcrSelection.getSelectionClientUnionRect();
+              const overlaps = unionRect
+                ? !(ebR.bottom <= unionRect.top + 0.5 || ebR.top >= unionRect.bottom - 0.5 || ebR.right <= unionRect.left + 0.5 || ebR.left >= unionRect.right - 0.5)
+                : true;
+              return {
+                hostBlurCount: window.__e2eHostBlurCount || 0,
+                selectedText: studioOcrSelection.getSelectedText(),
+                quadCount: document.querySelectorAll('#studio-ocr-layer .ocr-sel-quad').length,
+                editBVisibleAfter560ms: !eb.classList.contains('hidden') && ebR.width > 80 && ebR.height > 24,
+                editBOverlapsSelection: overlaps,
+                editBClippedRight: ebR.right > paneR.right - 2,
+                manualSearchValue: document.getElementById('manual-search-input').value
+              };
+            })()`);
+
+            if (outDir) {
+              const snapStudio = await sw.webContents.capturePage();
+              fs.writeFileSync(path.join(outDir, "qa_v126_studio_2col_autosearch.png"), snapStudio.toPNG());
+            }
+
+            // Now simulate a REAL physical mouse click inside the right-hand WebContentsView -> #edit_b MUST dismiss!
+            let editBHiddenAfterWebviewClick = false;
+            if (activeTab && activeTab.view && !activeTab.view.webContents.isDestroyed()) {
+              activeTab.view.webContents.sendInputEvent({ type: "mouseDown", button: "left", x: 40, y: 40, clickCount: 1 });
+              activeTab.view.webContents.sendInputEvent({ type: "mouseUp", button: "left", x: 40, y: 40, clickCount: 1 });
+              await new Promise((r) => setTimeout(r, 90));
+              editBHiddenAfterWebviewClick = await sw.webContents.executeJavaScript(
+                `document.getElementById('edit_b').classList.contains('hidden')`
+              );
+            }
+
+            // Verify P2-10: In "段落" mode on the 2-column image, selecting left-column row 2 ("Qwen") highlights on image!
+            const paraSyncCheck = await sw.webContents.executeJavaScript(`(() => {
+              const ed = document.getElementById('ocr-editor');
+              const idx = ed.value.indexOf('Qwen');
+              if (idx < 0) return { foundInEditor: false, syncQuadCount: 0 };
+              ed.focus();
+              ed.setSelectionRange(idx, idx + 4);
+              evaluateEditorSelection();
+              return {
+                foundInEditor: true,
+                syncQuadCount: document.querySelectorAll('#studio-ocr-layer .ocr-sync-quad').length
+              };
+            })()`);
+
+            // Verify P1-4: Long (>4,200 char) selection with translate engine MUST NOT overwrite unselected editor content!
+            const longSelPreserveCheck = await sw.webContents.executeJavaScript(`(() => {
+              const ed = document.getElementById('ocr-editor');
+              const fullDoc = 'KEEP_HEAD_MARKER\\n' + '译'.repeat(4320) + '\\nKEEP_TAIL_MARKER';
+              ed.value = fullDoc;
+              updateCharCount();
+              const selControl = document.getElementById('engine-select');
+              selControl.value = 'deepl';
+              selectedEngineId = 'deepl';
+              const sIdx = fullDoc.indexOf('译');
+              ed.focus();
+              ed.setSelectionRange(sIdx, sIdx + 4300);
+              evaluateEditorSelection();
+              return {
+                headPreserved: ed.value.startsWith('KEEP_HEAD_MARKER'),
+                tailPreserved: ed.value.endsWith('KEEP_TAIL_MARKER'),
+                lengthPreserved: ed.value.length === fullDoc.length,
+                editBStillVisible: !document.getElementById('edit_b').classList.contains('hidden')
+              };
+            })()`);
+
+            // --- PART B: Paster Floating Pin Anti-Flicker Jitter + Zero-Overlap #sel-bar + Focus Guard + Esc Clear ---
+            pinRec = await createPinWindow({
+              kind: "image",
+              imageDataUrl: parsed.pinImageDataUrl,
+              autoOcr: true
+            });
+            const pw = pinRec.win;
+            const pWait0 = Date.now();
+            let pinGuides = 0;
+            while (Date.now() - pWait0 < 15000) {
+              if (pw.isDestroyed()) break;
+              pinGuides = await pw.webContents.executeJavaScript(
+                `typeof ocrEnabled !== 'undefined' && ocrEnabled ? document.querySelectorAll('#ocr-layer .ocr-line-guide').length : 0`
+              );
+              if (pinGuides >= 3) break;
+              await new Promise((r) => setTimeout(r, 140));
+            }
+            if (pinGuides < 3) {
+              res.end(JSON.stringify({ ok: false, error: "pin-ocr-insufficient-guides", pinGuides }));
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 180));
+            pw.focus();
+            await new Promise((r) => setTimeout(r, 60));
+
+            const pinPlan = await pw.webContents.executeJavaScript(`(() => {
+              window.__pinQuadMutations = 0;
+              const qLayer = document.querySelector('#ocr-layer .ocr-live-quads');
+              new MutationObserver(() => { window.__pinQuadMutations++; }).observe(qLayer, { childList: true, subtree: true });
+              // Map directly from #ocr-layer bounding rect (accounts for object-fit: contain letterboxing!)
+              const layerR = document.getElementById('ocr-layer').getBoundingClientRect();
+              const model = pinOcrSelection.getModel();
+              const ln1 = model.lines[Math.min(1, model.lines.length - 2)];
+              const ln2 = model.lines[model.lines.length - 1];
+              const toClient = (ix, iy) => ({
+                x: Math.round(layerR.left + (ix / model.natW) * layerR.width),
+                y: Math.round(layerR.top + (iy / model.natH) * layerR.height)
+              });
+              const startPt = toClient(ln1.x0 + ln1.wPx * 0.28, ln1.cy);
+              const targetPt = toClient(ln2.x0 + ln2.wPx * 0.55, ln2.cy);
+              const gapMidY = Math.round(layerR.top + (((ln1.maxY + ln2.minY) * 0.5) / model.natH) * layerR.height);
+              return { startPt, targetPt, gapMidY };
+            })()`);
+
+            pw.webContents.sendInputEvent({ type: "mouseMove", x: pinPlan.startPt.x, y: pinPlan.startPt.y });
+            pw.webContents.sendInputEvent({
+              type: "mouseDown",
+              button: "left",
+              x: pinPlan.startPt.x,
+              y: pinPlan.startPt.y,
+              clickCount: 1
+            });
+            pw.webContents.sendInputEvent({
+              type: "mouseMove",
+              button: "left",
+              x: pinPlan.targetPt.x,
+              y: pinPlan.targetPt.y
+            });
+            await new Promise((r) => setTimeout(r, 60));
+
+            const duringDragState = await pw.webContents.executeJavaScript(`({
+              isSelectingClass: document.getElementById('pin-frame').classList.contains('is-selecting-ocr'),
+              hoverBarOpacity: getComputedStyle(document.getElementById('hover-bar')).opacity,
+              mutationsBeforeJitter: window.__pinQuadMutations
+            })`);
+
+            // Oscillate 8 times right across the inter-line gap midpoint to verify 0 flicker mutations!
+            for (const dy of [-2, 1, -1, 2, -2, 1, 0, 2]) {
+              pw.webContents.sendInputEvent({
+                type: "mouseMove",
+                button: "left",
+                x: pinPlan.targetPt.x,
+                y: pinPlan.gapMidY + dy
+              });
+              await new Promise((r) => setTimeout(r, 28));
+            }
+            const mutationsAfterJitter = await pw.webContents.executeJavaScript(`window.__pinQuadMutations`);
+            const jitterFlickerMutations = mutationsAfterJitter - duringDragState.mutationsBeforeJitter;
+
+            pw.webContents.sendInputEvent({
+              type: "mouseUp",
+              button: "left",
+              x: pinPlan.targetPt.x,
+              y: pinPlan.gapMidY + 2,
+              clickCount: 1
+            });
+            await new Promise((r) => setTimeout(r, 200));
+            const pinFocusedWhenStudioVisible = pw.isFocused();
+
+            const pinAfterCommit = await pw.webContents.executeJavaScript(`(() => {
+              const sb = document.getElementById('sel-bar');
+              const sbR = sb.getBoundingClientRect();
+              const unionRect = pinOcrSelection.getSelectionClientUnionRect();
+              const overlaps = unionRect
+                ? !(sbR.bottom <= unionRect.top + 0.5 || sbR.top >= unionRect.bottom - 0.5 || sbR.right <= unionRect.left + 0.5 || sbR.left >= unionRect.right - 0.5)
+                : true;
+              return {
+                selectedText: pinOcrSelection.getSelectedText(),
+                quadCount: document.querySelectorAll('#ocr-layer .ocr-sel-quad').length,
+                selBarVisible: !sb.classList.contains('hidden') && sbR.width > 80 && sbR.height > 20,
+                selBarRect: { left: sbR.left, top: sbR.top, right: sbR.right, bottom: sbR.bottom },
+                unionRect,
+                selBarOverlapsSelection: overlaps,
+                nobrVisible: !document.getElementById('sb-nobr').classList.contains('hidden')
+              };
+            })()`);
+
+            if (outDir) {
+              const snapPin = await pw.webContents.capturePage();
+              fs.writeFileSync(path.join(outDir, "qa_v126_paster_selection.png"), snapPin.toPNG());
+            }
+
+            // Test P1-6 foreground focus preservation across Hidden, Minimized, and External-Browser modes!
+            sw.hide();
+            await new Promise((r) => setTimeout(r, 60));
+            pw.focus();
+            await new Promise((r) => setTimeout(r, 50));
+            openSearchInStudio({ query: "hidden-focus-check", focusWindow: false });
+            await new Promise((r) => setTimeout(r, 90));
+            const pinFocusedWhenStudioHidden = pw.isFocused() && sw.isVisible();
+
+            sw.minimize();
+            await new Promise((r) => setTimeout(r, 90));
+            pw.focus();
+            await new Promise((r) => setTimeout(r, 50));
+            openSearchInStudio({ query: "minimized-focus-check", focusWindow: false });
+            await new Promise((r) => setTimeout(r, 90));
+            const pinFocusedWhenStudioMinimized = pw.isFocused() && sw.isMinimized();
+            sw.restore();
+
+            config.search.openInBuiltinTab = false;
+            config.search.__testForceExternalMode = true;
+            pw.focus();
+            await new Promise((r) => setTimeout(r, 40));
+            const extRes = openSearchInStudio({ query: "external-focus-check", focusWindow: false });
+            const pinFocusedInExternalMode = pw.isFocused() && extRes?.mode === "external-deferred-preserve-focus";
+            config.search.openInBuiltinTab = true;
+            delete config.search.__testForceExternalMode;
+
+            // First Escape MUST clear selection & hide #sel-bar WITHOUT closing the Pin (and repeated Esc keydown must NOT close Pin)!
+            pw.focus();
+            await new Promise((r) => setTimeout(r, 40));
+            pw.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+            pw.webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+            await new Promise((r) => setTimeout(r, 90));
+            const pinAliveAfterFirstEsc = !pw.isDestroyed();
+            const pinClearedAfterFirstEsc = pinAliveAfterFirstEsc
+              ? await pw.webContents.executeJavaScript(
+                  `document.getElementById('sel-bar').classList.contains('hidden') && !pinOcrSelection.getSelectedText()`
+                )
+              : false;
+
+            // Second Escape (with no selection active) MUST close the Pin!
+            if (pinAliveAfterFirstEsc) {
+              pw.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+              pw.webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+              await new Promise((r) => setTimeout(r, 120));
+            }
+            const pinClosedAfterSecondEsc = pw.isDestroyed();
+
+            const focusChecks = {
+              pinFocusedWhenStudioVisible,
+              pinFocusedWhenStudioHidden,
+              pinFocusedWhenStudioMinimized,
+              pinFocusedInExternalMode
+            };
+
+            check(studioDragPlan.blockCount >= 3, `expected >=3 blocks (title + 2 cols), got ${studioDragPlan.blockCount}`);
+            check(studioDragPlan.displayScale <= 0.45, `expected downscaled <=0.45x image, got ${studioDragPlan.displayScale}`);
+            check(viewInputFocused, "WebContentsView input not focused");
+            check(studioAfterSelect.hostBlurCount >= 1, `Studio host window did not record blur (${studioAfterSelect.hostBlurCount})`);
+            check(studioAfterSelect.editBVisibleAfter560ms, "#edit_b vanished after autoSelectSearch + host blur");
+            check(!studioAfterSelect.editBOverlapsSelection, "#edit_b overlapped selected quads");
+            check(!studioAfterSelect.editBClippedRight, "#edit_b clipped right edge");
+            check(studioAfterSelect.selectedText.startsWith("为了"), `start char drifted: ${studioAfterSelect.selectedText}`);
+            check(
+              !studioAfterSelect.selectedText.includes("Qwen") &&
+                !studioAfterSelect.selectedText.includes("1天前") &&
+                !studioAfterSelect.selectedText.includes("通栏标题"),
+              `cross-column or header pollution: ${studioAfterSelect.selectedText}`
+            );
+            check(editBHiddenAfterWebviewClick, "#edit_b did not hide on physical WebContentsView click");
+            check(paraSyncCheck.foundInEditor && paraSyncCheck.syncQuadCount >= 1, "P2-10 paragraph editor-to-image highlight sync failed");
+            check(
+              longSelPreserveCheck.headPreserved &&
+                longSelPreserveCheck.tailPreserved &&
+                longSelPreserveCheck.lengthPreserved &&
+                longSelPreserveCheck.editBStillVisible,
+              "P1-4 long translate selection clobbered unselected editor content"
+            );
+            check(duringDragState.isSelectingClass && Number(duringDragState.hoverBarOpacity) === 0, "#hover-bar visible during Pin drag");
+            check(jitterFlickerMutations === 0, `Pin inter-line jitter caused ${jitterFlickerMutations} DOM mutations`);
+            check(pinAfterCommit.selBarVisible && !pinAfterCommit.selBarOverlapsSelection, "Pin #sel-bar missing or overlapping selection");
+            check(
+              pinFocusedWhenStudioVisible &&
+                pinFocusedWhenStudioHidden &&
+                pinFocusedWhenStudioMinimized &&
+                pinFocusedInExternalMode,
+              `Pin focus check failed: ${JSON.stringify(focusChecks)}`
+            );
+            check(pinAliveAfterFirstEsc && pinClearedAfterFirstEsc && pinClosedAfterSecondEsc, "Pin Escape two-stage lifecycle failed");
+
+            res.end(
+              JSON.stringify({
+                ok: failures.length === 0,
+                failures,
+                studioDragPlan,
+                viewInputFocused,
+                dispatchedHash,
+                studioAfterSelect,
+                editBHiddenAfterWebviewClick,
+                paraSyncCheck,
+                longSelPreserveCheck,
+                duringDragState,
+                jitterFlickerMutations,
+                pinAfterCommit,
+                focusChecks,
+                pinAliveAfterFirstEsc,
+                pinClearedAfterFirstEsc,
+                pinClosedAfterSecondEsc
+              })
+            );
+          } finally {
+            try {
+              if (pinRec && pinRec.win && !pinRec.win.isDestroyed()) pinRec.win.close();
+            } catch {}
+            try {
+              for (const id of Array.from(searchTabs.keys())) {
+                if (!preExistingTabIds.has(id)) {
+                  closeStudioSearchTabById(id, { syncUi: false });
+                }
+              }
+              activeSearchTabId = prevActiveTabId && searchTabs.has(prevActiveTabId) ? prevActiveTabId : null;
+              syncActiveSearchTabBounds();
+              broadcastTabsToStudio();
+            } catch {}
+            config.search = origSearchCfg;
             try {
               sw.setBounds(origBounds);
               sw.hide();

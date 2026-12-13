@@ -7,6 +7,12 @@ const { fileURLToPath, pathToFileURL } = require("url");
 const { ipcRenderer } = require("electron");
 const { formatAiTranslateQuery } = require("../config");
 const { readPngDimensions, slicePngBufferForOcr } = require("../scroll-stitcher");
+const {
+  buildSpatialOcrModel,
+  buildParagraphsFromSpatialModel,
+  attachOcrLiveSelection,
+  smartCleanNewlines
+} = require("../ocr-live-selection");
 const ort = require("onnxruntime-node");
 const localOCR = require("esearch-ocr");
 const DiffMatchPatch = require("diff-match-patch");
@@ -84,6 +90,7 @@ let translateChunks = [];
 let activeChunkIdx = -1;
 let studioToastTimer = null;
 let selectionTimerId = null;
+let autoSearchCommitTimer = null;
 let selectionEvalSeq = 0;
 
 function showStudioToast(msg, durationMs = 2600) {
@@ -410,7 +417,7 @@ function resetImageOcrContext() {
   ocrImg.onload = null;
   ocrImg.onerror = null;
   ocrImg.removeAttribute("src");
-  studioOcrLayer.innerHTML = "";
+  if (studioOcrSelection) studioOcrSelection.setModel(null);
   imgStage.classList.add("hidden");
   if (imgFooter) imgFooter.classList.add("hidden");
   imgEmpty.classList.remove("hidden");
@@ -452,11 +459,9 @@ function applyConfigToUi(opts = {}) {
       chip.className = "bp-chip";
       chip.textContent = eng.name;
       chip.addEventListener("click", () => {
-        const q =
-          !editB.classList.contains("hidden") && activeSelectionText
-            ? activeSelectionText
-            : ocrEditor.value.trim() || manualSearchInput.value.trim();
-        if (q) dispatchSearchOrTranslate(q, { engineId: eng.id, newTab: true });
+        const fromSel = Boolean(!editB.classList.contains("hidden") && activeSelectionText);
+        const q = fromSel ? activeSelectionText : ocrEditor.value.trim() || manualSearchInput.value.trim();
+        if (q) dispatchSearchOrTranslate(q, { engineId: eng.id, newTab: true, fromSelection: fromSel });
       });
       bpQuickEngines.appendChild(chip);
     }
@@ -878,6 +883,15 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
   currentTaskKind = "image-ocr";
   leftPane.classList.remove("translate-text-mode");
   clearTranslateChunks(false);
+  // Immediately purge previous image's OCR model & state so stale text is NEVER hit-testable during async OCR or on failure!
+  currentLines = [];
+  currentParagraphs = [];
+  studioOcrSelection.cancelDrag({ clear: true, silent: true });
+  studioOcrSelection.setModel(null);
+  clearOcrModeHighlight();
+  ocrEditor.value = "";
+  updateCharCount();
+
   currentImageDataUrl = imageDataUrl || "";
   currentImageFilePath = opts.imageFilePath || "";
   lastAutoSearchedText = "";
@@ -912,10 +926,13 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
     });
     if (mySeq !== activeTaskSeq) return;
     currentLines = res.lines;
-    currentParagraphs = res.paragraphs;
 
     renderStudioOcrOverlay();
-    let txt = paragraphMode ? currentParagraphs.join("\n") : currentLines.map((l) => l.text).join("\n");
+    const spatialModel = studioOcrSelection.getModel();
+    const orderedLines = spatialModel?.lines || currentLines;
+    const spatialParas = spatialModel && spatialModel.blocks.length > 0 ? buildParagraphsFromSpatialModel(spatialModel) : [];
+    currentParagraphs = spatialParas.length > 0 ? spatialParas : res.paragraphs;
+    let txt = paragraphMode ? currentParagraphs.join("\n") : orderedLines.map((l) => l.text).join("\n");
     const autoCleaned = Boolean(config.ocr?.autoRemoveNewlines);
     if (autoCleaned) {
       txt = smartCleanNewlines(txt);
@@ -954,121 +971,90 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
   }
 }
 
+const studioOcrSelection = attachOcrLiveSelection({
+  layerEl: studioOcrLayer,
+  clientToImagePoint(clientX, clientY) {
+    const r = studioOcrLayer.getBoundingClientRect();
+    if (!r || r.width <= 1 || r.height <= 1) return null;
+    const natW = ocrImg.naturalWidth || 1;
+    const natH = ocrImg.naturalHeight || 1;
+    return {
+      x: ((clientX - r.left) / r.width) * natW,
+      y: ((clientY - r.top) / r.height) * natH,
+      pxPerCssPx: Math.max(natW / r.width, natH / r.height)
+    };
+  },
+  canStartSelection(e) {
+    return !e.altKey && !imgStage.classList.contains("alt-drag-mode");
+  },
+  onHoverStateChange(isHovering) {
+    studioOcrLayer.draggable = !isHovering && !studioOcrSelection.isDragging();
+  },
+  onDragStateChange(isDragging) {
+    studioOcrLayer.draggable = !isDragging && !studioOcrSelection.isHoveringText();
+    if (isDragging) {
+      if (document.activeElement === ocrEditor || document.activeElement === manualSearchInput) {
+        if (document.activeElement === ocrEditor) {
+          ocrEditor.setSelectionRange(ocrEditor.selectionStart, ocrEditor.selectionStart);
+        }
+        document.activeElement.blur();
+      }
+      hideFloatingEditBar({ clearSelection: false });
+    }
+  },
+  onSelectionCommit({ text, unionRect, clientX, clientY, clickCount }) {
+    if (!text) {
+      hideFloatingEditBar({ clearSelection: true });
+      return;
+    }
+    if (document.activeElement === ocrEditor || document.activeElement === manualSearchInput) {
+      if (document.activeElement === ocrEditor) {
+        ocrEditor.setSelectionRange(ocrEditor.selectionStart, ocrEditor.selectionStart);
+      }
+      document.activeElement.blur();
+    }
+    showFloatingEditBar(clientX, clientY, text, { anchorRect: unionRect, source: "image", clickCount: clickCount || 1 });
+  },
+  onSelectionClear() {
+    hideFloatingEditBar({ clearSelection: true });
+  }
+});
+
+// Keep empty-space image drag-to-search working on #studio-ocr-layer when pointer is NOT over text lines
+studioOcrLayer.draggable = true;
+
 function renderStudioOcrOverlay() {
-  studioOcrLayer.innerHTML = "";
   const natW = ocrImg.naturalWidth || 1;
   const natH = ocrImg.naturalHeight || 1;
-
-  const probe = document.createElement("span");
-  probe.style.cssText = "position:fixed;left:-9999px;top:-9999px;font-size:16px;white-space:nowrap;visibility:hidden;";
-  document.body.appendChild(probe);
-
-  currentLines.forEach((item, idx) => {
-    const b = item.box;
-    if (!b || b.length < 4 || !item.text) return;
-    const x0 = b[0][0], y0 = b[0][1];
-    const x1 = b[1][0], y1 = b[1][1];
-    const x3 = b[3][0], y3 = b[3][1];
-    const wPx = Math.hypot(x1 - x0, y1 - y0);
-    const hPx = Math.hypot(x3 - x0, y3 - y0);
-    const angleDeg = (Math.atan2(y1 - y0, x1 - x0) * 180) / Math.PI;
-
-    probe.textContent = item.text;
-    const base16W = Math.max(8, probe.getBoundingClientRect().width);
-
-    const p = document.createElement("p");
-    p.className = "studio-ocr-box";
-    p.dataset.idx = String(idx);
-    p.dataset.base16w = String(base16W);
-    p.textContent = item.text;
-    p.style.left = `${(x0 / natW) * 100}%`;
-    p.style.top = `${(y0 / natH) * 100}%`;
-    p.style.width = `${(wPx / natW) * 100}%`;
-    p.style.height = `${(hPx / natH) * 100}%`;
-    p.style.transform = `rotate(${angleDeg.toFixed(2)}deg)`;
-    studioOcrLayer.appendChild(p);
-  });
-
-  probe.remove();
-  requestAnimationFrame(fitStudioOverlayFonts);
-}
-
-function fitStudioOverlayFonts() {
-  studioOcrLayer.querySelectorAll(".studio-ocr-box").forEach((p) => {
-    const w = p.offsetWidth;
-    const base = Number(p.dataset.base16w || 16);
-    if (w > 2 && base > 0) {
-      p.style.fontSize = `${Math.max(8, (16 * w) / base).toFixed(1)}px`;
-      p.style.lineHeight = `${Math.max(10, p.offsetHeight)}px`;
-    }
-  });
+  const spatialModel = buildSpatialOcrModel(currentLines, natW, natH);
+  studioOcrSelection.setModel(spatialModel);
 }
 
 window.addEventListener("resize", () => {
-  requestAnimationFrame(fitStudioOverlayFonts);
   reportBrowserSlotBounds({ sync: true });
 });
 
-new ResizeObserver(() => requestAnimationFrame(fitStudioOverlayFonts)).observe(imgStage);
-
 function syncTextareaSelectionToImageHighlight(selStart, selEnd) {
-  if (!CSS || !CSS.highlights) return;
-  CSS.highlights.delete("ocr-sync");
-  if (selEnd <= selStart || currentLines.length === 0) return;
-
-  const editorText = ocrEditor.value;
-  const boxes = Array.from(studioOcrLayer.querySelectorAll(".studio-ocr-box"));
-  if (boxes.length === 0) return;
-
-  let rawStream = "";
-  const nodeSpans = [];
-  for (const box of boxes) {
-    const t = box.textContent || "";
-    const textNode = box.firstChild;
-    if (textNode) {
-      nodeSpans.push({ node: textNode, start: rawStream.length, end: rawStream.length + t.length });
-    }
-    rawStream += t;
+  const model = studioOcrSelection.getModel();
+  if (!model || selEnd <= selStart || currentLines.length === 0) {
+    studioOcrSelection.highlightStreamOffsets(0, 0);
+    return;
   }
-
-  const diffs = dmp.diff_main(editorText, rawStream);
+  const editorText = ocrEditor.value;
+  if (!model.rawStream) return;
+  const diffs = dmp.diff_main(editorText, model.rawStream);
   const rawStart = dmp.diff_xIndex(diffs, selStart);
   const rawEnd = dmp.diff_xIndex(diffs, selEnd);
-  if (rawEnd <= rawStart) return;
-
-  const ranges = [];
-  for (const sp of nodeSpans) {
-    const s = Math.max(sp.start, rawStart);
-    const e = Math.min(sp.end, rawEnd);
-    if (e > s) {
-      const r = new Range();
-      r.setStart(sp.node, s - sp.start);
-      r.setEnd(sp.node, e - sp.start);
-      ranges.push(r);
-    }
+  if (rawEnd <= rawStart) {
+    studioOcrSelection.highlightStreamOffsets(0, 0);
+    return;
   }
-  if (ranges.length > 0) {
-    CSS.highlights.set("ocr-sync", new Highlight(...ranges));
-  }
+  studioOcrSelection.highlightStreamOffsets(rawStart, rawEnd);
 }
 
 /* =========================================================================
  * 3. Select-to-Search (#edit_b Liquid Glass Popover)
  * ========================================================================= */
-const CJK_OR_FULLWIDTH_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
-
-// Single-pass newline boundary cleaner: handles consecutive single-char lines ("甲\n乙\n丙" -> "甲乙丙", "a\nb\nc" -> "a b c")
-function smartCleanNewlines(str) {
-  const normalized = String(str || "").replace(/\r\n/g, "\n").trim();
-  if (!normalized) return "";
-  return normalized.replace(/[ \t]*\n+[ \t]*/g, (_match, offset, full) => {
-    const prevCh = offset > 0 ? full[offset - 1] : "";
-    const afterIdx = offset + _match.length;
-    const nextCh = afterIdx < full.length ? full[afterIdx] : "";
-    if (!prevCh || !nextCh) return "";
-    return CJK_OR_FULLWIDTH_RE.test(prevCh) && CJK_OR_FULLWIDTH_RE.test(nextCh) ? "" : " ";
-  });
-}
 
 function resolveEffectiveEngineForDispatch(engineId = null, forceType = null) {
   const engines = config.search?.engines || [];
@@ -1088,22 +1074,28 @@ function resolveEffectiveEngineForDispatch(engineId = null, forceType = null) {
 function triggerSearch(query, { engineId = null, forceType = null, newTab = false } = {}) {
   const clean = String(query || "").trim();
   if (!clean) return;
-  manualSearchInput.value = clean;
+  manualSearchInput.value = clean.replace(/\s*\n+\s*/g, " ");
   const chosenEngine = resolveEffectiveEngineForDispatch(engineId, forceType);
+  // For standard web search engines (Google/Bing/Baidu), clean hard OCR line-wraps ("小时\n候" -> "小时候") while preserving newlines for translate engines!
+  const effectiveId = chosenEngine || config.search?.defaultSearchEngine || "";
+  const isTranslateTarget = Boolean(forceType === "translate" || TRANSLATE_ENGINE_IDS.has(effectiveId));
+  const finalQuery = isTranslateTarget ? clean : smartCleanNewlines(clean);
   ipcRenderer.send("browser-open-search", {
-    query: clean,
+    query: finalQuery,
     engineId: chosenEngine,
     forceType,
     newTab
   });
 }
 
-function dispatchSearchOrTranslate(query, { engineId = null, forceType = null, newTab = false } = {}) {
+function dispatchSearchOrTranslate(query, { engineId = null, forceType = null, newTab = false, fromSelection = false } = {}) {
   const clean = String(query || "").trim();
   if (!clean) return;
   const chosenEngine = resolveEffectiveEngineForDispatch(engineId, forceType);
-  const isTranslateTarget = Boolean(forceType === "translate" || (chosenEngine && TRANSLATE_ENGINE_IDS.has(chosenEngine)));
-  if (isTranslateTarget && autoChunkEnabled && !newTab && clean.length > TRANSLATE_CHUNK_LIMIT) {
+  const effectiveId = chosenEngine || config.search?.defaultSearchEngine || "";
+  const isTranslateTarget = Boolean(forceType === "translate" || TRANSLATE_ENGINE_IDS.has(effectiveId));
+  // Selection-scoped queries MUST NEVER overwrite ocrEditor.value or replace document translateChunks!
+  if (!fromSelection && isTranslateTarget && autoChunkEnabled && !newTab && clean.length > TRANSLATE_CHUNK_LIMIT) {
     handleTranslateTextPipeline(clean, {
       engineId: chosenEngine || config.search?.defaultTranslateEngine || "google_ai_tr",
       focusTextMode: false,
@@ -1144,12 +1136,16 @@ function hideFloatingEditBar({ clearSelection = true } = {}) {
     clearTimeout(selectionTimerId);
     selectionTimerId = null;
   }
+  if (autoSearchCommitTimer) {
+    clearTimeout(autoSearchCommitTimer);
+    autoSearchCommitTimer = null;
+  }
   editB.classList.add("hidden");
   leftPane.classList.remove("has-selection-popover");
   if (clearSelection) {
     activeSelectionText = "";
     lastAutoSearchedText = "";
-    if (CSS && CSS.highlights) CSS.highlights.delete("ocr-sync");
+    studioOcrSelection.clearSelection({ silent: true });
   }
 }
 
@@ -1218,7 +1214,11 @@ function measureTextareaSelectionRect(textarea, selStart, selEnd) {
   return { left: visLeft, top: visTop, right: visRight, bottom: visBottom };
 }
 
-function showFloatingEditBar(clientX, clientY, text, { anchorRect = null, source = "image" } = {}) {
+function showFloatingEditBar(clientX, clientY, text, { anchorRect = null, source = "image", clickCount = 1 } = {}) {
+  if (autoSearchCommitTimer) {
+    clearTimeout(autoSearchCommitTimer);
+    autoSearchCommitTimer = null;
+  }
   activeSelectionText = String(text || "").trim();
   if (!activeSelectionText) {
     hideFloatingEditBar({ clearSelection: true });
@@ -1284,8 +1284,12 @@ function showFloatingEditBar(clientX, clientY, text, { anchorRect = null, source
       top = belowTop;
     } else if (aboveTop >= minTop) {
       top = aboveTop;
+    } else if (imgFooter && !imgFooter.classList.contains("hidden")) {
+      // Full-editor selection in OCR mode -> dock over non-content #img-footer strip (0px over editor text & 0px over header!)
+      const ftRect = imgFooter.getBoundingClientRect();
+      top = Math.max(PAD, Math.min(paneRect.height - barH - PAD, ftRect.bottom - paneRect.top - barH + 2));
     } else {
-      // Selection fills visible editor viewport: dock at bottom edge of left pane (never invade editor header buttons)
+      // Pure text mode: #ocr-editor has 42px bottom padding breathing room at bottom edge
       top = maxTop;
     }
   } else {
@@ -1300,32 +1304,32 @@ function showFloatingEditBar(clientX, clientY, text, { anchorRect = null, source
   leftPane.classList.add("has-selection-popover");
 
   if (autoSelectSearch && activeSelectionText !== lastAutoSearchedText) {
-    lastAutoSearchedText = activeSelectionText;
-    dispatchSearchOrTranslate(activeSelectionText, { newTab: false });
+    if (clickCount === 2) {
+      // Debounce double-click auto-search slightly so a rapid 3rd click (triple-click full line) doesn't double-fire!
+      const targetTxt = activeSelectionText;
+      autoSearchCommitTimer = setTimeout(() => {
+        autoSearchCommitTimer = null;
+        if (!editB.classList.contains("hidden") && autoSelectSearch && activeSelectionText === targetTxt && targetTxt !== lastAutoSearchedText) {
+          lastAutoSearchedText = targetTxt;
+          dispatchSearchOrTranslate(targetTxt, { newTab: false, fromSelection: true });
+        }
+      }, 210);
+    } else {
+      lastAutoSearchedText = activeSelectionText;
+      dispatchSearchOrTranslate(activeSelectionText, { newTab: false, fromSelection: true });
+    }
   }
 }
 
 function getDomSelectionUnionRect() {
-  const selObj = window.getSelection();
-  if (!selObj || selObj.rangeCount === 0) return null;
-  const range = selObj.getRangeAt(0);
-  const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0.5 && r.height > 0.5);
-  if (rects.length > 0) {
-    return {
-      left: Math.min(...rects.map((r) => r.left)),
-      top: Math.min(...rects.map((r) => r.top)),
-      right: Math.max(...rects.map((r) => r.right)),
-      bottom: Math.max(...rects.map((r) => r.bottom))
-    };
-  }
-  const br = range.getBoundingClientRect();
-  return br && (br.width > 0 || br.height > 0) ? br : null;
+  return studioOcrSelection.getSelectionClientUnionRect();
 }
 
 function evaluateEditorSelection(fallbackX = 0, fallbackY = 0) {
   const s = ocrEditor.selectionStart;
   const end = ocrEditor.selectionEnd;
   const sub = ocrEditor.value.slice(s, end).trim();
+  studioOcrSelection.clearSelection({ silent: true });
   syncTextareaSelectionToImageHighlight(s, end);
   if (!sub) {
     hideFloatingEditBar({ clearSelection: true });
@@ -1338,10 +1342,23 @@ function evaluateEditorSelection(fallbackX = 0, fallbackY = 0) {
   showFloatingEditBar(cx, cy, sub, { anchorRect, source: "editor" });
 }
 
-document.addEventListener("mousedown", (e) => {
-  if (editB.classList.contains("hidden")) return;
-  if (e.target.closest("#edit_b") || e.target.closest("#studio-ocr-layer") || e.target === ocrEditor) return;
+document.addEventListener("pointerdown", (e) => {
+  if (editB.classList.contains("hidden") && !studioOcrSelection.getSelectedText()) return;
+  if (
+    e.target.closest("#edit_b") ||
+    e.target.closest("#studio-ocr-layer") ||
+    e.target.closest("#engine-select") ||
+    e.target.closest(".bp-chip") ||
+    e.target === ocrEditor
+  ) {
+    return;
+  }
   hideFloatingEditBar({ clearSelection: true });
+});
+
+// Dismiss #edit_b ONLY when user physically clicks inside right-hand WebContentsView (NEVER on programmatic auto-search focus!)
+ipcRenderer.on("studio-webview-pointerdown", () => {
+  hideFloatingEditBar({ clearSelection: false });
 });
 
 leftPane.addEventListener("mouseup", (e) => {
@@ -1349,7 +1366,8 @@ leftPane.addEventListener("mouseup", (e) => {
     e.target.closest("#edit_b") ||
     e.target.closest(".card-header") ||
     e.target.closest("#img-footer") ||
-    e.target.closest("#chunk-panel")
+    e.target.closest("#chunk-panel") ||
+    e.target.closest("#studio-ocr-layer")
   ) {
     return;
   }
@@ -1364,14 +1382,7 @@ leftPane.addEventListener("mouseup", (e) => {
       evaluateEditorSelection(e.clientX, e.clientY);
       return;
     }
-
-    const domSel = (window.getSelection()?.toString() || "").trim();
-    if (domSel) {
-      const idx = ocrEditor.value.indexOf(domSel);
-      if (idx >= 0) syncTextareaSelectionToImageHighlight(idx, idx + domSel.length);
-      const anchorRect = getDomSelectionUnionRect();
-      showFloatingEditBar(e.clientX, e.clientY, domSel, { anchorRect, source: "image" });
-    } else {
+    if (!studioOcrSelection.getSelectedText()) {
       hideFloatingEditBar({ clearSelection: true });
     }
   }, 20);
@@ -1393,9 +1404,11 @@ ocrEditor.addEventListener("keyup", (e) => {
 imgViewport?.addEventListener("scroll", () => hideFloatingEditBar({ clearSelection: false }), { passive: true });
 ocrEditor?.addEventListener("scroll", () => hideFloatingEditBar({ clearSelection: false }), { passive: true });
 window.addEventListener("resize", () => hideFloatingEditBar({ clearSelection: false }));
+// IMPORTANT: Do NOT hide #edit_b on window.blur! When autoSelectSearch dispatches a query to the right-hand
+// native WebContentsView, Google/DeepL focuses its search box and fires window.blur on the host DOM — hiding
+// #edit_b on window.blur caused #edit_b to flash for ~100ms and vanish!
 window.addEventListener("blur", () => {
   imgStage.classList.remove("alt-drag-mode");
-  hideFloatingEditBar({ clearSelection: true });
 });
 let lastLeftPaneWidth = 0;
 new ResizeObserver(() => {
@@ -1406,23 +1419,54 @@ new ResizeObserver(() => {
   lastLeftPaneWidth = w;
 }).observe(leftPane);
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") hideFloatingEditBar({ clearSelection: true });
+  if (e.key === "Escape") {
+    studioOcrSelection.cancelDrag({ clear: true, silent: true });
+    hideFloatingEditBar({ clearSelection: true });
+    return;
+  }
+  // Support Ctrl+C / Cmd+C for spatial image OCR selection when focus is not inside a text input
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+    const activeEl = document.activeElement;
+    const inTextControl =
+      (activeEl === manualSearchInput && manualSearchInput.selectionEnd > manualSearchInput.selectionStart) ||
+      (activeEl === ocrEditor && ocrEditor.selectionEnd > ocrEditor.selectionStart);
+    const imgSel = studioOcrSelection.getSelectedText();
+    if (!inTextControl && imgSel) {
+      e.preventDefault();
+      ipcRenderer.invoke("clipboard-write-text", imgSel).then(() => {
+        showStudioToast("已复制选中文字", 1400);
+      });
+    }
+  }
+});
+
+document.addEventListener("copy", (e) => {
+  const activeEl = document.activeElement;
+  const inTextControl =
+    (activeEl === manualSearchInput && manualSearchInput.selectionEnd > manualSearchInput.selectionStart) ||
+    (activeEl === ocrEditor && ocrEditor.selectionEnd > ocrEditor.selectionStart);
+  const imgSel = studioOcrSelection.getSelectedText();
+  if (!inTextControl && imgSel && e.clipboardData) {
+    e.clipboardData.setData("text/plain", imgSel);
+    e.preventDefault();
+    showStudioToast("已复制选中文字", 1400);
+  }
 });
 
 document.getElementById("eb-search").addEventListener("click", () => {
-  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { forceType: "search", newTab: false });
+  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { forceType: "search", newTab: false, fromSelection: true });
 });
 document.getElementById("eb-translate").addEventListener("click", () => {
-  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { forceType: "translate", newTab: false });
+  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { forceType: "translate", newTab: false, fromSelection: true });
 });
 document.getElementById("eb-newtab").addEventListener("click", () => {
-  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { newTab: true });
+  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { newTab: true, fromSelection: true });
 });
 document.getElementById("eb-nobr").addEventListener("click", () => {
   if (!activeSelectionText) return;
   const cleaned = smartCleanNewlines(activeSelectionText);
   activeSelectionText = cleaned;
-  dispatchSearchOrTranslate(cleaned, { newTab: false });
+  dispatchSearchOrTranslate(cleaned, { newTab: false, fromSelection: true });
 });
 document.getElementById("eb-copy").addEventListener("click", async () => {
   if (activeSelectionText) {
@@ -1488,6 +1532,7 @@ function startNativeImageDrag(e) {
   }, 1800);
 }
 ocrImg.addEventListener("dragstart", startNativeImageDrag);
+studioOcrLayer.addEventListener("dragstart", startNativeImageDrag);
 imgDragChip.addEventListener("dragstart", startNativeImageDrag);
 
 // Hold Alt to drag image from anywhere (even directly over dense OCR text lines) + Studio productivity shortcuts
@@ -1572,11 +1617,9 @@ engineSelect.addEventListener("change", () => {
   selectedEngineId = engineSelect.value;
   lastAutoSearchedText = "";
   syncEditorToolbarContext();
-  const q =
-    !editB.classList.contains("hidden") && activeSelectionText
-      ? activeSelectionText
-      : manualSearchInput.value.trim();
-  if (q) dispatchSearchOrTranslate(q, { newTab: false });
+  const fromSel = Boolean(!editB.classList.contains("hidden") && activeSelectionText);
+  const q = fromSel ? activeSelectionText : manualSearchInput.value.trim();
+  if (q) dispatchSearchOrTranslate(q, { newTab: false, fromSelection: fromSel });
 });
 
 manualSearchInput.addEventListener("input", () => {
@@ -1614,8 +1657,9 @@ document.getElementById("btn-mode-line").addEventListener("click", (e) => {
   other.classList.remove("active");
   other.setAttribute("aria-selected", "false");
   if (translateChunks.length > 1) clearTranslateChunks(false);
-  if (currentLines.length > 0) {
-    ocrEditor.value = currentLines.map((l) => l.text).join("\n");
+  const orderedLines = studioOcrSelection.getModel()?.lines || currentLines;
+  if (orderedLines.length > 0) {
+    ocrEditor.value = orderedLines.map((l) => l.text).join("\n");
     updateCharCount();
   }
 });
@@ -1672,7 +1716,6 @@ let activeSplitPointerId = null;
 let activeSplitDragSeq = 0;
 let dragSnapshotActive = false;
 let nativeViewHiddenForDrag = false;
-let splitFontRaf = 0;
 let dragUnfreezeTimer = null;
 let lastReportedBrowserKey = "";
 let prewarmedDragSnapshot = null; // { dataUrl, width, height, ts }
@@ -1738,7 +1781,6 @@ function finishSplitDrag() {
     try { splitResizer.releasePointerCapture(activeSplitPointerId); } catch {}
     activeSplitPointerId = null;
   }
-  fitStudioOverlayFonts();
   const finalBounds = readBrowserSlotBoundsPayload();
   lastReportedBrowserKey = `${finalBounds.x},${finalBounds.y},${finalBounds.width},${finalBounds.height},${finalBounds.visible ? 1 : 0}`;
   ipcRenderer.send("browser-drag-end", { dragSeq: finishedSeq, bounds: finalBounds });
@@ -1833,13 +1875,6 @@ function handleSplitPointerMove(e) {
   if (clampedPx === prevWidth) return;
 
   leftPane.style.width = `${((clampedPx / innerWidth) * 100).toFixed(3)}%`;
-
-  if (!splitFontRaf) {
-    splitFontRaf = requestAnimationFrame(() => {
-      splitFontRaf = 0;
-      fitStudioOverlayFonts();
-    });
-  }
 }
 
 window.addEventListener("pointermove", handleSplitPointerMove);

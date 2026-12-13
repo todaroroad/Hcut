@@ -1,6 +1,9 @@
 "use strict";
 
 const { ipcRenderer } = require("electron");
+const { buildSpatialOcrModel, attachOcrLiveSelection, smartCleanNewlines } = require("../ocr-live-selection");
+
+const TRANSLATE_ENGINE_IDS = new Set(["google_ai_tr", "google_tr", "deepl", "baidu_tr", "bing_dict"]);
 
 const pinFrame = document.getElementById("pin-frame");
 const contentWrap = document.getElementById("content-wrap");
@@ -12,7 +15,9 @@ const pinTextCard = document.getElementById("pin-text-card");
 const pinColorCard = document.getElementById("pin-color-card");
 const ocrLayer = document.getElementById("ocr-layer");
 const hudPill = document.getElementById("hud-pill");
+const hoverBar = document.getElementById("hover-bar");
 const selBar = document.getElementById("sel-bar");
+const sbNobrBtn = document.getElementById("sb-nobr");
 const btnLiveOcr = document.getElementById("btn-live-ocr");
 const btnAutoSearch = document.getElementById("btn-auto-search");
 const btnToStudio = document.getElementById("btn-to-studio");
@@ -30,16 +35,21 @@ let isThumbnail = false;
 let savedPreThumbScale = 1.0;
 let isLongScrollPin = false;
 let fullDocH = 180;
+let currentLongContentH = 0;
 let scrollOffsetY = 0;
 let maxScrollY = 0;
 let scrollTrackTimer = null;
 
 let ocrEnabled = false;
+let ocrReqSeq = 0;
 let ocrLines = [];
 let ocrFullText = "";
 let natW = 1;
 let natH = 1;
 let autoSelectSearch = true;
+let activePinSelectionText = "";
+let lastAutoSearchedPinText = "";
+let pinAutoSearchTimer = null;
 let hudTimer = null;
 let spaceHeld = false;
 
@@ -110,6 +120,7 @@ function syncContentLayout() {
   if (longActive) {
     const aspectH = natW > 1 && natH > 1 ? (natH / natW) * unrotW : fullDocH * scale;
     const contentH = Math.max(unrotH, aspectH);
+    currentLongContentH = contentH;
     maxScrollY = Math.max(0, contentH - unrotH);
     scrollOffsetY = Math.max(0, Math.min(maxScrollY, scrollOffsetY));
     pinScrollInner.style.height = `${contentH}px`;
@@ -126,6 +137,7 @@ function syncContentLayout() {
       pinScrollTrack.classList.add("hidden");
     }
   } else {
+    currentLongContentH = 0;
     maxScrollY = 0;
     scrollOffsetY = 0;
     pinScrollInner.style.height = "100%";
@@ -133,8 +145,28 @@ function syncContentLayout() {
     pinScrollTrack.classList.add("hidden");
   }
 
+  // Align #ocr-layer 1:1 with the rendered image box (even if letterboxed at extreme min-size thumbnail zoom)
+  if (longActive) {
+    ocrLayer.style.left = "0px";
+    ocrLayer.style.top = "0px";
+    ocrLayer.style.width = "100%";
+    ocrLayer.style.height = "100%";
+  } else if (pinData?.kind === "image" && natW > 1 && natH > 1) {
+    const sc = Math.min(unrotW / natW, unrotH / natH);
+    const drawW = Math.max(1, natW * sc);
+    const drawH = Math.max(1, natH * sc);
+    ocrLayer.style.left = `${(unrotW - drawW) * 0.5}px`;
+    ocrLayer.style.top = `${(unrotH - drawH) * 0.5}px`;
+    ocrLayer.style.width = `${drawW}px`;
+    ocrLayer.style.height = `${drawH}px`;
+  } else {
+    ocrLayer.style.left = "0px";
+    ocrLayer.style.top = "0px";
+    ocrLayer.style.width = "100%";
+    ocrLayer.style.height = "100%";
+  }
+
   pinFrame.classList.toggle("compact", frameW < 230 || frameH < 64);
-  if (ocrEnabled) requestAnimationFrame(fitOcrBoxesFontSize);
 }
 
 new ResizeObserver(() => syncContentLayout()).observe(document.documentElement);
@@ -142,6 +174,13 @@ new ResizeObserver(() => syncContentLayout()).observe(document.documentElement);
 ipcRenderer.on("paster-init", (_e, payload) => {
   pinData = payload;
   config = payload.config || {};
+  ocrReqSeq++;
+  ocrEnabled = false;
+  ocrLines = [];
+  ocrFullText = "";
+  pinOcrSelection.setEnabled(false);
+  pinOcrSelection.setModel(null);
+  hidePinSelectionBar({ clearSelection: true });
   applyTheme(payload.resolvedTheme || "light");
   baseW = payload.width || 280;
   baseH = payload.height || 180;
@@ -242,10 +281,11 @@ pinFrame.addEventListener("pointerdown", (e) => {
     showHud("拖出为 PNG 文件");
     return;
   }
-  if (!spaceHeld && (e.target.classList.contains("ocr-box") || e.target.id === "pin-text-card" || e.target.id === "color-label")) {
+  if (!spaceHeld && (e.target.id === "pin-text-card" || e.target.id === "color-label")) {
     return;
   }
 
+  hidePinSelectionBar({ clearSelection: false });
   dragging = true;
   dragMoved = false;
   activePointerId = e.pointerId;
@@ -262,7 +302,7 @@ pinFrame.addEventListener("pointermove", (e) => {
     if (Math.hypot(e.clientX - dragDownClient.x, e.clientY - dragDownClient.y) < 2) return;
     dragMoved = true;
     pinFrame.classList.add("dragging");
-    selBar.classList.add("hidden");
+    hidePinSelectionBar({ clearSelection: false });
   }
   if (!dragRafId) {
     dragRafId = requestAnimationFrame(() => {
@@ -279,6 +319,7 @@ window.addEventListener("blur", () => finishDrag(false));
 function scrollLongPinBy(deltaPx) {
   if (!isLongScrollPin || isThumbnail || rotation % 180 !== 0 || maxScrollY <= 0) return false;
   scrollOffsetY = Math.max(0, Math.min(maxScrollY, scrollOffsetY + deltaPx));
+  hidePinSelectionBar({ clearSelection: false });
   syncContentLayout();
   pinScrollTrack.classList.add("scrolling");
   clearTimeout(scrollTrackTimer);
@@ -323,6 +364,7 @@ window.addEventListener(
 
 function applyZoom(nextScale, anchorCenter = false) {
   scale = nextScale;
+  hidePinSelectionBar({ clearSelection: false });
   const rotSwap = rotation % 180 !== 0;
   const restoreExactPhysSize = Boolean(
     pinData?.exactOrigin && pinData?.physRect && Math.abs(scale - 1) < 1e-4 && rotation === 0
@@ -335,19 +377,276 @@ function applyZoom(nextScale, anchorCenter = false) {
 }
 
 function updateTransform() {
+  hidePinSelectionBar({ clearSelection: false });
   syncContentLayout();
   applyZoom(scale, true);
 }
 
+/**
+ * Exact inverse coordinate mapping from window `(clientX, clientY)` -> natural image `(x, y)`
+ * across arbitrary zoom, 0/90/180/270° rotation, horizontal/vertical mirror flip, and long-pin scroll!
+ */
+function pinClientToImagePoint(clientX, clientY) {
+  const frameRect = pinFrame.getBoundingClientRect();
+  if (!frameRect || frameRect.width <= 1 || frameRect.height <= 1) return null;
+  const rotSwap = rotation % 180 !== 0;
+  const unrotW = Math.max(1, rotSwap ? frameRect.height : frameRect.width);
+  const unrotH = Math.max(1, rotSwap ? frameRect.width : frameRect.height);
+  const cx = frameRect.left + frameRect.width * 0.5;
+  const cy = frameRect.top + frameRect.height * 0.5;
+  const dx = clientX - cx;
+  const dy = clientY - cy;
+  const rad = (rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  // CSS `rotate(R) scale(flipX, flipY)` applies scale first, then rotate; invert rotate(-R) first, then un-flip!
+  const sx = dx * cos + dy * sin;
+  const sy = -dx * sin + dy * cos;
+  const ux = flipX * sx;
+  const uy = flipY * sy;
+  const wrapX = ux + unrotW * 0.5;
+  const wrapY = uy + unrotH * 0.5;
+
+  const longActive = pinFrame.classList.contains("long-scroll-pin");
+  let boxLeft = 0;
+  let boxTop = 0;
+  let boxW = unrotW;
+  let boxH = unrotH;
+  if (longActive) {
+    // Reuse exact floating-point contentH from syncContentLayout (avoids integer offsetHeight rounding drift on 20,000px+ pins)
+    boxH = Math.max(unrotH, currentLongContentH || pinScrollInner.offsetHeight || unrotH);
+  } else if (natW > 1 && natH > 1) {
+    const sc = Math.min(unrotW / natW, unrotH / natH);
+    boxW = Math.max(1, natW * sc);
+    boxH = Math.max(1, natH * sc);
+    boxLeft = (unrotW - boxW) * 0.5;
+    boxTop = (unrotH - boxH) * 0.5;
+  }
+
+  const safeNatW = Math.max(1, natW);
+  const safeNatH = Math.max(1, natH);
+  const localX = wrapX - boxLeft;
+  const localY = wrapY + (longActive ? scrollOffsetY : 0) - boxTop;
+  return {
+    x: (localX / boxW) * safeNatW,
+    y: (localY / boxH) * safeNatH,
+    pxPerCssPx: Math.max(safeNatW / boxW, safeNatH / boxH)
+  };
+}
+
+function rectsOverlap(a, b, tol = 0.5) {
+  return !(a.bottom <= b.top + tol || a.top >= b.bottom - tol || a.right <= b.left + tol || a.left >= b.right - tol);
+}
+
+function rectIntersectionArea(a, b) {
+  if (!a || !b) return 0;
+  const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+  const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+  return ix * iy;
+}
+
+function hidePinSelectionBar({ clearSelection = false } = {}) {
+  if (pinAutoSearchTimer) {
+    clearTimeout(pinAutoSearchTimer);
+    pinAutoSearchTimer = null;
+  }
+  selBar.classList.add("hidden");
+  pinFrame.classList.remove("sel-bar-blocks-hover");
+  if (clearSelection) {
+    activePinSelectionText = "";
+    lastAutoSearchedPinText = "";
+    pinOcrSelection.clearSelection({ silent: true });
+    window.getSelection()?.removeAllRanges();
+  }
+}
+
+function dispatchPinSearch(rawText, { forceType = null, forceCleanNewlines = false, preserveFocus = false } = {}) {
+  const clean = String(rawText || "").trim();
+  if (!clean) return;
+  const defaultIsTranslate = TRANSLATE_ENGINE_IDS.has(config.search?.defaultSearchEngine);
+  const isTranslate = forceType === "translate" || (!forceType && !forceCleanNewlines && defaultIsTranslate);
+  const finalQuery = forceCleanNewlines || !isTranslate ? smartCleanNewlines(clean) : clean;
+  if (!finalQuery) return;
+  ipcRenderer.send("trigger-search", {
+    query: finalQuery,
+    forceType,
+    newTab: false,
+    preserveFocus
+  });
+}
+
+function showPinSelectionBar(text, { unionRect = null, clientX = 0, clientY = 0, allowAutoSearch = true, clickCount = 1 } = {}) {
+  if (pinAutoSearchTimer) {
+    clearTimeout(pinAutoSearchTimer);
+    pinAutoSearchTimer = null;
+  }
+  const clean = String(text || "").trim();
+  if (!clean) {
+    hidePinSelectionBar({ clearSelection: true });
+    return;
+  }
+  clearTimeout(hudTimer);
+  hudPill.classList.add("hidden");
+  activePinSelectionText = clean;
+  if (sbNobrBtn) {
+    sbNobrBtn.classList.toggle("hidden", !/[\r\n]/.test(clean));
+  }
+
+  const frameRect = pinFrame.getBoundingClientRect();
+  const winW = window.innerWidth || Math.ceil(frameRect.right + 12);
+  const winH = window.innerHeight || Math.ceil(frameRect.bottom + 12);
+
+  // Switch to compact icon-only action bar on small Pins so it never wraps or overflows window bounds
+  selBar.classList.toggle("sb-compact", winW < 252 || winH < 116);
+  selBar.style.visibility = "hidden";
+  selBar.style.left = "0px";
+  selBar.style.top = "0px";
+  selBar.classList.remove("hidden");
+
+  const barW = Math.min(winW - 4, Math.ceil(selBar.offsetWidth) || 116);
+  const barH = Math.ceil(selBar.offsetHeight) || 29;
+
+  // Check if top-right #hover-bar collides with the selected text itself (e.g. Line 1 top-right!)
+  const hbRect = hoverBar ? hoverBar.getBoundingClientRect() : null;
+  const selOverlapsHoverBar = Boolean(
+    hbRect && hbRect.width > 2 && unionRect && rectsOverlap(hbRect, unionRect, -2)
+  );
+
+  // Micro-thumbnail fallback: if window itself cannot fit even the compact 27px toolbar without clipping,
+  // suppress floating bar (native right-click context menu & Ctrl+C remain available)
+  if (winW < 84 || winH < barH + 4) {
+    selBar.classList.add("hidden");
+    pinFrame.classList.toggle("sel-bar-blocks-hover", selOverlapsHoverBar);
+    scheduleOrDispatchPinAutoSearch(clean, allowAutoSearch, clickCount);
+    return;
+  }
+
+  const desiredCenterX = unionRect ? (unionRect.left + unionRect.right) * 0.5 : clientX;
+  const clampWinX = (x) => Math.round(Math.max(2, Math.min(winW - barW - 2, x)));
+  const clampWinY = (y) => Math.round(Math.max(1, Math.min(winH - barH - 1, y)));
+
+  let frameCenterLeft = clampWinX(desiredCenterX - barW * 0.5);
+  if (frameRect.width >= barW + 8) {
+    frameCenterLeft = Math.round(
+      Math.max(frameRect.left + 4, Math.min(frameRect.right - barW - 4, desiredCenterX - barW * 0.5))
+    );
+  }
+
+  const GAP = 6;
+  const targetBox = unionRect
+    ? {
+        left: Math.max(frameRect.left, unionRect.left),
+        top: Math.max(frameRect.top, unionRect.top),
+        right: Math.min(frameRect.right, unionRect.right),
+        bottom: Math.min(frameRect.bottom, unionRect.bottom)
+      }
+    : { left: clientX - 8, top: clientY - 10, right: clientX + 8, bottom: clientY + 10 };
+
+  const belowY = Math.round(targetBox.bottom + GAP);
+  const aboveY = Math.round(targetBox.top - barH - GAP);
+  const midY = clampWinY((targetBox.top + targetBox.bottom - barH) * 0.5);
+
+  const candidates = [];
+  // 1. Below inside #pin-frame
+  if (belowY + barH <= frameRect.bottom - 3) candidates.push({ left: frameCenterLeft, top: belowY });
+  // 2. Above inside #pin-frame
+  if (aboveY >= frameRect.top + 3) candidates.push({ left: frameCenterLeft, top: aboveY });
+  // 3. Below using 12px outer transparent window pad (0px overlap on compact 2-3 line Pins!)
+  if (belowY + barH <= winH - 1) candidates.push({ left: clampWinX(desiredCenterX - barW * 0.5), top: belowY });
+  // 4. Above using 12px outer transparent window pad
+  if (aboveY >= 1) candidates.push({ left: clampWinX(desiredCenterX - barW * 0.5), top: aboveY });
+  // 5. Right or Left of selection (when a narrow word is selected on a short Pin)
+  const rightX = Math.round(targetBox.right + GAP);
+  if (rightX + barW <= winW - 2) candidates.push({ left: rightX, top: midY });
+  const leftX = Math.round(targetBox.left - barW - GAP);
+  if (leftX >= 2) candidates.push({ left: leftX, top: midY });
+  // 6. Extreme full-Pin selection fallback: dock into outer bottom or outer top window edge (minimizing overlap!)
+  candidates.push({ left: clampWinX(desiredCenterX - barW * 0.5), top: winH - barH - 1 });
+  candidates.push({ left: clampWinX(desiredCenterX - barW * 0.5), top: 1 });
+
+  let chosen = candidates[0];
+  let bestOverlap = Infinity;
+  for (const cand of candidates) {
+    const cRect = { left: cand.left, top: cand.top, right: cand.left + barW, bottom: cand.top + barH };
+    const area = rectIntersectionArea(cRect, targetBox);
+    if (area === 0) {
+      chosen = cand;
+      bestOverlap = 0;
+      break;
+    }
+    if (area < bestOverlap) {
+      bestOverlap = area;
+      chosen = cand;
+    }
+  }
+
+  selBar.style.left = `${chosen.left}px`;
+  selBar.style.top = `${chosen.top}px`;
+  selBar.style.visibility = "";
+
+  const finalBarRect = {
+    left: chosen.left,
+    top: chosen.top,
+    right: chosen.left + barW,
+    bottom: chosen.top + barH
+  };
+  const barOverlapsHover = Boolean(hbRect && hbRect.width > 2 && rectsOverlap(hbRect, finalBarRect, -2));
+  pinFrame.classList.toggle("sel-bar-blocks-hover", selOverlapsHoverBar || barOverlapsHover);
+
+  scheduleOrDispatchPinAutoSearch(clean, allowAutoSearch, clickCount);
+}
+
+function scheduleOrDispatchPinAutoSearch(clean, allowAutoSearch, clickCount) {
+  if (!allowAutoSearch || !autoSelectSearch || clean === lastAutoSearchedPinText) return;
+  if (clickCount === 2) {
+    pinAutoSearchTimer = setTimeout(() => {
+      pinAutoSearchTimer = null;
+      if (autoSelectSearch && getSelectedPinText() === clean && clean !== lastAutoSearchedPinText) {
+        lastAutoSearchedPinText = clean;
+        dispatchPinSearch(clean, { preserveFocus: true });
+      }
+    }, 210);
+  } else {
+    lastAutoSearchedPinText = clean;
+    dispatchPinSearch(clean, { preserveFocus: true });
+  }
+}
+
+const pinOcrSelection = attachOcrLiveSelection({
+  layerEl: ocrLayer,
+  clientToImagePoint: pinClientToImagePoint,
+  canStartSelection(e) {
+    return Boolean(ocrEnabled && !spaceHeld && !e.altKey);
+  },
+  onDragStateChange(isDragging) {
+    pinFrame.classList.toggle("is-selecting-ocr", isDragging);
+    if (isDragging) {
+      activePinSelectionText = "";
+      clearTimeout(hudTimer);
+      hudPill.classList.add("hidden");
+      hidePinSelectionBar({ clearSelection: false });
+    }
+  },
+  onSelectionCommit({ text, unionRect, clientX, clientY, clickCount }) {
+    showPinSelectionBar(text, { unionRect, clientX, clientY, allowAutoSearch: true, clickCount: clickCount || 1 });
+  },
+  onSelectionClear() {
+    hidePinSelectionBar({ clearSelection: true });
+  }
+});
+pinOcrSelection.setEnabled(false);
+
 async function toggleLiveOcr(forceOn = null) {
   if (pinData?.kind !== "image") return;
   const want = forceOn !== null ? forceOn : !ocrEnabled;
+  const mySeq = ++ocrReqSeq;
   if (!want) {
     ocrEnabled = false;
+    pinOcrSelection.setEnabled(false);
+    pinFrame.classList.remove("is-selecting-ocr");
     ocrLayer.classList.add("hidden");
     btnLiveOcr.classList.remove("active");
-    selBar.classList.add("hidden");
-    window.getSelection()?.removeAllRanges();
+    hidePinSelectionBar({ clearSelection: true });
     showHud("已关闭贴图划词");
     return;
   }
@@ -355,8 +654,9 @@ async function toggleLiveOcr(forceOn = null) {
   ocrEnabled = true;
   btnLiveOcr.classList.add("active");
   if (ocrLines.length > 0) {
+    syncContentLayout();
+    pinOcrSelection.setEnabled(true);
     ocrLayer.classList.remove("hidden");
-    fitOcrBoxesFontSize();
     showHud(`划词模式 (${ocrLines.length} 行)`);
     return;
   }
@@ -367,104 +667,77 @@ async function toggleLiveOcr(forceOn = null) {
       imageDataUrl: pinData.imageDataUrl || null,
       imageFilePath: pinData.imageFilePath || null
     });
+    if (!ocrEnabled || mySeq !== ocrReqSeq) return;
     ocrLines = Array.isArray(res.lines) ? res.lines : [];
     ocrFullText = res.fullText || "";
     renderOcrBoxes();
+    pinOcrSelection.setEnabled(true);
     ocrLayer.classList.remove("hidden");
     showHud(`识别完成 · ${ocrLines.length} 行 (${Math.round(res.elapsedMs || 0)}ms)`);
   } catch (err) {
+    if (mySeq !== ocrReqSeq) return;
     ocrEnabled = false;
+    pinOcrSelection.setEnabled(false);
     btnLiveOcr.classList.remove("active");
     showHud(`识别失败: ${err.message}`, 2200);
   }
 }
 
 function renderOcrBoxes() {
-  ocrLayer.innerHTML = "";
-  const probe = document.createElement("span");
-  probe.style.cssText = "position:fixed;left:-9999px;top:-9999px;font-size:16px;white-space:nowrap;visibility:hidden;";
-  document.body.appendChild(probe);
-
-  for (const item of ocrLines) {
-    const b = item.box;
-    if (!b || b.length < 4 || !item.text) continue;
-    const x0 = b[0][0], y0 = b[0][1];
-    const x1 = b[1][0], y1 = b[1][1];
-    const x3 = b[3][0], y3 = b[3][1];
-    const wPx = Math.hypot(x1 - x0, y1 - y0);
-    const hPx = Math.hypot(x3 - x0, y3 - y0);
-    const angleDeg = (Math.atan2(y1 - y0, x1 - x0) * 180) / Math.PI;
-
-    probe.textContent = item.text;
-    const base16W = Math.max(8, probe.getBoundingClientRect().width);
-
-    const p = document.createElement("p");
-    p.className = "ocr-box";
-    p.textContent = item.text;
-    p.dataset.base16w = String(base16W);
-    p.style.left = `${(x0 / natW) * 100}%`;
-    p.style.top = `${(y0 / natH) * 100}%`;
-    p.style.width = `${(wPx / natW) * 100}%`;
-    p.style.height = `${(hPx / natH) * 100}%`;
-    p.style.transform = `rotate(${angleDeg.toFixed(2)}deg)`;
-    ocrLayer.appendChild(p);
-  }
-
-  probe.remove();
-  requestAnimationFrame(fitOcrBoxesFontSize);
-}
-
-function fitOcrBoxesFontSize() {
-  ocrLayer.querySelectorAll(".ocr-box").forEach((p) => {
-    const targetW = p.offsetWidth;
-    const base16W = Number(p.dataset.base16w || 16);
-    if (targetW > 2 && base16W > 0) {
-      const fs = Math.max(8, (16 * targetW) / base16W);
-      p.style.fontSize = `${fs.toFixed(1)}px`;
-      p.style.lineHeight = `${Math.max(10, p.offsetHeight)}px`;
-    }
-  });
+  syncContentLayout();
+  const spatialModel = buildSpatialOcrModel(ocrLines, natW, natH);
+  pinOcrSelection.setModel(spatialModel);
 }
 
 function getSelectedPinText() {
-  return (window.getSelection()?.toString() || "").trim();
+  if (pinData?.kind === "image") {
+    return pinOcrSelection.getSelectedText();
+  }
+  return (window.getSelection()?.toString() || "").trim() || activePinSelectionText || "";
 }
 
+// Native DOM selection fallback ONLY for non-image text/color cards (#pin-text-card / #color-label)
 document.addEventListener("mouseup", (e) => {
+  if (pinData?.kind === "image") return;
   if (e.target.closest("#sel-bar") || e.target.closest("#hover-bar")) return;
   setTimeout(() => {
-    const text = getSelectedPinText();
+    const sel = window.getSelection();
+    const text = (sel?.toString() || "").trim();
     if (!text) {
-      selBar.classList.add("hidden");
+      hidePinSelectionBar({ clearSelection: true });
       return;
     }
-    const frameRect = pinFrame.getBoundingClientRect();
-    const left = Math.max(6, Math.min(frameRect.width - 190, e.clientX - frameRect.left - 45));
-    const top = Math.max(6, Math.min(frameRect.height - 36, e.clientY - frameRect.top + 10));
-    selBar.style.left = `${left}px`;
-    selBar.style.top = `${top}px`;
-    selBar.classList.remove("hidden");
-
-    if (autoSelectSearch) {
-      ipcRenderer.send("trigger-search", { query: text, newTab: false });
+    let unionRect = null;
+    if (sel && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0).getBoundingClientRect();
+      if (r && r.width > 0.5 && r.height > 0.5) {
+        unionRect = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      }
     }
+    showPinSelectionBar(text, { unionRect, clientX: e.clientX, clientY: e.clientY, allowAutoSearch: true });
   }, 20);
 });
 
 document.getElementById("sb-search").addEventListener("click", () => {
   const t = getSelectedPinText();
-  if (t) ipcRenderer.send("trigger-search", { query: t, forceType: "search", newTab: false });
+  if (t) dispatchPinSearch(t, { forceType: "search", preserveFocus: false });
 });
 document.getElementById("sb-translate").addEventListener("click", () => {
   const t = getSelectedPinText();
-  if (t) ipcRenderer.send("trigger-search", { query: t, forceType: "translate", newTab: false });
+  if (t) dispatchPinSearch(t, { forceType: "translate", preserveFocus: false });
 });
+if (sbNobrBtn) {
+  sbNobrBtn.addEventListener("click", () => {
+    const t = getSelectedPinText();
+    if (t) dispatchPinSearch(t, { forceCleanNewlines: true, preserveFocus: false });
+  });
+}
 document.getElementById("sb-copy").addEventListener("click", async () => {
   const t = getSelectedPinText();
   if (t) {
     await ipcRenderer.invoke("pin-copy-text", t);
     showHud("已复制选中文字");
-    selBar.classList.add("hidden");
+    hidePinSelectionBar({ clearSelection: true });
   }
 });
 
@@ -487,7 +760,17 @@ btnToStudio.addEventListener("click", openPinInStudio);
 document.getElementById("btn-close-pin").addEventListener("click", () => ipcRenderer.send("pin-close"));
 
 pinFrame.addEventListener("dblclick", (e) => {
-  if (e.target.closest("#hover-bar") || e.target.closest("#sel-bar") || e.target.classList.contains("ocr-box")) return;
+  if (
+    e.target.closest("#hover-bar") ||
+    e.target.closest("#sel-bar") ||
+    e.target.closest("#pin-text-card") ||
+    e.target.closest("#color-label")
+  ) {
+    return;
+  }
+  if (ocrEnabled && !spaceHeld && (pinOcrSelection.getSelectedText() || pinOcrSelection.isHoveringText())) {
+    return;
+  }
   if (e.shiftKey || config.pin?.doubleClickClose === false) toggleThumbnail();
   else ipcRenderer.send("pin-close");
 });
@@ -559,8 +842,23 @@ ipcRenderer.on("pin-menu-cmd", async (_e, cmd) => {
 });
 
 window.addEventListener("keydown", async (e) => {
-  if (e.code === "Space") spaceHeld = true;
-  if (e.key === "Escape" || e.key === "Delete") {
+  if (e.code === "Space") {
+    spaceHeld = true;
+    pinFrame.classList.add("space-pan");
+  }
+  if (e.key === "Escape") {
+    if (e.repeat) {
+      e.preventDefault();
+      return;
+    }
+    if (pinOcrSelection.isDragging() || getSelectedPinText() || !selBar.classList.contains("hidden")) {
+      e.preventDefault();
+      pinOcrSelection.cancelDrag({ clear: true, silent: true });
+      hidePinSelectionBar({ clearSelection: true });
+      return;
+    }
+    ipcRenderer.send("pin-close");
+  } else if (e.key === "Delete") {
     ipcRenderer.send("pin-close");
   } else if (e.key.toLowerCase() === "o" && !e.ctrlKey) {
     toggleLiveOcr();
@@ -596,6 +894,7 @@ window.addEventListener("keydown", async (e) => {
     flipY *= -1;
     updateTransform();
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+    e.preventDefault();
     const selTxt = getSelectedPinText();
     if (selTxt) {
       await ipcRenderer.invoke("pin-copy-text", selTxt);
@@ -621,5 +920,22 @@ window.addEventListener("keydown", async (e) => {
 });
 
 window.addEventListener("keyup", (e) => {
-  if (e.code === "Space") spaceHeld = false;
+  if (e.code === "Space") {
+    spaceHeld = false;
+    pinFrame.classList.remove("space-pan");
+  }
+});
+
+window.addEventListener("blur", () => {
+  spaceHeld = false;
+  pinFrame.classList.remove("space-pan");
+});
+
+document.addEventListener("copy", (e) => {
+  const selTxt = getSelectedPinText();
+  if (selTxt && e.clipboardData) {
+    e.clipboardData.setData("text/plain", selTxt);
+    e.preventDefault();
+    showHud("已复制选中文字");
+  }
 });

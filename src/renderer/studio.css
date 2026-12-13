@@ -599,8 +599,7 @@ kbd {
   cursor: grabbing;
 }
 
-#img-stage.alt-drag-mode #studio-ocr-layer,
-#img-stage.alt-drag-mode .studio-ocr-box {
+#img-stage.alt-drag-mode #studio-ocr-layer {
   pointer-events: none !important;
 }
 
@@ -657,31 +656,43 @@ kbd {
 #studio-ocr-layer {
   position: absolute;
   inset: 0;
+  pointer-events: auto;
+  user-select: none;
+  cursor: grab;
+}
+#studio-ocr-layer:active {
+  cursor: grabbing;
+}
+#studio-ocr-layer.ocr-hover-text,
+#studio-ocr-layer.ocr-dragging-text {
+  cursor: text !important;
+}
+
+.ocr-line-guide {
+  position: absolute;
+  transform-origin: left top;
+  background: rgba(0, 122, 255, 0.035);
+  border-bottom: 1px dashed rgba(0, 122, 255, 0.30);
+  border-radius: 2px;
   pointer-events: none;
 }
 
-.studio-ocr-box {
+.ocr-sel-quad {
   position: absolute;
-  margin: 0;
-  padding: 0;
-  color: transparent;
-  background: rgba(0, 122, 255, 0.05);
-  border-bottom: 1px dashed rgba(0, 122, 255, 0.36);
-  white-space: nowrap;
-  line-height: 1;
   transform-origin: left top;
-  user-select: text;
-  -webkit-user-drag: none;
-  pointer-events: auto;
-  cursor: text;
+  background: rgba(10, 132, 255, 0.36);
+  box-shadow: inset 0 0 0 0.5px rgba(10, 132, 255, 0.52);
+  border-radius: 2.5px;
+  pointer-events: none;
 }
-.studio-ocr-box::selection {
-  background: rgba(0, 122, 255, 0.36);
-  color: transparent;
-}
-::highlight(ocr-sync) {
-  background-color: rgba(255, 204, 0, 0.42);
-  color: transparent;
+
+.ocr-sync-quad {
+  position: absolute;
+  transform-origin: left top;
+  background: rgba(255, 196, 0, 0.38);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 180, 0, 0.55);
+  border-radius: 2.5px;
+  pointer-events: none;
 }
 
 /* Editorial Text Editor Card */
@@ -694,7 +705,7 @@ kbd {
   flex: 1 1 92px;
   min-height: 78px;
   width: 100%;
-  padding: 14px 16px;
+  padding: 14px 16px 42px;
   border: none;
   outline: none;
   resize: none;
