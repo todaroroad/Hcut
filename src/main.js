@@ -9,6 +9,17 @@ const { execFileSync } = require("child_process");
 const electron = require("electron");
 const { app, BrowserWindow, WebContentsView, ipcMain, globalShortcut, Tray, Menu, dialog, shell, nativeTheme } = electron;
 
+// Guard process.stdout / process.stderr against EPIPE when launched from a parent shell/hub whose pipe later closes
+for (const stdStream of [process.stdout, process.stderr]) {
+  if (stdStream && typeof stdStream.on === "function") {
+    stdStream.on("error", (err) => {
+      if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED" || err.code === "EOF")) {
+        return;
+      }
+    });
+  }
+}
+
 const {
   USERDATA_DIR,
   SNAP_DIR,
@@ -1820,8 +1831,21 @@ async function armWheelGovernorForSession(sess, { isRearm = false } = {}) {
   return false;
 }
 
-function abortScrollCaptureSyncCleanup() {
+function abortScrollCaptureSyncCleanup({ quitting = false } = {}) {
   unregisterScrollTempHotkeys();
+  if (quitting || isQuitting || !screenDaemon.isRunning()) {
+    if (scrollCaptureSession) {
+      if (scrollCaptureSession.govPingTimer) {
+        clearInterval(scrollCaptureSession.govPingTimer);
+        scrollCaptureSession.govPingTimer = null;
+      }
+      scrollCaptureSession.stopRequested = true;
+      scrollCaptureSession.holeActive = false;
+      scrollCaptureSession.govWanted = false;
+      scrollCaptureSession.govActive = false;
+    }
+    return;
+  }
   if (scrollCaptureSession) {
     scrollCaptureSession.stopRequested = true;
     scrollCaptureSession.holeActive = false;
@@ -3145,6 +3169,7 @@ const MTOOLBOX_CONFIG_DIR = path.join(os.homedir(), ".config", "m-toolbox");
 const MTOOLBOX_TRAY_PREFS = path.join(MTOOLBOX_CONFIG_DIR, "tray-prefs.json");
 const MTOOLBOX_HUB_ALIVE = path.join(MTOOLBOX_CONFIG_DIR, "hub.alive");
 let mToolboxTrayTimer = null;
+let mToolboxWatcher = null;
 let mToolboxPrefsMtimeMs = -1;
 let mToolboxPrefsSize = -1;
 let mToolboxPrefHide = false;
@@ -6210,10 +6235,22 @@ app.on("window-all-closed", () => {});
 
 app.on("before-quit", () => {
   isQuitting = true;
-  abortScrollCaptureSyncCleanup();
+  abortScrollCaptureSyncCleanup({ quitting: true });
   if (mToolboxTrayTimer) {
     clearInterval(mToolboxTrayTimer);
     mToolboxTrayTimer = null;
+  }
+  if (mToolboxWatcher) {
+    try {
+      mToolboxWatcher.close();
+    } catch {}
+    mToolboxWatcher = null;
+  }
+  if (tray && !tray.isDestroyed()) {
+    try {
+      tray.destroy();
+    } catch {}
+    tray = null;
   }
   try {
     globalShortcut.unregisterAll();
@@ -6225,15 +6262,16 @@ app.on("before-quit", () => {
       } catch {}
     }
   }
-  screenDaemon.stop();
+  screenDaemon.stop({ permanent: true });
 });
 
 app.on("will-quit", () => {
-  abortScrollCaptureSyncCleanup();
+  isQuitting = true;
+  abortScrollCaptureSyncCleanup({ quitting: true });
   try {
     globalShortcut.unregisterAll();
   } catch {}
-  screenDaemon.stop();
+  screenDaemon.stop({ permanent: true });
 });
 
 app.whenReady().then(() => {
@@ -6267,7 +6305,7 @@ app.whenReady().then(() => {
   syncMToolboxTrayVisibility();
   try {
     if (fs.existsSync(MTOOLBOX_CONFIG_DIR)) {
-      fs.watch(MTOOLBOX_CONFIG_DIR, () => {
+      mToolboxWatcher = fs.watch(MTOOLBOX_CONFIG_DIR, () => {
         try { syncMToolboxTrayVisibility(); } catch {}
       });
     }

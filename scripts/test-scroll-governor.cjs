@@ -239,4 +239,66 @@ runSuite("7. v1.2.7 Hardening (135 cap blocks 2-notch burst, 1080/1650 ceilings,
   assert.strictEqual(fastCtrl.safetyScale, 0.30);
 });
 
-console.log(`ALL 7 SCROLL-GOVERNOR TEST SUITES PASSED in ${Date.now() - tStart}ms!`);
+(async () => {
+  const { NativeScreenDaemon } = require("../src/capture");
+  let uncaughtErr = null;
+  const onUncaught = (err) => {
+    uncaughtErr = err;
+  };
+  process.on("uncaughtException", onUncaught);
+
+  try {
+    // 8a. Graceful before-quit + will-quit sequence: no EPIPE & zero will-quit respawn
+    const d1 = new NativeScreenDaemon();
+    const ws = await d1.queryHardwareWheelState();
+    assert.strictEqual(ws.ok, true, "NativeScreenDaemon should answer wheelstate before shutdown");
+    const child1 = d1.proc;
+    assert.ok(child1 && !child1.killed, "Expected active native_screen.exe child");
+
+    // Simulate in-flight command right as before-quit stops daemon permanently
+    const inflightPromise = d1.stopWheelGovernor();
+    d1.stop({ permanent: true });
+    assert.strictEqual(d1.isRunning(), false);
+
+    // Simulate will-quit calling commands & stop() again -> must NOT respawn native_screen.exe!
+    const postStopRes = await d1.stopWheelGovernor();
+    assert.strictEqual(postStopRes.ok, false);
+    assert.strictEqual(d1.pingWheelGovernor(), false);
+    assert.strictEqual(d1.proc, null, "Permanent stop must never respawn native_screen.exe during will-quit");
+    d1.stop({ permanent: true });
+
+    const inflightSettled = await inflightPromise;
+    assert.strictEqual(inflightSettled.ok, false);
+
+    await new Promise((resolve) => {
+      if (child1.exitCode !== null) return resolve();
+      child1.once("exit", resolve);
+      setTimeout(resolve, 400);
+    });
+    assert.notStrictEqual(child1.exitCode, null, "native_screen.exe should exit gracefully via quit+EOF");
+
+    // 8b. Abrupt mid-write child termination stress test (exact WriteWrap EPIPE trigger)
+    const d2 = new NativeScreenDaemon();
+    const ws2 = await d2.queryHardwareWheelState();
+    assert.strictEqual(ws2.ok, true);
+    const child2 = d2.proc;
+    child2.kill();
+    const burstPromises = [];
+    for (let i = 0; i < 20; i++) {
+      d2.pingWheelGovernor();
+      burstPromises.push(d2.stopWheelGovernor());
+    }
+    d2.stop({ permanent: true });
+    await Promise.all(burstPromises);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.strictEqual(uncaughtErr, null, `Expected zero uncaught EPIPE, got: ${uncaughtErr && uncaughtErr.stack}`);
+    console.log("[PASS] 8. NativeScreenDaemon shutdown EPIPE & will-quit respawn immunity");
+    console.log(`ALL 8 SCROLL-GOVERNOR TEST SUITES PASSED in ${Date.now() - tStart}ms!`);
+  } finally {
+    process.removeListener("uncaughtException", onUncaught);
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

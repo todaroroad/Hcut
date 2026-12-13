@@ -4,52 +4,80 @@ const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const { spawn, execFile } = require("child_process");
-const electron = require("electron");
+let electron = null;
+try {
+  electron = require("electron");
+} catch {}
 const { LIB_DIR, SNAP_DIR } = require("./config");
 
 const NATIVE_SCREEN_EXE = path.join(LIB_DIR, "native_screen.exe");
 const COPY_EXE = path.join(LIB_DIR, "copy.exe");
 
 class NativeScreenDaemon {
-  constructor() {
+  constructor(exePath = NATIVE_SCREEN_EXE) {
+    this.exePath = exePath;
     this.proc = null;
     this.buffer = "";
     this.pending = [];
+    this.stopping = false;
+  }
+
+  isRunning() {
+    return Boolean(this.proc && !this.proc.killed && !this.stopping);
+  }
+
+  _drainPending(reason = "daemon exited") {
+    while (this.pending.length) {
+      const w = this.pending.shift();
+      clearTimeout(w.timer);
+      w.resolve({ ok: false, error: reason });
+    }
   }
 
   ensureStarted() {
+    if (this.stopping) return;
     if (this.proc && !this.proc.killed) return;
-    if (!fs.existsSync(NATIVE_SCREEN_EXE)) return;
+    if (!fs.existsSync(this.exePath)) return;
     try {
-      this.proc = spawn(NATIVE_SCREEN_EXE, [], {
+      const child = spawn(this.exePath, [], {
         stdio: ["pipe", "pipe", "ignore"],
         windowsHide: true
       });
-      this.proc.stdout.setEncoding("utf8");
-      this.proc.stdout.on("data", (chunk) => {
-        this.buffer += chunk;
-        let idx;
-        while ((idx = this.buffer.indexOf("\n")) >= 0) {
-          const line = this.buffer.slice(0, idx).trim();
-          this.buffer = this.buffer.slice(idx + 1);
-          if (!line) continue;
-          const waiter = this.pending.shift();
-          if (waiter) {
-            clearTimeout(waiter.timer);
-            try {
-              waiter.resolve(JSON.parse(line));
-            } catch (err) {
-              waiter.resolve({ ok: false, error: err.message });
+      this.proc = child;
+      this.buffer = "";
+
+      // Absorb async EPIPE / EOF errors on child pipes so shutdown teardown never throws uncaughtException in Electron main process
+      child.on("error", () => {});
+      if (child.stdin) {
+        child.stdin.on("error", () => {});
+      }
+      if (child.stdout) {
+        child.stdout.on("error", () => {});
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          if (this.proc !== child) return;
+          this.buffer += chunk;
+          let idx;
+          while ((idx = this.buffer.indexOf("\n")) >= 0) {
+            const line = this.buffer.slice(0, idx).trim();
+            this.buffer = this.buffer.slice(idx + 1);
+            if (!line) continue;
+            const waiter = this.pending.shift();
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              try {
+                waiter.resolve(JSON.parse(line));
+              } catch (err) {
+                waiter.resolve({ ok: false, error: err.message });
+              }
             }
           }
-        }
-      });
-      this.proc.on("exit", () => {
-        this.proc = null;
-        while (this.pending.length) {
-          const w = this.pending.shift();
-          clearTimeout(w.timer);
-          w.resolve({ ok: false, error: "daemon exited" });
+        });
+      }
+      child.on("exit", () => {
+        if (this.proc === child) {
+          this.proc = null;
+          this._drainPending("daemon exited");
         }
       });
     } catch {
@@ -58,8 +86,19 @@ class NativeScreenDaemon {
   }
 
   sendCommand(cmdLine, timeoutMs = 2500) {
+    if (this.stopping) {
+      return Promise.resolve({ ok: false, error: "daemon stopping" });
+    }
     this.ensureStarted();
-    if (!this.proc) {
+    const child = this.proc;
+    if (
+      !child ||
+      child.killed ||
+      !child.stdin ||
+      child.stdin.destroyed ||
+      !child.stdin.writable ||
+      child.stdin.writableEnded
+    ) {
       return Promise.resolve({ ok: false });
     }
     return new Promise((resolve) => {
@@ -70,10 +109,20 @@ class NativeScreenDaemon {
       }, timeoutMs);
       this.pending.push({ resolve, timer });
       try {
-        this.proc.stdin.write(`${cmdLine}\n`);
+        child.stdin.write(`${cmdLine}\n`, (err) => {
+          if (err) {
+            const idx = this.pending.findIndex((p) => p.resolve === resolve);
+            if (idx >= 0) {
+              clearTimeout(this.pending[idx].timer);
+              this.pending.splice(idx, 1);
+              resolve({ ok: false, error: err.message });
+            }
+          }
+        });
       } catch (err) {
         clearTimeout(timer);
-        this.pending.pop();
+        const idx = this.pending.findIndex((p) => p.resolve === resolve);
+        if (idx >= 0) this.pending.splice(idx, 1);
         resolve({ ok: false, error: err.message });
       }
     });
@@ -114,10 +163,21 @@ class NativeScreenDaemon {
   }
 
   sendNoReply(cmdLine) {
+    if (this.stopping) return false;
     this.ensureStarted();
-    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) return false;
+    const child = this.proc;
+    if (
+      !child ||
+      child.killed ||
+      !child.stdin ||
+      child.stdin.destroyed ||
+      !child.stdin.writable ||
+      child.stdin.writableEnded
+    ) {
+      return false;
+    }
     try {
-      this.proc.stdin.write(`${cmdLine}\n`);
+      child.stdin.write(`${cmdLine}\n`, () => {});
       return true;
     } catch {
       return false;
@@ -299,14 +359,48 @@ class NativeScreenDaemon {
     return this.sendCommand("wheelgov_stop", 500);
   }
 
-  stop() {
-    if (this.proc && !this.proc.killed) {
-      try {
-        this.proc.stdin.write("quit\n");
-        this.proc.kill();
-      } catch {}
+  stop({ permanent = false } = {}) {
+    if (permanent) {
+      this.stopping = true;
     }
+    const child = this.proc;
     this.proc = null;
+    this.buffer = "";
+    this._drainPending("daemon stopped");
+
+    if (child && !child.killed) {
+      try {
+        if (
+          child.stdin &&
+          !child.stdin.destroyed &&
+          child.stdin.writable &&
+          !child.stdin.writableEnded
+        ) {
+          // Gracefully flush "quit\n" + EOF so native_screen.exe cleans up WH_MOUSE_LL / regions / DIBSections
+          // and exits on its own without breaking stdin mid-write (eliminates async write EPIPE!)
+          child.stdin.end("quit\n");
+        } else {
+          child.kill();
+          return;
+        }
+      } catch {
+        try {
+          child.kill();
+        } catch {}
+        return;
+      }
+
+      const killTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && !child.killed) {
+            child.kill();
+          }
+        } catch {}
+      }, 180);
+      if (typeof killTimer.unref === "function") {
+        killTimer.unref();
+      }
+    }
   }
 }
 
@@ -550,6 +644,7 @@ async function captureGlobalSelectedText() {
 }
 
 module.exports = {
+  NativeScreenDaemon,
   screenDaemon,
   captureAllDisplaysSnapshot,
   fetchAsyncChildWindowsForDisplays,
