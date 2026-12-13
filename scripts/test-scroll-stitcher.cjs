@@ -7,6 +7,7 @@ const {
   decodePngRgba,
   readPngDimensions,
   encodeThumbnailDataUrl,
+  cropRgbaRows,
   slicePngBufferForOcr,
   areFramesSettled,
   waitForSettledFrame
@@ -445,6 +446,124 @@ function testFastScrollWarningAnd18000PxPng() {
   return { fastScrollWarning: jumpRes.fastScrollWarning, pngWidth: TALL_W, pngHeight: TALL_H, pngBytes: pngBuf.length, ocrSlices: sliced.slices.length };
 }
 
+/**
+ * Scenario 6: Strict Single-Direction Downward Ratchet + Reverse-Scroll Rejection + Post-Scroll Crop
+ */
+function testOneWayDownwardRatchetAndTrimCrop() {
+  const W = 320;
+  const VIEW_H = 300;
+  const DOC_H = 860;
+  const doc = Buffer.alloc(W * DOC_H * 4, 255);
+  fillRectRgba(doc, W, DOC_H, 0, 0, W, DOC_H, 248, 249, 252);
+  for (let idx = 0, y = 14; y + 14 < DOC_H - 10; y += 24, idx++) {
+    drawPseudoTextLine(doc, W, DOC_H, 20, y, 12, 3300 + idx * 31, [[22, 24, 29], [0, 122, 255]]);
+  }
+  const viewAt = (sy) => {
+    const out = Buffer.allocUnsafe(W * VIEW_H * 4);
+    doc.copy(out, 0, sy * W * 4, (sy + VIEW_H) * W * 4);
+    return out;
+  };
+
+  const st = new ScrollStitcher({ width: W, frameHeight: VIEW_H, pixelFormat: "rgba" });
+  st.pushFrame(viewAt(0));
+  const s1 = st.pushFrame(viewAt(120), { hwWheelDirection: "down" });
+  assert.strictEqual(s1.accepted, true);
+  assert.strictEqual(s1.lockedDirection, "down");
+
+  const s2 = st.pushFrame(viewAt(250), { hwWheelDirection: "down" });
+  assert.strictEqual(s2.accepted, true);
+  const heightAtFrontier = st.getPreviewHeight();
+  assert.strictEqual(heightAtFrontier, 550);
+
+  // User accidentally scrolls BACKWARD (upward) to y=160 -> MUST reject & keep frontier at 250!
+  const rev1 = st.pushFrame(viewAt(160), { hwWheelDirection: "up" });
+  assert.strictEqual(rev1.accepted, false);
+  assert.strictEqual(rev1.reverseScrollWarning, true);
+  assert.strictEqual(st.getPreviewHeight(), heightAtFrontier);
+
+  // User scrolls back down partially (y=210, still above frontier 250) -> still rejected until passing frontier!
+  const catchup = st.pushFrame(viewAt(210), { hwWheelDirection: "down" });
+  assert.strictEqual(catchup.accepted, false);
+  assert.strictEqual(st.getPreviewHeight(), heightAtFrontier);
+
+  // User scrolls past frontier (y=380) -> seamlessly resumes stitching without duplicate rows!
+  const s3 = st.pushFrame(viewAt(380), { hwWheelDirection: "down" });
+  assert.strictEqual(s3.accepted, true);
+  assert.strictEqual(s3.reverseScrollWarning, false);
+
+  const fin = st.finalize({ encodePng: false });
+  assert.strictEqual(fin.height, 680);
+  const diffFull = compareBodyRegionIgnoringScrollbar(fin.rgba, 0, doc, 0, W, 680, 0);
+  assert.strictEqual(diffFull, 0, "Stitched downward ratchet image must match ground-truth doc pixel-for-pixel");
+
+  // Post-scroll user trims top 95px and bottom 135px -> keeps [95, 545) => height 450px
+  const trimmed = cropRgbaRows(fin.rgba, fin.width, fin.height, 95, 545, { encodePng: true });
+  assert.strictEqual(trimmed.width, W);
+  assert.strictEqual(trimmed.height, 450);
+  assert.strictEqual(trimmed.isTrimmed, true);
+  const trimDims = readPngDimensions(trimmed.pngBuffer);
+  assert.strictEqual(trimDims.height, 450);
+  const diffTrim = compareBodyRegionIgnoringScrollbar(trimmed.rgba, 0, doc, 95, W, 450, 0);
+  assert.strictEqual(diffTrim, 0, "Trimmed cropRgbaRows slice must match ground-truth rows [95..545) pixel-for-pixel");
+
+  return { fullHeight: fin.height, trimmedHeight: trimmed.height, lockedDirection: fin.lockedDirection };
+}
+
+/**
+ * Scenario 7: Strict Single-Direction Upward Lock (Scrolling Bottom -> Top) + Reverse Downward Block
+ */
+function testOneWayUpwardLockAndStickyPeel() {
+  const W = 320;
+  const VIEW_H = 320;
+  const STICKY_TOP = 44;
+  const STICKY_BOT = 36;
+  const BODY_H = VIEW_H - STICKY_TOP - STICKY_BOT; // 240
+  const DOC_BODY_H = 640;
+
+  const docBody = Buffer.alloc(W * DOC_BODY_H * 4, 255);
+  fillRectRgba(docBody, W, DOC_BODY_H, 0, 0, W, DOC_BODY_H, 252, 252, 250);
+  for (let idx = 0, y = 14; y + 14 < DOC_BODY_H - 10; y += 24, idx++) {
+    drawPseudoTextLine(docBody, W, DOC_BODY_H, 20, y, 12, 7700 + idx * 29, [[30, 32, 36], [210, 80, 20]]);
+  }
+  const hdr = Buffer.alloc(W * STICKY_TOP * 4, 255);
+  fillRectRgba(hdr, W, STICKY_TOP, 0, 0, W, STICKY_TOP, 232, 235, 242);
+  drawPseudoTextLine(hdr, W, STICKY_TOP, 16, 15, 12, 5151, [[15, 15, 20]]);
+
+  const ftr = Buffer.alloc(W * STICKY_BOT * 4, 255);
+  fillRectRgba(ftr, W, STICKY_BOT, 0, 0, W, STICKY_BOT, 230, 233, 240);
+  drawPseudoTextLine(ftr, W, STICKY_BOT, 16, 11, 12, 6161, [[40, 45, 50]]);
+
+  const renderAt = (sy) => {
+    const f = Buffer.allocUnsafe(W * VIEW_H * 4);
+    hdr.copy(f, 0);
+    docBody.copy(f, STICKY_TOP * W * 4, sy * W * 4, (sy + BODY_H) * W * 4);
+    ftr.copy(f, (VIEW_H - STICKY_BOT) * W * 4);
+    return f;
+  };
+
+  const st = new ScrollStitcher({ width: W, frameHeight: VIEW_H, pixelFormat: "rgba" });
+  st.pushFrame(renderAt(400)); // Start at bottom (400..640)
+  const u1 = st.pushFrame(renderAt(270), { hwWheelDirection: "up" });
+  assert.strictEqual(u1.accepted, true);
+  assert.strictEqual(u1.lockedDirection, "up");
+
+  // Accidental downward scroll to 340 -> must block!
+  const revDown = st.pushFrame(renderAt(340), { hwWheelDirection: "down" });
+  assert.strictEqual(revDown.accepted, false);
+  assert.strictEqual(revDown.reverseScrollWarning, true);
+
+  // Resume scrolling up: 135 -> 0
+  assert.strictEqual(st.pushFrame(renderAt(135), { hwWheelDirection: "up" }).accepted, true);
+  assert.strictEqual(st.pushFrame(renderAt(0), { hwWheelDirection: "up" }).accepted, true);
+
+  const fin = st.finalize({ encodePng: false });
+  assert.strictEqual(fin.height, STICKY_TOP + DOC_BODY_H + STICKY_BOT);
+  assert.strictEqual(compareBodyRegionIgnoringScrollbar(fin.rgba, 0, hdr, 0, W, STICKY_TOP, 0), 0);
+  assert.strictEqual(compareBodyRegionIgnoringScrollbar(fin.rgba, STICKY_TOP, docBody, 0, W, DOC_BODY_H, 0), 0);
+  assert.strictEqual(compareBodyRegionIgnoringScrollbar(fin.rgba, STICKY_TOP + DOC_BODY_H, ftr, 0, W, STICKY_BOT, 0), 0);
+  return { height: fin.height, lockedDirection: fin.lockedDirection };
+}
+
 (async () => {
   const t0 = Date.now();
   const r1 = testStickyHeaderFooterAndScrollbar();
@@ -462,7 +581,13 @@ function testFastScrollWarningAnd18000PxPng() {
   const r5 = testFastScrollWarningAnd18000PxPng();
   console.log("[PASS] 5. Fast-Scroll Warning & 18,000px Pure-Node PNG + OCR Slicer ->", JSON.stringify(r5));
 
-  console.log(`ALL 5 SCROLL-STITCHER TEST SUITES PASSED in ${Date.now() - t0}ms!`);
+  const r6 = testOneWayDownwardRatchetAndTrimCrop();
+  console.log("[PASS] 6. One-Way Downward Ratchet + Reverse Block + Trim Crop ->", JSON.stringify(r6));
+
+  const r7 = testOneWayUpwardLockAndStickyPeel();
+  console.log("[PASS] 7. One-Way Upward Lock + Sticky Peel + Reverse Block ->", JSON.stringify(r7));
+
+  console.log(`ALL 7 SCROLL-STITCHER TEST SUITES PASSED in ${Date.now() - t0}ms!`);
 })().catch((err) => {
   console.error("[FAIL] test-scroll-stitcher.cjs:", err);
   process.exit(1);

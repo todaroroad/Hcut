@@ -39,8 +39,8 @@ const {
 
 const {
   ScrollStitcher,
+  cropRgbaRows,
   computeFrameMad,
-  waitForSettledFrame,
   readPngDimensions
 } = require("./scroll-stitcher");
 
@@ -1537,12 +1537,19 @@ function abortScrollCaptureSyncCleanup() {
   }
 }
 
-async function cleanupScrollNativeResources() {
+async function cleanupScrollNativeResources({ restoreSnipperInteractive = false } = {}) {
   unregisterScrollTempHotkeys();
+  const targetWin = scrollCaptureSession ? scrollCaptureSession.snipperWin : null;
   if (scrollCaptureSession) {
     scrollCaptureSession.holeActive = false;
+    scrollCaptureSession.clickThroughActive = false;
   }
   await clearAllScrollHoleRegions();
+  if (restoreSnipperInteractive && targetWin && !targetWin.isDestroyed()) {
+    try {
+      targetWin.setIgnoreMouseEvents(false);
+    } catch {}
+  }
 }
 
 async function abortScrollCaptureInternal() {
@@ -1554,7 +1561,7 @@ async function abortScrollCaptureInternal() {
       await Promise.race([sess.loopPromise.catch(() => {}), new Promise((r) => setTimeout(r, 320))]);
     }
   }
-  await cleanupScrollNativeResources();
+  await cleanupScrollNativeResources({ restoreSnipperInteractive: false });
 }
 
 function serializeScrollSessionState(sess, includePreview = false) {
@@ -1564,9 +1571,10 @@ function serializeScrollSessionState(sess, includePreview = false) {
     sessionId: sess.id,
     snipSessionId: sess.snipSessionId,
     displayId: sess.displayId,
+    scaleFactor: sess.scaleFactor || 1,
     status: sess.status,
-    mode: sess.mode,
-    autoPaused: sess.autoPaused,
+    mode: "manual",
+    lockedDirection: sess.stitcher.lockedDirection || null,
     width: sess.physRect.w,
     frameHeight: sess.physRect.h,
     totalHeight,
@@ -1577,16 +1585,18 @@ function serializeScrollSessionState(sess, includePreview = false) {
     reachedEnd: Boolean(sess.reachedEnd),
     reachedMaxHeight: Boolean(sess.stitcher.reachedMaxHeight),
     fastScrollWarning: Boolean(sess.fastScrollWarning),
-    wheelDelta: sess.wheelDelta,
-    manualTakeoverCount: sess.manualTakeoverCount || 0,
+    reverseScrollWarning: Boolean(sess.reverseScrollWarning),
     holeActive: Boolean(sess.holeActive),
+    clickThroughActive: Boolean(sess.clickThroughActive),
     tempShortcutsRegistered: registeredScrollTempKeys.size > 0,
     tallSaveRecommended: totalHeight > 12000,
     finalized: sess.finalized
       ? {
           width: sess.finalized.width,
           height: sess.finalized.height,
+          lockedDirection: sess.finalized.lockedDirection || sess.stitcher.lockedDirection || "down",
           filePath: sess.finalized.pngFilePath,
+          previewFileUrl: sess.finalized.previewFileUrl,
           byteLength: sess.finalized.pngBuffer ? sess.finalized.pngBuffer.length : 0
         }
       : null
@@ -1618,10 +1628,11 @@ async function captureRectFrameBgra(sess) {
       sess.lastSeenHwWheelSeq = res.hwWheelSeq;
     } else if (res.hwWheelSeq > sess.lastSeenHwWheelSeq) {
       sess.lastSeenHwWheelSeq = res.hwWheelSeq;
-      if (sess.mode === "auto" || !sess.autoPaused) {
-        sess.mode = "manual";
-        sess.autoPaused = true;
-        sess.manualTakeoverCount = (sess.manualTakeoverCount || 0) + 1;
+      const d = Number(res.lastHwWheelDelta || 0);
+      if (d !== 0) {
+        // Win32 negative wheelDelta = user rolled wheel toward user (scrolling page DOWN); positive = scrolling page UP
+        sess.lastHwWheelDir = d < 0 ? "down" : "up";
+        sess.lastHwWheelAt = Date.now();
       }
     }
   }
@@ -1643,130 +1654,121 @@ async function captureRectFrameBgra(sess) {
   }
 }
 
+/**
+ * Pure User-Scrolled Single-Direction Capture Loop:
+ * - Never auto-scrolls or moves user cursor.
+ * - Samples at ~30 FPS (every ~32ms) so fast multi-notch wheel / trackpad / scrollbar drags never lose overlap.
+ * - Uses two-speed commit threshold:
+ *   1) While actively moving (motionMad > 1.35): commits overlap checkpoints whenever dy >= 24% of bodyH;
+ *   2) As soon as scrolling pauses/settles (motionMad <= 1.35): flushes exact resting tail down to >= 2px.
+ * - Strictly enforces one-way direction ratchet (rejecting & warning on reverse scroll).
+ */
 async function runScrollCaptureLoop(sess) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const wheelPx = Math.round(sess.physRect.x + sess.physRect.w * 0.5);
-  const wheelPy = Math.round(sess.physRect.y + Math.min(sess.physRect.h * 0.5, Math.max(24, sess.physRect.h * 0.45)));
+  let prevProbeBgra = sess.lastAcceptedBgra;
+  let lastThumbAt = 0;
+  let pendingThumbRefresh = false;
 
   try {
     while (!sess.stopRequested && !sess.finalizeRequested && scrollCaptureSession === sess) {
-      const ws = await screenDaemon.queryHardwareWheelState();
-      if (ws && ws.ok && typeof ws.hwWheelSeq === "number") {
-        if (sess.baselineHwWheelSeq === null) {
-          sess.baselineHwWheelSeq = ws.hwWheelSeq;
-          sess.lastSeenHwWheelSeq = ws.hwWheelSeq;
-        } else if (ws.hwWheelSeq > sess.lastSeenHwWheelSeq) {
-          sess.lastSeenHwWheelSeq = ws.hwWheelSeq;
-          if (sess.mode === "auto" || !sess.autoPaused) {
-            sess.mode = "manual";
-            sess.autoPaused = true;
-            sess.manualTakeoverCount = (sess.manualTakeoverCount || 0) + 1;
-            sendScrollProgressToRenderer(sess, false);
-          }
-        }
-      }
-
-      if (sess.stopRequested || sess.finalizeRequested) break;
-
-      // Branch A: Active Auto-Scrolling
-      if (sess.mode === "auto" && !sess.autoPaused && !sess.reachedEnd) {
-        const wRes = await screenDaemon.sendWheelAtPhysicalPoint(wheelPx, wheelPy, sess.wheelDelta);
-        if (wRes && typeof wRes.hwWheelSeq === "number" && sess.lastSeenHwWheelSeq !== null && wRes.hwWheelSeq > sess.lastSeenHwWheelSeq) {
-          sess.lastSeenHwWheelSeq = wRes.hwWheelSeq;
-          sess.mode = "manual";
-          sess.autoPaused = true;
-          sess.manualTakeoverCount = (sess.manualTakeoverCount || 0) + 1;
-        }
-
-        await sleep(34);
-        if (sess.stopRequested || sess.finalizeRequested) break;
-
-        const settled = await waitForSettledFrame(() => captureRectFrameBgra(sess), {
-          width: sess.physRect.w,
-          height: sess.physRect.h,
-          pixelFormat: "bgra",
-          pollIntervalMs: 30,
-          maxWaitMs: 215,
-          settleMadThreshold: 1.25
-        });
-        if (!settled.frame || sess.stopRequested || sess.finalizeRequested) continue;
-
-        sess.lastEvaluatedBgra = settled.frame;
-        const pushRes = sess.stitcher.pushFrame(settled.frame, { pixelFormat: "bgra" });
-        sess.fastScrollWarning = Boolean(pushRes.fastScrollWarning);
-        sess.reachedEnd = Boolean(pushRes.reachedEnd);
-
-        if (pushRes.accepted && pushRes.dy > 0) {
-          sess.lastAcceptedBgra = settled.frame;
-          const bodyH = Math.max(60, sess.physRect.h - pushRes.stickyTop - pushRes.stickyBottom);
-          const stepRatio = pushRes.dy / bodyH;
-          // Closed-loop step governor keeping auto-scroll displacement inside 35% ~ 55% of selection body height
-          if (stepRatio < 0.28) sess.wheelDelta = Math.max(-180, Math.round(sess.wheelDelta * 1.30));
-          else if (stepRatio < 0.35) sess.wheelDelta = Math.max(-160, Math.round(sess.wheelDelta * 1.12));
-          else if (stepRatio > 0.60) sess.wheelDelta = Math.min(-22, Math.round(sess.wheelDelta * 0.75));
-          else if (stepRatio > 0.55) sess.wheelDelta = Math.min(-26, Math.round(sess.wheelDelta * 0.88));
-
-          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
-          if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
-        } else if (pushRes.fastScrollWarning && sess.mode === "auto") {
-          sess.wheelDelta = Math.min(-22, Math.round(sess.wheelDelta * 0.65));
-        }
-
-        if (sess.reachedEnd) {
-          sess.status = "reached-end";
-          sess.autoPaused = true;
-        }
-
-        sendScrollProgressToRenderer(sess, pushRes.accepted);
-        await sleep(24);
-        continue;
-      }
-
-      // Branch B: Manual Wheel Follow / Paused Mode
-      await sleep(45);
+      await sleep(32);
       if (sess.stopRequested || sess.finalizeRequested) break;
 
       const probeBuf = await captureRectFrameBgra(sess);
       if (!probeBuf || sess.stopRequested || sess.finalizeRequested) continue;
 
-      const refBuf = sess.lastEvaluatedBgra || sess.lastAcceptedBgra;
-      const diffFromEval = refBuf
+      const activeWheelDir =
+        sess.lastHwWheelDir && Date.now() - (sess.lastHwWheelAt || 0) <= 360
+          ? sess.lastHwWheelDir
+          : null;
+
+      // Instant reverse-wheel feedback even when page is clamped at top/bottom boundary
+      if (
+        sess.stitcher.lockedDirection &&
+        activeWheelDir &&
+        activeWheelDir !== sess.stitcher.lockedDirection &&
+        !sess.reverseScrollWarning
+      ) {
+        sess.reverseScrollWarning = true;
+        sess.fastScrollWarning = false;
+        sendScrollProgressToRenderer(sess, false);
+      }
+
+      const motionMad = prevProbeBgra
+        ? computeFrameMad(prevProbeBgra, probeBuf, sess.physRect.w, sess.physRect.h, { pixelFormat: "bgra" })
+        : 0;
+      prevProbeBgra = probeBuf;
+      const isMoving = motionMad > 1.35;
+
+      const refBuf = sess.lastAcceptedBgra;
+      const frontierMad = refBuf
         ? computeFrameMad(refBuf, probeBuf, sess.physRect.w, sess.physRect.h, { pixelFormat: "bgra" })
         : 999;
 
-      if (diffFromEval >= 1.35) {
-        const settled = await waitForSettledFrame(() => captureRectFrameBgra(sess), {
-          width: sess.physRect.w,
-          height: sess.physRect.h,
-          pixelFormat: "bgra",
-          pollIntervalMs: 28,
-          maxWaitMs: 195,
-          settleMadThreshold: 1.25
-        });
-        if (!settled.frame || sess.stopRequested || sess.finalizeRequested) continue;
-
-        sess.lastEvaluatedBgra = settled.frame;
-        const pushRes = sess.stitcher.pushFrame(settled.frame, { pixelFormat: "bgra" });
-        sess.fastScrollWarning = Boolean(pushRes.fastScrollWarning);
-        if (pushRes.accepted) {
-          sess.lastAcceptedBgra = settled.frame;
-          sess.reachedEnd = Boolean(pushRes.reachedEnd);
-          sess.status = sess.reachedEnd ? "reached-end" : "recording";
-          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
+      if (frontierMad < 1.22) {
+        if (!isMoving && pendingThumbRefresh) {
+          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
           if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
+          pendingThumbRefresh = false;
+          lastThumbAt = Date.now();
           sendScrollProgressToRenderer(sess, true);
-        } else if (pushRes.fastScrollWarning || pushRes.reachedEnd) {
-          if (pushRes.reachedEnd) {
-            sess.reachedEnd = true;
-            sess.status = "reached-end";
-          }
+        }
+        continue;
+      }
+
+      const bodyEst = Math.max(
+        48,
+        sess.physRect.h - sess.stitcher.stickyTop - sess.stitcher.stickyBottom
+      );
+      const minStepDy = isMoving ? Math.max(16, Math.round(bodyEst * 0.24)) : 2;
+
+      const prevReverse = sess.reverseScrollWarning;
+      const prevFast = sess.fastScrollWarning;
+
+      const pushRes = sess.stitcher.pushFrame(probeBuf, {
+        pixelFormat: "bgra",
+        hwWheelDirection: activeWheelDir,
+        minStepDy
+      });
+
+      if (pushRes.pendingSmallStep) {
+        continue;
+      }
+
+      sess.reverseScrollWarning = Boolean(pushRes.reverseScrollWarning);
+      sess.fastScrollWarning = Boolean(pushRes.fastScrollWarning);
+
+      if (pushRes.accepted) {
+        sess.lastAcceptedBgra = probeBuf;
+        sess.reachedEnd = Boolean(pushRes.reachedEnd);
+        sess.status = sess.reachedEnd ? "reached-end" : "recording";
+
+        const now = Date.now();
+        if (!isMoving || now - lastThumbAt >= 95) {
+          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
+          if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
+          lastThumbAt = now;
+          pendingThumbRefresh = false;
+          sendScrollProgressToRenderer(sess, true);
+        } else {
+          pendingThumbRefresh = true;
           sendScrollProgressToRenderer(sess, false);
         }
+      } else if (
+        sess.reverseScrollWarning !== prevReverse ||
+        sess.fastScrollWarning !== prevFast ||
+        pushRes.reachedEnd
+      ) {
+        if (pushRes.reachedEnd) {
+          sess.reachedEnd = true;
+          sess.status = "reached-end";
+        }
+        sendScrollProgressToRenderer(sess, false);
       }
     }
   } catch {
     if (scrollCaptureSession === sess && !sess.finalizeRequested) {
-      await cleanupScrollNativeResources();
+      await cleanupScrollNativeResources({ restoreSnipperInteractive: false });
     }
   }
 }
@@ -1811,19 +1813,19 @@ async function startScrollCaptureSession(payload) {
       pixelFormat: "bgra"
     }),
     status: "recording",
-    mode: "auto",
-    autoPaused: false,
-    wheelDelta: -54,
+    mode: "manual",
     baselineHwWheelSeq: null,
     lastSeenHwWheelSeq: null,
-    manualTakeoverCount: 0,
-    holeActive: false,
+    lastHwWheelDir: null,
+    lastHwWheelAt: 0,
+    holeActive: true,
+    clickThroughActive: true,
     stopRequested: false,
     finalizeRequested: false,
     fastScrollWarning: false,
+    reverseScrollWarning: false,
     reachedEnd: false,
     lastAcceptedBgra: null,
-    lastEvaluatedBgra: null,
     latestPreviewDataUrl: "",
     finalized: null,
     loopPromise: null
@@ -1851,11 +1853,15 @@ async function startScrollCaptureSession(payload) {
   }
 
   try {
-    // 1. Punch mouse/wheel click-through hole inside Snipper selection rect
-    const holeRes = await screenDaemon.setWindowHoleRegion(dispEntry.win, sess.physRect);
-    sess.holeActive = Boolean(holeRes && holeRes.ok);
+    // 1. Enable zero-flicker DirectComposition click-through & wheel-through (forwarded hover keeps #scroll-panel clickable!)
+    await clearAllScrollHoleRegions();
+    try {
+      dispEntry.win.setIgnoreMouseEvents(true, { forward: true });
+    } catch {}
 
-    // 2. Flush DWM and capture clean live Frame 0 via GDI SRCCOPY (without CAPTUREBLT)
+    // 2. Flush DWM twice so transparent DirectComposition frame is guaranteed presented before capturing Frame 0
+    await screenDaemon.dwmFlush();
+    await new Promise((r) => setTimeout(r, 18));
     await screenDaemon.dwmFlush();
     const ws = await screenDaemon.queryHardwareWheelState();
     if (ws && ws.ok && typeof ws.hwWheelSeq === "number") {
@@ -1866,48 +1872,27 @@ async function startScrollCaptureSession(payload) {
     const frame0 = await captureRectFrameBgra(sess);
     if (!frame0) {
       scrollCaptureSession = null;
-      await cleanupScrollNativeResources();
+      await cleanupScrollNativeResources({ restoreSnipperInteractive: true });
       return { ok: false, error: "首帧采集失败" };
     }
 
     sess.stitcher.pushFrame(frame0, { pixelFormat: "bgra" });
     sess.lastAcceptedBgra = frame0;
-    sess.lastEvaluatedBgra = frame0;
-    const thumb0 = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
+    const thumb0 = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
     if (thumb0) sess.latestPreviewDataUrl = thumb0.dataUrl;
 
-    // 3. Register temporary global Enter (Finish) & Escape (Cancel) shortcuts while focus lives in target window
+    // 3. Register temporary global Enter (Finish) & Escape (Cancel) shortcuts while user scrolls underlying app
     registerScrollTempHotkeys();
 
-    // 4. Launch background auto/manual scroll & frame-settle stitching loop
+    // 4. Launch continuous ~30 FPS manual scroll stitching loop
     sess.loopPromise = runScrollCaptureLoop(sess);
     lastScrollSessionSummary = serializeScrollSessionState(sess, false);
     return { ok: true, state: serializeScrollSessionState(sess, true) };
   } catch (err) {
     scrollCaptureSession = null;
-    await cleanupScrollNativeResources();
+    await cleanupScrollNativeResources({ restoreSnipperInteractive: true });
     return { ok: false, error: err.message };
   }
-}
-
-function toggleActiveScrollPause() {
-  const sess = scrollCaptureSession;
-  if (!sess || sess.finalized) return { ok: false };
-  if (sess.autoPaused || sess.mode === "manual" || sess.reachedEnd) {
-    sess.mode = "auto";
-    sess.autoPaused = false;
-    sess.reachedEnd = false;
-    sess.fastScrollWarning = false;
-    sess.status = "recording";
-  } else {
-    sess.autoPaused = true;
-    sess.mode = "manual";
-    sess.status = "paused";
-  }
-  const state = serializeScrollSessionState(sess, false);
-  lastScrollSessionSummary = state;
-  sendScrollProgressToRenderer(sess, false);
-  return { ok: true, state };
 }
 
 async function finalizeActiveScrollCapture() {
@@ -1926,33 +1911,36 @@ async function finalizeActiveScrollCapture() {
       await Promise.race([sess.loopPromise.catch(() => {}), new Promise((r) => setTimeout(r, 420))]);
     }
 
-    // Capture one final settled check in case user scrolled a few pixels right before pressing Enter
+    // Capture one final resting frame check in case user scrolled a few pixels right before pressing Enter
     try {
       const tailProbe = await captureRectFrameBgra(sess);
       if (tailProbe && sess.lastAcceptedBgra) {
         const tailMad = computeFrameMad(sess.lastAcceptedBgra, tailProbe, sess.physRect.w, sess.physRect.h, {
           pixelFormat: "bgra"
         });
-        if (tailMad >= 1.35) {
-          sess.stitcher.pushFrame(tailProbe, { pixelFormat: "bgra" });
+        if (tailMad >= 1.25) {
+          sess.stitcher.pushFrame(tailProbe, { pixelFormat: "bgra", minStepDy: 1 });
         }
       }
     } catch {}
 
-    // Always release global Enter/Escape & restore Snipper window region BEFORE entering delivery stage!
-    await cleanupScrollNativeResources();
+    // Release temporary global shortcuts & restore interactive mouse events on Snipper for the Trim & Crop Preview editor!
+    await cleanupScrollNativeResources({ restoreSnipperInteractive: true });
 
     const fin = sess.stitcher.finalize({ encodePng: true, compressionLevel: 3 });
     fs.mkdirSync(SNAP_DIR, { recursive: true });
-    const pngFilePath = path.join(SNAP_DIR, `hcut_long_${Date.now()}.png`);
+    const ts = Date.now();
+    const pngFilePath = path.join(SNAP_DIR, `hcut_long_${ts}.png`);
     fs.writeFileSync(pngFilePath, fin.pngBuffer);
+    const previewFileUrl = `${pathToFileURL(pngFilePath).href}?t=${ts}`;
 
-    const finalThumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 136, maxHeight: 340 });
+    const finalThumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 160, maxHeight: 420 });
     if (finalThumb) sess.latestPreviewDataUrl = finalThumb.dataUrl;
 
     sess.finalized = {
       ...fin,
-      pngFilePath
+      pngFilePath,
+      previewFileUrl
     };
     sess.status = "ready";
     const stateWithPreview = serializeScrollSessionState(sess, true);
@@ -1960,6 +1948,7 @@ async function finalizeActiveScrollCapture() {
 
     if (sess.snipperWin && !sess.snipperWin.isDestroyed()) {
       try {
+        sess.snipperWin.setIgnoreMouseEvents(false);
         app.focus({ steal: true });
         sess.snipperWin.focus();
         sess.snipperWin.webContents.send("snipper-scroll-finalized", { state: stateWithPreview });
@@ -1991,30 +1980,57 @@ async function cancelActiveScrollCapture() {
   return { ok: true };
 }
 
-async function deliverActiveScrollCapture(action = "copy") {
+async function deliverActiveScrollCapture(action = "copy", cropOpts = {}) {
   const sess = scrollCaptureSession;
   if (!sess) return { ok: false, error: "no-active-scroll-session" };
   if (!sess.finalized) {
     await finalizeActiveScrollCapture();
   }
-  await cleanupScrollNativeResources();
+  await cleanupScrollNativeResources({ restoreSnipperInteractive: false });
 
   const fin = sess.finalized;
-  if (!fin || !fin.pngBuffer) {
+  if (!fin || !fin.pngBuffer || !fin.rgba) {
     scrollCaptureSession = null;
     hideSnipperSession();
     return { ok: false, error: "finalize-failed" };
   }
 
+  let outWidth = fin.width;
+  let outHeight = fin.height;
+  let outPngBuffer = fin.pngBuffer;
+  let outFilePath = fin.pngFilePath;
+  let appliedCropTop = 0;
+  let appliedCropBottom = fin.height;
+
+  const hasCropTop = cropOpts && typeof cropOpts.cropTop === "number" && Number.isFinite(cropOpts.cropTop);
+  const hasCropBottom = cropOpts && typeof cropOpts.cropBottom === "number" && Number.isFinite(cropOpts.cropBottom);
+  if (hasCropTop || hasCropBottom) {
+    const reqTop = hasCropTop ? Math.round(cropOpts.cropTop) : 0;
+    const reqBot = hasCropBottom ? Math.round(cropOpts.cropBottom) : fin.height;
+    if (reqTop > 0 || reqBot < fin.height) {
+      const cropped = cropRgbaRows(fin.rgba, fin.width, fin.height, reqTop, reqBot, {
+        encodePng: true,
+        compressionLevel: 3
+      });
+      outWidth = cropped.width;
+      outHeight = cropped.height;
+      outPngBuffer = cropped.pngBuffer;
+      appliedCropTop = cropped.cropTop;
+      appliedCropBottom = cropped.cropBottom;
+      outFilePath = path.join(SNAP_DIR, `hcut_long_trim_${Date.now()}.png`);
+      fs.writeFileSync(outFilePath, outPngBuffer);
+    }
+  }
+
   const sf = sess.scaleFactor || 1;
-  const dipFullW = Math.max(24, Math.round(fin.width / sf));
-  const dipFullH = Math.max(24, Math.round(fin.height / sf));
+  const dipFullW = Math.max(24, Math.round(outWidth / sf));
+  const dipFullH = Math.max(24, Math.round(outHeight / sf));
   const screenX = (sess.displayBounds?.x || 0) + Math.round(sess.rect.x);
   const screenY = (sess.displayBounds?.y || 0) + Math.round(sess.rect.y);
-  const fileUrl = `${pathToFileURL(fin.pngFilePath).href}?t=${Date.now()}`;
+  const fileUrl = `${pathToFileURL(outFilePath).href}?t=${Date.now()}`;
   const inlineDataUrl =
-    fin.height <= 8192 && fin.pngBuffer.length <= 6 * 1024 * 1024
-      ? `data:image/png;base64,${fin.pngBuffer.toString("base64")}`
+    outHeight <= 8192 && outPngBuffer.length <= 6 * 1024 * 1024
+      ? `data:image/png;base64,${outPngBuffer.toString("base64")}`
       : null;
 
   recordSnipHistory({
@@ -2026,42 +2042,49 @@ async function deliverActiveScrollCapture(action = "copy") {
     screenX,
     screenY,
     dataUrl: inlineDataUrl || fileUrl,
-    imageFilePath: fin.pngFilePath,
+    imageFilePath: outFilePath,
     isLongImage: true
   });
 
   const hasParentLayer = snipperSessionStack.length > 0;
   const parentLayer = snipperSessionStack.length;
   scrollCaptureSession = null;
+  const meta = {
+    width: outWidth,
+    height: outHeight,
+    cropTop: appliedCropTop,
+    cropBottom: appliedCropBottom,
+    filePath: outFilePath
+  };
 
   if (action === "copy") {
-    const copied = await writeClipboardPngBuffer(fin.pngBuffer);
+    const copied = await writeClipboardPngBuffer(outPngBuffer);
     if (hasParentLayer) {
       await popNestedSnipSession({
-        toastMsg: `已复制长截图 (${fin.width}×${fin.height}) · 已返回第 ${parentLayer} 层`,
+        toastMsg: `已复制长截图 (${outWidth}×${outHeight}) · 已返回第 ${parentLayer} 层`,
         resumeFromPark: true
       });
-      return { ok: copied, width: fin.width, height: fin.height, poppedToLayer: parentLayer };
+      return { ok: copied, ...meta, poppedToLayer: parentLayer };
     }
     restoreStudioOnCancel = false;
     hideSnipperSession();
-    return { ok: copied, width: fin.width, height: fin.height };
+    return { ok: copied, ...meta };
   }
 
   if (action === "save") {
     if (hasParentLayer) {
       if (!config.general?.quickSaveWithoutDialog) suspendSnippersForExternalUi();
-      const saveRes = await savePngBuffer(fin.pngBuffer, "Hcut_Long");
+      const saveRes = await savePngBuffer(outPngBuffer, "Hcut_Long");
       await popNestedSnipSession({
         toastMsg: saveRes?.ok ? `已保存长截图 · 已返回第 ${parentLayer} 层` : `已返回第 ${parentLayer} 层`,
         resumeFromPark: true
       });
-      return { ...saveRes, width: fin.width, height: fin.height, poppedToLayer: parentLayer };
+      return { ...saveRes, ...meta, poppedToLayer: parentLayer };
     }
     restoreStudioOnCancel = false;
     hideSnipperSession();
-    const saveRes = await savePngBuffer(fin.pngBuffer, "Hcut_Long");
-    return { ...saveRes, width: fin.width, height: fin.height };
+    const saveRes = await savePngBuffer(outPngBuffer, "Hcut_Long");
+    return { ...saveRes, ...meta };
   }
 
   if (action === "pin") {
@@ -2073,15 +2096,15 @@ async function deliverActiveScrollCapture(action = "copy") {
       kind: "image",
       imageDataUrl: inlineDataUrl,
       imageSrc: fileUrl,
-      imageFilePath: fin.pngFilePath,
+      imageFilePath: outFilePath,
       x: screenX,
       y: screenY,
       width: dipFullW,
       height: dipFullH,
       fullImageWidth: dipFullW,
       fullImageHeight: dipFullH,
-      naturalWidth: fin.width,
-      naturalHeight: fin.height,
+      naturalWidth: outWidth,
+      naturalHeight: outHeight,
       scaleFactor: sf,
       isLongImage: true,
       isScrollableLongPin: true,
@@ -2090,9 +2113,9 @@ async function deliverActiveScrollCapture(action = "copy") {
     });
     if (hasParentLayer) {
       await popNestedSnipSession({ toastMsg: `已贴出长截图 · 已返回第 ${parentLayer} 层`, resumeFromPark: true });
-      return { ok: true, width: fin.width, height: fin.height, poppedToLayer: parentLayer };
+      return { ok: true, ...meta, poppedToLayer: parentLayer };
     }
-    return { ok: true, width: fin.width, height: fin.height };
+    return { ok: true, ...meta };
   }
 
   if (action === "ocr") {
@@ -2107,14 +2130,14 @@ async function deliverActiveScrollCapture(action = "copy") {
     sendStudioPayload({
       mode: "image-ocr",
       imageDataUrl: inlineDataUrl,
-      imageFilePath: fin.pngFilePath
+      imageFilePath: outFilePath
     });
-    return { ok: true, width: fin.width, height: fin.height };
+    return { ok: true, ...meta };
   }
 
   restoreStudioOnCancel = false;
   hideSnipperSession();
-  return { ok: true };
+  return { ok: true, ...meta };
 }
 
 /* =========================================================================
@@ -2967,10 +2990,27 @@ function setupIpcHandlers() {
 
   // Long Screenshot (Scrolling Capture) IPC
   ipcMain.handle("snipper-scroll-start", async (_e, payload) => await startScrollCaptureSession(payload));
-  ipcMain.handle("snipper-scroll-toggle-pause", () => toggleActiveScrollPause());
   ipcMain.handle("snipper-scroll-finalize", async () => await finalizeActiveScrollCapture());
-  ipcMain.handle("snipper-scroll-deliver", async (_e, { action }) => await deliverActiveScrollCapture(action || "copy"));
+  ipcMain.handle("snipper-scroll-deliver", async (_e, payload) =>
+    await deliverActiveScrollCapture(payload?.action || "copy", {
+      cropTop: payload?.cropTop,
+      cropBottom: payload?.cropBottom
+    })
+  );
   ipcMain.handle("snipper-scroll-cancel", async () => await cancelActiveScrollCapture());
+  ipcMain.on("snipper-scroll-panel-hover", (_e, hovering) => {
+    const sess = scrollCaptureSession;
+    if (!sess || sess.finalized || !sess.snipperWin || sess.snipperWin.isDestroyed()) return;
+    try {
+      if (hovering) {
+        sess.snipperWin.setIgnoreMouseEvents(false);
+        sess.clickThroughActive = false;
+      } else {
+        sess.snipperWin.setIgnoreMouseEvents(true, { forward: true });
+        sess.clickThroughActive = true;
+      }
+    } catch {}
+  });
 
   // Pin (Paster) IPC — Zero-Distortion Win32 SWP_NOSIZE Dragging (NEVER calls Electron getBounds/setBounds!)
   ipcMain.on("pin-drag-start", (event) => {
@@ -3436,12 +3476,60 @@ function startTestControlServer(port) {
                 return true;
               })()`);
             }
-          } else if (parsed.cmd === "toggle-pause") {
-            actionResult = toggleActiveScrollPause();
           } else if (parsed.cmd === "finalize") {
             actionResult = await finalizeActiveScrollCapture();
+          } else if (parsed.cmd === "inspect-trim-ui") {
+            const targetWin =
+              scrollCaptureSession?.snipperWin ||
+              Array.from(residentSnippers.values()).find((e) => e.win && !e.win.isDestroyed())?.win;
+            if (targetWin && !targetWin.isDestroyed()) {
+              const topArg = typeof parsed.setCropTop === "number" ? parsed.setCropTop : "null";
+              const botArg = typeof parsed.setCropBottom === "number" ? parsed.setCropBottom : "null";
+              actionResult = await targetWin.webContents.executeJavaScript(`(async () => {
+                if (${topArg} !== null || ${botArg} !== null) {
+                  window.__hcutSetScrollTrimRange(
+                    ${topArg} !== null ? ${topArg} : undefined,
+                    ${botArg} !== null ? ${botArg} : undefined
+                  );
+                  await new Promise((r) => requestAnimationFrame(r));
+                }
+                const modal = document.getElementById("scroll-trim-modal");
+                const topH = document.getElementById("trim-handle-top");
+                const botH = document.getElementById("trim-handle-bot");
+                const railBox = document.getElementById("trim-rail-box");
+                const badge = document.getElementById("trim-dim-badge");
+                const resetBtn = document.getElementById("btn-trim-reset");
+                const lblTop = document.getElementById("trim-lbl-top");
+                const lblBot = document.getElementById("trim-lbl-bot");
+                const rOf = (el) => {
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
+                };
+                return {
+                  phase,
+                  modalVisible: Boolean(modal && !modal.classList.contains("hidden")),
+                  dimBadgeText: badge ? badge.textContent : "",
+                  resetDisabled: resetBtn ? Boolean(resetBtn.disabled) : null,
+                  lblTop: lblTop ? lblTop.textContent : "",
+                  lblBot: lblBot ? lblBot.textContent : "",
+                  topHandleRect: rOf(topH),
+                  botHandleRect: rOf(botH),
+                  railBoxRect: rOf(railBox),
+                  activeFrameRect: rOf(document.getElementById("trim-active-frame"))
+                };
+              })()`);
+              if (parsed.screenshotPath) {
+                await new Promise((r) => setTimeout(r, 120));
+                const img = await targetWin.webContents.capturePage();
+                fs.writeFileSync(parsed.screenshotPath, img.toPNG());
+              }
+            }
           } else if (parsed.cmd === "deliver") {
-            actionResult = await deliverActiveScrollCapture(parsed.action || "copy");
+            actionResult = await deliverActiveScrollCapture(parsed.action || "copy", {
+              cropTop: parsed.cropTop,
+              cropBottom: parsed.cropBottom
+            });
           } else if (parsed.cmd === "cancel") {
             actionResult = await cancelActiveScrollCapture();
           }

@@ -288,6 +288,33 @@ function encodeThumbnailDataUrl(rgbaBuf, srcW, srcH, opts = {}) {
 }
 
 /**
+ * Zero-copy vertical row crop on an RGBA buffer + lossless PNG encode.
+ */
+function cropRgbaRows(rgbaBuf, width, fullHeight, cropTop = 0, cropBottom = fullHeight, { encodePng = true, compressionLevel = 3 } = {}) {
+  const w = Math.floor(Number(width));
+  const h = Math.floor(Number(fullHeight));
+  if (!(w > 0 && h > 0)) {
+    throw new Error(`Invalid source dimensions for cropRgbaRows: ${width}x${fullHeight}`);
+  }
+  const minH = Math.min(h, 24);
+  let y0 = Math.max(0, Math.min(h - minH, Math.round(Number(cropTop) || 0)));
+  let y1 = Math.max(y0 + minH, Math.min(h, Math.round(cropBottom === undefined || cropBottom === null ? h : Number(cropBottom))));
+  const outH = y1 - y0;
+  const rowBytes = w * 4;
+  const subRgba = rgbaBuf.subarray(y0 * rowBytes, y1 * rowBytes);
+  const pngBuffer = encodePng ? encodePngRgba(subRgba, w, outH, { compressionLevel }) : null;
+  return {
+    width: w,
+    height: outH,
+    cropTop: y0,
+    cropBottom: y1,
+    isTrimmed: y0 > 0 || y1 < h,
+    rgba: subRgba,
+    pngBuffer
+  };
+}
+
+/**
  * Slices tall RGBA buffers vertically with configurable overlap (for PP-OCRv6 high-recall long-image OCR).
  */
 function sliceRgbaVertical(rgbaBuf, width, height, { sliceHeight = 1800, overlap = 160, compressionLevel = 2 } = {}) {
@@ -679,6 +706,7 @@ class ScrollStitcher {
     this.staticBottomMask = new Uint8Array(this.frameHeight).fill(1);
     this.stickyTop = 0;
     this.stickyBottom = 0;
+    this.appliedStickyTop = 0;
     this.appliedStickyBottom = 0;
     this.stickyInitialized = false;
 
@@ -686,6 +714,8 @@ class ScrollStitcher {
     this.reachedEnd = false;
     this.reachedMaxHeight = false;
     this.fastScrollWarning = false;
+    this.reverseScrollWarning = false;
+    this.lockedDirection = null; // null -> locks to "down" or "up" on first accepted scroll step
     this.totalScrolledDy = 0;
     this.lastDy = 0;
     this.lastConfidence = 1;
@@ -709,6 +739,9 @@ class ScrollStitcher {
   getPreviewHeight() {
     if (this.frameCount === 0) return 0;
     if (this.acceptedScrollSteps === 0) return this.frameHeight;
+    if (this.lockedDirection === "up") {
+      return Math.min(this.maxHeight, this.writeY + this.appliedStickyTop);
+    }
     return Math.min(this.maxHeight, this.writeY + this.appliedStickyBottom);
   }
 
@@ -798,12 +831,12 @@ class ScrollStitcher {
     };
   }
 
-  _findDisplacement(prevFrame, currFrame, bodyTop, bodyBottom) {
+  _findDisplacement(prevFrame, currFrame, bodyTop, bodyBottom, prevFeatOpt = null, currFeatOpt = null) {
     const bodyH = bodyBottom - bodyTop;
     if (bodyH < 24) return null;
 
-    const prevFeat = extractBodyRowFeatures(prevFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
-    const currFeat = extractBodyRowFeatures(currFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+    const prevFeat = prevFeatOpt || extractBodyRowFeatures(prevFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+    const currFeat = currFeatOpt || extractBodyRowFeatures(currFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
 
     const maxDy = Math.max(1, Math.floor(bodyH * this.maxScrollRatio));
     const minOvH = Math.max(14, Math.floor(bodyH * 0.13));
@@ -942,6 +975,50 @@ class ScrollStitcher {
       return { valid: false, reason: "no-fine-match", prevFeat, currFeat };
     }
 
+    // Measure dy = 0 (stationary / in-place animation like blinking cursor or spinner) on the exact same body band.
+    // A genuine scroll MUST fit significantly better at best.dy than at dy = 0!
+    let zeroAnchorMadSum = 0;
+    let zeroAnchorRows = 0;
+    let zeroAllMadSum = 0;
+    let zeroAllRows = 0;
+    const zeroStride = bodyH > 180 ? 2 : 1;
+    for (let r = 0; r < bodyH; r++) {
+      const isAnc = prevFeat.isAnchor[r] || currFeat.isAnchor[r];
+      if (!isAnc && (r % zeroStride !== 0)) continue;
+      const rMad = rowRgbMadRgba(
+        prevFrame,
+        bodyTop + r,
+        currFrame,
+        bodyTop + r,
+        this.width,
+        this.xStart,
+        this.xEnd,
+        stepX
+      );
+      zeroAllMadSum += rMad;
+      zeroAllRows++;
+      if (isAnc) {
+        zeroAnchorMadSum += rMad;
+        zeroAnchorRows++;
+      }
+    }
+    const zeroOverallMad = zeroAllRows > 0 ? zeroAllMadSum / zeroAllRows : 999;
+    const zeroAnchorMad = zeroAnchorRows > 0 ? zeroAnchorMadSum / zeroAnchorRows : zeroOverallMad;
+    const zeroVerifyScore = zeroAnchorRows > 0 ? zeroAnchorMad * 0.74 + zeroOverallMad * 0.26 : zeroOverallMad;
+
+    // If dy=0 already matches better (or nearly as well) as best.dy, the page did NOT scroll (in-place UI animation!)
+    if (zeroVerifyScore <= best.verifyScore + 2.2 || best.verifyScore > zeroVerifyScore * 0.62) {
+      return {
+        valid: false,
+        inPlaceChange: true,
+        reason: "stationary-in-place-animation",
+        zeroVerifyScore,
+        ...best,
+        prevFeat,
+        currFeat
+      };
+    }
+
     const lowAnchorOverlap =
       best.anchorRows > 0 && best.anchorBoth / best.anchorRows < 0.28 && best.anchorMad > 7.5;
     const rejected =
@@ -997,8 +1074,14 @@ class ScrollStitcher {
 
   /**
    * Pushes one raw frame buffer (BGRA or RGBA) into the stitcher.
+   * Enforces strict single-direction scrolling (one-way ratchet):
+   * - Locks direction ("down" or "up") on first accepted scroll step (or explicit initialDirection).
+   * - Strictly rejects reverse-direction frames while preserving the high-water mark frontier.
    */
-  pushFrame(rawFrameBuf, { pixelFormat = this.pixelFormat, byteOffset = 0 } = {}) {
+  pushFrame(
+    rawFrameBuf,
+    { pixelFormat = this.pixelFormat, byteOffset = 0, hwWheelDirection = null, minStepDy = 1 } = {}
+  ) {
     if (this.finalizedResult) {
       throw new Error("ScrollStitcher has already been finalized");
     }
@@ -1017,11 +1100,13 @@ class ScrollStitcher {
         accepted: true,
         frameIndex: 0,
         dy: 0,
+        lockedDirection: this.lockedDirection,
         stickyTop: 0,
         stickyBottom: 0,
         reachedEnd: false,
         reachedMaxHeight: false,
         fastScrollWarning: false,
+        reverseScrollWarning: false,
         confidence: 1,
         mad: 0,
         totalHeight: this.getPreviewHeight()
@@ -1033,18 +1118,20 @@ class ScrollStitcher {
       return {
         accepted: false,
         dy: 0,
+        lockedDirection: this.lockedDirection,
         stickyTop: this.stickyTop,
         stickyBottom: this.stickyBottom,
         reachedEnd: true,
         reachedMaxHeight: true,
         fastScrollWarning: false,
+        reverseScrollWarning: false,
         confidence: 1,
         mad: 0,
         totalHeight: this.getPreviewHeight()
       };
     }
 
-    // 1. Zero-displacement / reached-bottom check
+    // 1. Zero-displacement check against frontier frame
     const checkY0 = this.stickyTop;
     const checkY1 = Math.max(checkY0 + 16, H - this.stickyBottom);
     const directMad = computeFrameMad(this.lastAcceptedFrame, curr, this.width, H, {
@@ -1058,19 +1145,29 @@ class ScrollStitcher {
     });
 
     if (directMad < this.unchangedMadThreshold) {
-      this.unchangedCount++;
-      if (this.unchangedCount >= this.endRepeatThreshold) {
-        this.reachedEnd = true;
+      const isOppositeWheel =
+        this.lockedDirection &&
+        hwWheelDirection &&
+        hwWheelDirection !== this.lockedDirection;
+      if (isOppositeWheel) {
+        this.reverseScrollWarning = true;
+      } else {
+        this.unchangedCount++;
+        if (this.unchangedCount >= this.endRepeatThreshold) {
+          this.reachedEnd = true;
+        }
       }
       this.lastDy = 0;
       return {
         accepted: false,
         dy: 0,
+        lockedDirection: this.lockedDirection,
         stickyTop: this.stickyTop,
         stickyBottom: this.stickyBottom,
         reachedEnd: this.reachedEnd,
         reachedMaxHeight: this.reachedMaxHeight,
         fastScrollWarning: false,
+        reverseScrollWarning: Boolean(isOppositeWheel || this.reverseScrollWarning),
         confidence: 1,
         mad: directMad,
         totalHeight: this.getPreviewHeight()
@@ -1081,102 +1178,328 @@ class ScrollStitcher {
     const stickyCand = this._detectStickyCandidate(curr);
     const bodyTop = stickyCand.stickyTop;
     const bodyBottom = H - stickyCand.stickyBottom;
+    const bodyH = bodyBottom - bodyTop;
+    if (bodyH < 24) {
+      return {
+        accepted: false,
+        dy: 0,
+        lockedDirection: this.lockedDirection,
+        stickyTop: this.stickyTop,
+        stickyBottom: this.stickyBottom,
+        reachedEnd: false,
+        reachedMaxHeight: this.reachedMaxHeight,
+        fastScrollWarning: true,
+        reverseScrollWarning: false,
+        confidence: 0,
+        mad: 999,
+        reason: "invalid-body",
+        totalHeight: this.getPreviewHeight()
+      };
+    }
 
-    // 3. Multi-block coarse-to-fine displacement match
-    const match = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom);
-    if (!match || !match.valid) {
+    const lastFeat = extractBodyRowFeatures(this.lastAcceptedFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+    const currFeat = extractBodyRowFeatures(curr, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+
+    // matchDown: user scrolled page DOWN (content moved UP on screen)
+    // matchUp:   user scrolled page UP   (content moved DOWN on screen)
+    let activeDir = this.lockedDirection;
+    let forwardMatch = null;
+    let reverseMatch = null;
+
+    if (!activeDir) {
+      const matchDown = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat);
+      const matchUp = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat);
+      const downOk = Boolean(matchDown && matchDown.valid);
+      const upOk = Boolean(matchUp && matchUp.valid);
+
+      if (downOk && !upOk) {
+        activeDir = "down";
+        forwardMatch = matchDown;
+      } else if (upOk && !downOk) {
+        activeDir = "up";
+        forwardMatch = matchUp;
+      } else if (downOk && upOk) {
+        if (hwWheelDirection === "up" && matchUp.verifyScore <= matchDown.verifyScore + 3.5) {
+          activeDir = "up";
+          forwardMatch = matchUp;
+        } else if (hwWheelDirection === "down" && matchDown.verifyScore <= matchUp.verifyScore + 3.5) {
+          activeDir = "down";
+          forwardMatch = matchDown;
+        } else if (matchUp.verifyScore + 1.5 < matchDown.verifyScore) {
+          activeDir = "up";
+          forwardMatch = matchUp;
+        } else {
+          activeDir = "down";
+          forwardMatch = matchDown;
+        }
+      }
+    } else if (activeDir === "down") {
+      forwardMatch = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat);
+      if (!forwardMatch || !forwardMatch.valid) {
+        reverseMatch = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat);
+      }
+    } else {
+      forwardMatch = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat);
+      if (!forwardMatch || !forwardMatch.valid) {
+        reverseMatch = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat);
+      }
+    }
+
+    // 3. Enforce strict single-direction ratchet & handle reverse, stationary animation, or unmatchable scroll
+    if (!forwardMatch || !forwardMatch.valid) {
+      // Stationary in-place animation (blinking cursor, terminal spinner, hover glow) -> silently ignore without warning!
+      const isInPlace =
+        (forwardMatch && forwardMatch.inPlaceChange) ||
+        (reverseMatch && reverseMatch.inPlaceChange);
+      const oppositeHw = Boolean(this.lockedDirection && hwWheelDirection && hwWheelDirection !== this.lockedDirection);
+      const isReverse = Boolean(this.lockedDirection && ((reverseMatch && reverseMatch.valid) || oppositeHw));
+      if (isReverse) {
+        this.reverseScrollWarning = true;
+        this.fastScrollWarning = false;
+        this.lastDy = 0;
+        return {
+          accepted: false,
+          dy: reverseMatch && reverseMatch.valid ? -reverseMatch.dy : 0,
+          lockedDirection: this.lockedDirection,
+          stickyTop: this.stickyTop,
+          stickyBottom: this.stickyBottom,
+          reachedEnd: false,
+          reachedMaxHeight: this.reachedMaxHeight,
+          fastScrollWarning: false,
+          reverseScrollWarning: true,
+          confidence: 0,
+          mad: reverseMatch && typeof reverseMatch.verifyScore === "number" ? reverseMatch.verifyScore : directMad,
+          reason: "reverse-scroll-blocked",
+          totalHeight: this.getPreviewHeight()
+        };
+      }
+
+      if (isInPlace) {
+        this.lastDy = 0;
+        return {
+          accepted: false,
+          inPlaceChange: true,
+          dy: 0,
+          lockedDirection: this.lockedDirection,
+          stickyTop: this.stickyTop,
+          stickyBottom: this.stickyBottom,
+          reachedEnd: false,
+          reachedMaxHeight: this.reachedMaxHeight,
+          fastScrollWarning: false,
+          reverseScrollWarning: this.reverseScrollWarning,
+          confidence: 1,
+          mad: directMad,
+          reason: "stationary-in-place-animation",
+          totalHeight: this.getPreviewHeight()
+        };
+      }
+
       this.fastScrollWarning = true;
       this.lastDy = 0;
       this.lastConfidence = 0;
       return {
         accepted: false,
         dy: 0,
+        lockedDirection: this.lockedDirection,
         stickyTop: this.stickyTop,
         stickyBottom: this.stickyBottom,
         reachedEnd: false,
         reachedMaxHeight: this.reachedMaxHeight,
         fastScrollWarning: true,
+        reverseScrollWarning: this.reverseScrollWarning,
         confidence: 0,
-        mad: match && typeof match.verifyScore === "number" ? match.verifyScore : 999,
-        reason: match ? match.reason || "low-confidence" : "invalid-body",
+        mad: forwardMatch && typeof forwardMatch.verifyScore === "number" ? forwardMatch.verifyScore : 999,
+        reason: forwardMatch ? forwardMatch.reason || "low-confidence" : "no-match",
         totalHeight: this.getPreviewHeight()
       };
     }
 
-    // 4. Commit sticky header/footer mask & reconcile writeY pointer
+    // Wait for either larger overlap step during fast continuous motion OR settled resting frame
+    if (minStepDy > 1 && forwardMatch.dy < minStepDy) {
+      this.fastScrollWarning = false;
+      this.reverseScrollWarning = false;
+      return {
+        accepted: false,
+        pendingSmallStep: true,
+        dy: forwardMatch.dy,
+        lockedDirection: this.lockedDirection || activeDir,
+        stickyTop: this.stickyTop,
+        stickyBottom: this.stickyBottom,
+        reachedEnd: false,
+        reachedMaxHeight: this.reachedMaxHeight,
+        fastScrollWarning: false,
+        reverseScrollWarning: false,
+        confidence: Math.max(0, Math.min(1, 1 - forwardMatch.verifyScore / 28)),
+        mad: forwardMatch.verifyScore,
+        totalHeight: this.getPreviewHeight()
+      };
+    }
+
+    // 4. Lock direction & commit sticky header/footer mask
+    if (!this.lockedDirection) {
+      this.lockedDirection = activeDir;
+    }
     this.unchangedCount = 0;
     this.reachedEnd = false;
     this.fastScrollWarning = false;
+    this.reverseScrollWarning = false;
     this.staticTopMask = stickyCand.nextTopMask;
     this.staticBottomMask = stickyCand.nextBottomMask;
     this.stickyTop = stickyCand.stickyTop;
     this.stickyBottom = stickyCand.stickyBottom;
     this.stickyInitialized = true;
 
-    if (this.acceptedScrollSteps === 0) {
-      // Peel Frame 0's stickyBottom off the active body end (tail stickyBottom will be attached from final frame)
-      this.writeY = H - this.stickyBottom;
-      this.appliedStickyBottom = this.stickyBottom;
-    } else if (this.stickyBottom < this.appliedStickyBottom) {
-      // Restore any rows from lastAcceptedFrame if stickyBottom refined smaller on later scroll
-      const restoreRows = this.appliedStickyBottom - this.stickyBottom;
-      this._ensureRowCapacity(this.writeY + restoreRows);
-      const srcY0 = H - this.appliedStickyBottom;
-      this.lastAcceptedFrame.copy(
-        this.canvasBuf,
-        this.writeY * this.rowBytes,
-        srcY0 * this.rowBytes,
-        (srcY0 + restoreRows) * this.rowBytes
+    const { dy, ovH, prevFeat, currFeat: matchedCurrFeat } = forwardMatch;
+    let stitchCutY = 0;
+    let kBest = 0;
+    let cutEnergy = 0;
+
+    if (this.lockedDirection === "down") {
+      if (this.acceptedScrollSteps === 0) {
+        // Peel Frame 0's stickyBottom off the active body end (tail stickyBottom will be attached from final frame)
+        this.writeY = H - this.stickyBottom;
+        this.appliedStickyBottom = this.stickyBottom;
+      } else if (this.stickyBottom < this.appliedStickyBottom) {
+        const restoreRows = this.appliedStickyBottom - this.stickyBottom;
+        this._ensureRowCapacity(this.writeY + restoreRows);
+        const srcY0 = H - this.appliedStickyBottom;
+        this.lastAcceptedFrame.copy(
+          this.canvasBuf,
+          this.writeY * this.rowBytes,
+          srcY0 * this.rowBytes,
+          (srcY0 + restoreRows) * this.rowBytes
+        );
+        this.writeY += restoreRows;
+        this.appliedStickyBottom = this.stickyBottom;
+      }
+
+      const cut = this._selectMinimumEnergyCutRow(
+        this.lastAcceptedFrame,
+        curr,
+        bodyTop,
+        dy,
+        ovH,
+        prevFeat,
+        matchedCurrFeat
       );
-      this.writeY += restoreRows;
-      this.appliedStickyBottom = this.stickyBottom;
-    }
+      kBest = cut.kBest;
+      cutEnergy = cut.cutEnergy;
 
-    // 5. Minimum-energy blank-line hard-cut stitch (ZERO alpha feathering)
-    const { dy, ovH, prevFeat, currFeat } = match;
-    const { kBest, cutEnergy } = this._selectMinimumEnergyCutRow(
-      this.lastAcceptedFrame,
-      curr,
-      bodyTop,
-      dy,
-      ovH,
-      prevFeat,
-      currFeat
-    );
+      stitchCutY = this.writeY - ovH + kBest;
+      const currStartRow = bodyTop + kBest;
+      let rowsToCopy = bodyBottom - currStartRow;
+      const maxBodyWriteY = Math.max(bodyTop + 1, this.maxHeight - this.appliedStickyBottom);
 
-    const stitchCutY = this.writeY - ovH + kBest;
-    const currStartRow = bodyTop + kBest;
-    let rowsToCopy = bodyBottom - currStartRow; // === ovH - kBest + dy
-    const maxBodyWriteY = Math.max(bodyTop + 1, this.maxHeight - this.appliedStickyBottom);
+      if (stitchCutY + rowsToCopy >= maxBodyWriteY) {
+        rowsToCopy = Math.max(0, maxBodyWriteY - stitchCutY);
+        this.reachedMaxHeight = true;
+        this.reachedEnd = true;
+      }
 
-    if (stitchCutY + rowsToCopy >= maxBodyWriteY) {
-      rowsToCopy = Math.max(0, maxBodyWriteY - stitchCutY);
-      this.reachedMaxHeight = true;
-      this.reachedEnd = true;
-    }
+      if (rowsToCopy > 0) {
+        this._ensureRowCapacity(stitchCutY + rowsToCopy + this.appliedStickyBottom);
+        curr.copy(
+          this.canvasBuf,
+          stitchCutY * this.rowBytes,
+          currStartRow * this.rowBytes,
+          (currStartRow + rowsToCopy) * this.rowBytes
+        );
+        this.writeY = stitchCutY + rowsToCopy;
+      }
+    } else {
+      // lockedDirection === "up": prepend new top rows above existing canvas while preserving Frame 0's bottom
+      if (this.acceptedScrollSteps === 0) {
+        this.appliedStickyTop = this.stickyTop;
+        if (this.stickyTop > 0) {
+          this.canvasBuf.copy(this.canvasBuf, 0, this.stickyTop * this.rowBytes, H * this.rowBytes);
+          this.writeY = H - this.stickyTop;
+        }
+      } else if (this.stickyTop < this.appliedStickyTop) {
+        const restoreRows = this.appliedStickyTop - this.stickyTop;
+        this._ensureRowCapacity(this.writeY + restoreRows);
+        this.canvasBuf.copy(this.canvasBuf, restoreRows * this.rowBytes, 0, this.writeY * this.rowBytes);
+        this.lastAcceptedFrame.copy(
+          this.canvasBuf,
+          0,
+          this.stickyTop * this.rowBytes,
+          this.appliedStickyTop * this.rowBytes
+        );
+        this.writeY += restoreRows;
+        this.appliedStickyTop = this.stickyTop;
+      }
 
-    if (rowsToCopy > 0) {
-      this._ensureRowCapacity(stitchCutY + rowsToCopy + this.appliedStickyBottom);
-      curr.copy(
-        this.canvasBuf,
-        stitchCutY * this.rowBytes,
-        currStartRow * this.rowBytes,
-        (currStartRow + rowsToCopy) * this.rowBytes
+      // In upward match, prevFrame=curr (higher in doc) and currFrame=lastAcceptedFrame (lower in doc)
+      const cut = this._selectMinimumEnergyCutRow(
+        curr,
+        this.lastAcceptedFrame,
+        bodyTop,
+        dy,
+        ovH,
+        prevFeat,
+        matchedCurrFeat
       );
-      this.writeY = stitchCutY + rowsToCopy;
+      kBest = cut.kBest;
+      cutEnergy = cut.cutEnergy;
+
+      let newTopRows = dy + kBest; // curr rows [bodyTop .. bodyTop + dy + kBest)
+      const keptExistingRows = Math.max(0, this.writeY - kBest);
+      const maxBodyRows = Math.max(1, this.maxHeight - this.appliedStickyTop);
+
+      if (newTopRows + keptExistingRows >= maxBodyRows) {
+        const excess = newTopRows + keptExistingRows - maxBodyRows;
+        const currStartTrim = Math.min(newTopRows, excess);
+        newTopRows -= currStartTrim;
+        this.reachedMaxHeight = true;
+        this.reachedEnd = true;
+        if (newTopRows > 0) {
+          this._ensureRowCapacity(newTopRows + keptExistingRows + this.appliedStickyTop);
+          this.canvasBuf.copy(
+            this.canvasBuf,
+            newTopRows * this.rowBytes,
+            kBest * this.rowBytes,
+            (kBest + keptExistingRows) * this.rowBytes
+          );
+          const srcRow0 = bodyTop + currStartTrim;
+          curr.copy(
+            this.canvasBuf,
+            0,
+            srcRow0 * this.rowBytes,
+            (srcRow0 + newTopRows) * this.rowBytes
+          );
+          this.writeY = newTopRows + keptExistingRows;
+        }
+      } else if (newTopRows > 0) {
+        this._ensureRowCapacity(newTopRows + keptExistingRows + this.appliedStickyTop);
+        this.canvasBuf.copy(
+          this.canvasBuf,
+          newTopRows * this.rowBytes,
+          kBest * this.rowBytes,
+          (kBest + keptExistingRows) * this.rowBytes
+        );
+        curr.copy(
+          this.canvasBuf,
+          0,
+          bodyTop * this.rowBytes,
+          (bodyTop + newTopRows) * this.rowBytes
+        );
+        this.writeY = newTopRows + keptExistingRows;
+      }
+      stitchCutY = newTopRows;
     }
 
     this.lastAcceptedFrame = curr;
     this.frameCount++;
     this.acceptedScrollSteps++;
     this.totalScrolledDy += dy;
-    this.lastDy = dy;
-    this.lastConfidence = Math.max(0, Math.min(1, 1 - match.verifyScore / 28));
+    this.lastDy = this.lockedDirection === "up" ? -dy : dy;
+    this.lastConfidence = Math.max(0, Math.min(1, 1 - forwardMatch.verifyScore / 28));
 
     return {
       accepted: true,
       frameIndex: this.frameCount - 1,
       dy,
+      signedDy: this.lastDy,
+      lockedDirection: this.lockedDirection,
       cutOffsetInOverlap: kBest,
       cutRowAbsoluteY: stitchCutY,
       cutEnergy,
@@ -1185,20 +1508,35 @@ class ScrollStitcher {
       reachedEnd: this.reachedEnd,
       reachedMaxHeight: this.reachedMaxHeight,
       fastScrollWarning: false,
+      reverseScrollWarning: false,
       confidence: this.lastConfidence,
-      mad: match.verifyScore,
+      mad: forwardMatch.verifyScore,
       totalHeight: this.getPreviewHeight()
     };
   }
 
   /**
-   * Generates a live vertical preview thumbnail (including pending stickyBottom from latest accepted frame)
+   * Generates a live vertical preview thumbnail (including pending sticky header/footer from latest accepted frame)
    * without mutating ongoing stitch state.
    */
   getPreviewThumbnail({ maxWidth = 132, maxHeight = 360 } = {}) {
     if (this.frameCount === 0) return null;
     if (this.finalizedResult) {
       return encodeThumbnailDataUrl(this.finalizedResult.rgba, this.width, this.finalizedResult.height, {
+        maxWidth,
+        maxHeight
+      });
+    }
+    if (this.lockedDirection === "up" && this.acceptedScrollSteps > 0) {
+      const headRows = this.appliedStickyTop;
+      const totalH = Math.min(this.maxHeight, this.writeY + headRows);
+      if (headRows > 0 && this.lastAcceptedFrame) {
+        const tmp = Buffer.allocUnsafe(totalH * this.rowBytes);
+        this.lastAcceptedFrame.copy(tmp, 0, 0, headRows * this.rowBytes);
+        this.canvasBuf.copy(tmp, headRows * this.rowBytes, 0, (totalH - headRows) * this.rowBytes);
+        return encodeThumbnailDataUrl(tmp, this.width, totalH, { maxWidth, maxHeight });
+      }
+      return encodeThumbnailDataUrl(this.canvasBuf.subarray(0, totalH * this.rowBytes), this.width, totalH, {
         maxWidth,
         maxHeight
       });
@@ -1222,7 +1560,7 @@ class ScrollStitcher {
   }
 
   /**
-   * Finalizes the long screenshot by attaching stickyBottom from the final accepted frame
+   * Finalizes the long screenshot by attaching pending sticky header/footer from the final accepted frame
    * and optionally encoding the full-height PNG buffer.
    */
   finalize({ encodePng = true, compressionLevel = 3 } = {}) {
@@ -1243,19 +1581,37 @@ class ScrollStitcher {
     }
 
     let finalH = this.writeY;
-    const tailRows = this.acceptedScrollSteps > 0 ? this.appliedStickyBottom : 0;
-    if (tailRows > 0 && this.lastAcceptedFrame) {
-      const allowedTail = Math.max(0, Math.min(tailRows, this.maxHeight - this.writeY));
-      if (allowedTail > 0) {
-        this._ensureRowCapacity(this.writeY + allowedTail);
-        const srcY0 = this.frameHeight - tailRows;
-        this.lastAcceptedFrame.copy(
-          this.canvasBuf,
-          this.writeY * this.rowBytes,
-          srcY0 * this.rowBytes,
-          (srcY0 + allowedTail) * this.rowBytes
-        );
-        finalH += allowedTail;
+    let finalStickyTop = this.stickyTop;
+    let finalStickyBottom = this.stickyBottom;
+
+    if (this.lockedDirection === "up" && this.acceptedScrollSteps > 0) {
+      const headRows = this.appliedStickyTop;
+      finalStickyTop = headRows;
+      if (headRows > 0 && this.lastAcceptedFrame) {
+        const allowedHead = Math.max(0, Math.min(headRows, this.maxHeight - this.writeY));
+        if (allowedHead > 0) {
+          this._ensureRowCapacity(this.writeY + allowedHead);
+          this.canvasBuf.copy(this.canvasBuf, allowedHead * this.rowBytes, 0, this.writeY * this.rowBytes);
+          this.lastAcceptedFrame.copy(this.canvasBuf, 0, 0, allowedHead * this.rowBytes);
+          finalH += allowedHead;
+        }
+      }
+    } else {
+      const tailRows = this.acceptedScrollSteps > 0 ? this.appliedStickyBottom : 0;
+      finalStickyBottom = tailRows;
+      if (tailRows > 0 && this.lastAcceptedFrame) {
+        const allowedTail = Math.max(0, Math.min(tailRows, this.maxHeight - this.writeY));
+        if (allowedTail > 0) {
+          this._ensureRowCapacity(this.writeY + allowedTail);
+          const srcY0 = this.frameHeight - tailRows;
+          this.lastAcceptedFrame.copy(
+            this.canvasBuf,
+            this.writeY * this.rowBytes,
+            srcY0 * this.rowBytes,
+            (srcY0 + allowedTail) * this.rowBytes
+          );
+          finalH += allowedTail;
+        }
       }
     }
 
@@ -1267,8 +1623,9 @@ class ScrollStitcher {
       height: finalH,
       rgba,
       pngBuffer,
-      stickyTop: this.stickyTop,
-      stickyBottom: tailRows,
+      lockedDirection: this.lockedDirection || "down",
+      stickyTop: finalStickyTop,
+      stickyBottom: finalStickyBottom,
       frameCount: this.frameCount,
       acceptedSteps: this.acceptedScrollSteps,
       totalScrolledDy: this.totalScrolledDy
@@ -1287,6 +1644,7 @@ module.exports = {
   normalizeFrameToRgba,
   generateThumbnailRgba,
   encodeThumbnailDataUrl,
+  cropRgbaRows,
   sliceRgbaVertical,
   slicePngBufferForOcr,
   computeFrameMad,

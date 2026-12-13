@@ -319,36 +319,22 @@
     </div>
   </div>
 
-  <!-- Apple Liquid Glass Floating Long-Screenshot Preview & Control Panel (Strictly Outside Selection!) -->
-  <div id="scroll-panel" class="hidden" role="region" aria-label="长截图控制面板">
+  <!-- Apple Liquid Glass Floating Long-Screenshot Recording Dock (Strictly Outside Selection!) -->
+  <div id="scroll-panel" class="hidden" role="region" aria-label="长截图采集面板">
     <div class="scp-head">
-      <div id="scroll-status-pill" class="scp-status scp-auto">
+      <div id="scroll-status-pill" class="scp-status scp-manual">
         <span class="scp-dot" aria-hidden="true"></span>
-        <span id="scroll-status-text">自动滚动中</span>
+        <span id="scroll-status-text">请单向滚动页面</span>
       </div>
       <div id="scroll-metrics" class="scp-metrics">0 px · 1 帧</div>
+      <div id="scroll-dir-hint" class="scp-dir-hint">只朝同一方向滚动 · 多截内容完成后可上下裁切</div>
     </div>
 
     <div id="scroll-thumb-wrap" class="scp-thumb-wrap">
       <img id="scroll-thumb-img" draggable="false" alt="长截图实时拼接预览" />
     </div>
 
-    <div id="scroll-tall-hint" class="scp-tall-hint hidden">
-      长图已超 12,000px，建议优先「保存 PNG」避免聊天软件剪贴板压缩
-    </div>
-
-    <!-- Recording State Controls -->
     <div id="scroll-rec-actions" class="scp-actions">
-      <button type="button" class="scp-btn scp-secondary" id="btn-scroll-toggle" title="暂停或恢复自动滚动（滚轮手动滚动时自动切换）">
-        <svg id="icon-scroll-pause" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
-          <rect x="3.5" y="3" width="3" height="10" rx="0.9"/>
-          <rect x="9.5" y="3" width="3" height="10" rx="0.9"/>
-        </svg>
-        <svg id="icon-scroll-play" class="hidden" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
-          <path d="M4.2 2.8l8.6 5.2-8.6 5.2V2.8z"/>
-        </svg>
-        <span id="lbl-scroll-toggle">暂停自动</span>
-      </button>
       <div class="scp-row">
         <button type="button" class="scp-btn scp-cancel" id="btn-scroll-cancel" title="取消长截图 (Esc)">
           <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
@@ -356,51 +342,120 @@
           </svg>
           <span>取消 (Esc)</span>
         </button>
-        <button type="button" class="scp-btn scp-primary" id="btn-scroll-done" title="完成拼接并选择输出方式 (Enter)">
+        <button type="button" class="scp-btn scp-primary" id="btn-scroll-done" title="结束滚动并进入预览与长度裁切 (Enter)">
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="3 8.5 6.5 12 13 4.5"/>
           </svg>
-          <span>完成 (Enter)</span>
+          <span>完成裁切 (Enter)</span>
         </button>
       </div>
     </div>
+  </div>
 
-    <!-- Post-Finish Delivery Controls -->
-    <div id="scroll-done-actions" class="scp-actions hidden">
-      <div class="scp-row">
-        <button type="button" class="scp-btn scp-primary" id="btn-scroll-copy" title="复制完整长图到剪贴板 (Enter / Ctrl+C)">
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="5" y="5" width="8.5" height="9" rx="1.5"/>
-            <path d="M3.5 11H3a1.5 1.5 0 01-1.5-1.5V3A1.5 1.5 0 013 1.5h6.5A1.5 1.5 0 0111 3v.5"/>
-          </svg>
-          <span>复制</span>
-        </button>
-        <button type="button" class="scp-btn scp-secondary" id="btn-scroll-save" title="保存无损 PNG 长图 (Ctrl+S)">
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2.5 2.5h8.8l2.2 2.2v8.8a1 1 0 01-1 1h-10a1 1 0 01-1-1v-10a1 1 0 011-1z"/>
-            <path d="M5 2.5v3.8h5.5V2.5M4.8 14.5V9.5h6.4v5"/>
-          </svg>
-          <span>保存 PNG</span>
-        </button>
+  <!-- Interactive Post-Scroll Length Trim & Preview Workbench -->
+  <div id="scroll-trim-modal" class="stm-modal hidden" role="dialog" aria-modal="true" aria-label="长截图预览与上下长度裁切">
+    <div class="stm-header">
+      <div class="stm-title-group">
+        <span class="stm-title">长截图预览与上下裁切</span>
+        <span class="stm-subtitle">拖动上下蓝色裁切线调节保留长度 · 滚轮上下浏览细节</span>
       </div>
-      <div class="scp-row">
-        <button type="button" class="scp-btn scp-secondary" id="btn-scroll-pin" title="贴到桌面并支持滚轮浏览 (Ctrl+T / F3)">
+      <div class="stm-head-tools">
+        <span id="trim-dim-badge" class="stm-dim-badge">0 × 0 px</span>
+        <button type="button" class="stm-chip-btn" id="btn-trim-jump-top" title="滚动到顶部裁切线">看顶部</button>
+        <button type="button" class="stm-chip-btn" id="btn-trim-jump-bot" title="滚动到底部裁切线">看底部</button>
+        <button type="button" class="stm-chip-btn" id="btn-trim-reset" disabled title="恢复原始完整拼接长度">恢复全长</button>
+      </div>
+    </div>
+
+    <div class="stm-stage">
+      <!-- Left: Crisp 1:1 Readable Scrollable Preview with Draggable Top/Bottom Trim Bars -->
+      <div id="trim-main-scroll" class="stm-main-scroll">
+        <div id="trim-canvas-stage" class="stm-canvas-stage">
+          <img id="trim-main-img" draggable="false" alt="长截图完整预览" />
+          <div id="trim-shade-top" class="stm-shade stm-shade-top"></div>
+          <div id="trim-shade-bot" class="stm-shade stm-shade-bot"></div>
+          <div id="trim-active-frame" class="stm-active-frame"></div>
+
+          <div id="trim-handle-top" class="stm-trim-handle stm-handle-top" role="slider" aria-label="顶部裁切边界">
+            <div class="stm-trim-line"></div>
+            <div class="stm-trim-pill">
+              <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 5.2L7 2.4l3 2.8M4 8.8l3 2.8 3-2.8"/>
+              </svg>
+              <span id="trim-lbl-top">上边界</span>
+            </div>
+          </div>
+
+          <div id="trim-handle-bot" class="stm-trim-handle stm-handle-bot" role="slider" aria-label="底部裁切边界">
+            <div class="stm-trim-line"></div>
+            <div class="stm-trim-pill">
+              <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 5.2L7 2.4l3 2.8M4 8.8l3 2.8 3-2.8"/>
+              </svg>
+              <span id="trim-lbl-bot">下边界</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Full-Height Overview Minimap Rail for Fast Long-Range Trimming & Jump -->
+      <div class="stm-rail-card" aria-label="全景导轨">
+        <div class="stm-rail-label">全景导轨</div>
+        <div id="trim-rail-track" class="stm-rail-track">
+          <div id="trim-rail-box" class="stm-rail-box">
+            <img id="trim-rail-img" draggable="false" alt="全景缩略导轨" />
+            <div id="rail-shade-top" class="stm-shade stm-shade-top"></div>
+            <div id="rail-shade-bot" class="stm-shade stm-shade-bot"></div>
+            <div id="rail-active-frame" class="stm-rail-active"></div>
+            <div id="rail-viewport-box" class="stm-rail-vp"></div>
+            <div id="rail-handle-top" class="stm-rail-handle stm-rail-handle-top" title="拖动快速调节顶部长度">
+              <span class="stm-rail-grip"></span>
+            </div>
+            <div id="rail-handle-bot" class="stm-rail-handle stm-rail-handle-bot" title="拖动快速调节底部长度">
+              <span class="stm-rail-grip"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stm-footer">
+      <div id="scroll-tall-hint" class="stm-tall-hint hidden">
+        当前保留高度已超 12,000px，建议优先「保存 PNG」避免聊天软件剪贴板压缩
+      </div>
+      <div class="stm-actions">
+        <button type="button" class="scp-btn scp-cancel stm-act-btn" id="btn-scroll-discard" title="放弃并关闭 (Esc)">
+          <svg viewBox="0 0 14 14" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l8 8M11 3l-8 8"/>
+          </svg>
+          <span>取消 (Esc)</span>
+        </button>
+        <button type="button" class="scp-btn scp-secondary stm-act-btn" id="btn-scroll-pin" title="将裁切后的长图贴到桌面并支持滚轮浏览 (Ctrl+T / F3)">
           <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
             <path d="M9.344 1.343L10.763-.075 16 5.162l-1.418 1.418zM1.292 5.805L2.71 4.387l8.828 8.828-1.418 1.418z"/>
             <path d="M14.038 4.616l-1.367-1.364-1.364-1.367-7.537 5.03 2.644 2.594 2.594 2.644M0 16l4.158-5.338 1.04-1.267 1.33 1.33-1.253 1.053z"/>
           </svg>
-          <span>贴图</span>
+          <span>贴图 (F3)</span>
         </button>
-        <button type="button" class="scp-btn scp-secondary" id="btn-scroll-ocr" title="送入工作台分段 PP-OCRv6 识字 (O)">
+        <button type="button" class="scp-btn scp-secondary stm-act-btn" id="btn-scroll-ocr" title="将裁切后的长图送入工作台分段 PP-OCRv6 识字 (O)">
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true">
             <path d="M2 5V3a1 1 0 011-1h2M11 2h2a1 1 0 011 1v2M14 11v2a1 1 0 01-1 1h-2M5 14H3a1 1 0 01-1-1v-2M5 6h6M8 6v4.5"/>
           </svg>
-          <span>识字</span>
+          <span>识字 (O)</span>
         </button>
-        <button type="button" class="scp-btn scp-cancel scp-icon-only" id="btn-scroll-discard" title="关闭 (Esc)" aria-label="关闭">
-          <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-            <path d="M3 3l8 8M11 3l-8 8"/>
+        <button type="button" class="scp-btn scp-secondary stm-act-btn" id="btn-scroll-save" title="保存裁切后的无损 PNG 长图 (Ctrl+S)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 2.5h8.8l2.2 2.2v8.8a1 1 0 01-1 1h-10a1 1 0 01-1-1v-10a1 1 0 011-1z"/>
+            <path d="M5 2.5v3.8h5.5V2.5M4.8 14.5V9.5h6.4v5"/>
           </svg>
+          <span>保存 PNG (Ctrl+S)</span>
+        </button>
+        <button type="button" class="scp-btn scp-primary stm-act-btn stm-act-primary" id="btn-scroll-copy" title="复制裁切后的长图到剪贴板 (Enter / Ctrl+C)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="5" y="5" width="8.5" height="9" rx="1.5"/>
+            <path d="M3.5 11H3a1.5 1.5 0 01-1.5-1.5V3A1.5 1.5 0 013 1.5h6.5A1.5 1.5 0 0111 3v.5"/>
+          </svg>
+          <span>复制长图 (Enter)</span>
         </button>
       </div>
     </div>

@@ -60,15 +60,36 @@ const scrollPanel = document.getElementById("scroll-panel");
 const scrollStatusPill = document.getElementById("scroll-status-pill");
 const scrollStatusText = document.getElementById("scroll-status-text");
 const scrollMetrics = document.getElementById("scroll-metrics");
+const scrollDirHint = document.getElementById("scroll-dir-hint");
 const scrollThumbWrap = document.getElementById("scroll-thumb-wrap");
 const scrollThumbImg = document.getElementById("scroll-thumb-img");
 const scrollTallHint = document.getElementById("scroll-tall-hint");
 const scrollRecActions = document.getElementById("scroll-rec-actions");
-const scrollDoneActions = document.getElementById("scroll-done-actions");
-const btnScrollToggle = document.getElementById("btn-scroll-toggle");
-const lblScrollToggle = document.getElementById("lbl-scroll-toggle");
-const iconScrollPause = document.getElementById("icon-scroll-pause");
-const iconScrollPlay = document.getElementById("icon-scroll-play");
+
+const scrollTrimModal = document.getElementById("scroll-trim-modal");
+const trimDimBadge = document.getElementById("trim-dim-badge");
+const btnTrimJumpTop = document.getElementById("btn-trim-jump-top");
+const btnTrimJumpBot = document.getElementById("btn-trim-jump-bot");
+const btnTrimReset = document.getElementById("btn-trim-reset");
+const trimMainScroll = document.getElementById("trim-main-scroll");
+const trimCanvasStage = document.getElementById("trim-canvas-stage");
+const trimMainImg = document.getElementById("trim-main-img");
+const trimShadeTop = document.getElementById("trim-shade-top");
+const trimShadeBot = document.getElementById("trim-shade-bot");
+const trimActiveFrame = document.getElementById("trim-active-frame");
+const trimHandleTop = document.getElementById("trim-handle-top");
+const trimHandleBot = document.getElementById("trim-handle-bot");
+const trimLblTop = document.getElementById("trim-lbl-top");
+const trimLblBot = document.getElementById("trim-lbl-bot");
+const trimRailTrack = document.getElementById("trim-rail-track");
+const trimRailBox = document.getElementById("trim-rail-box");
+const trimRailImg = document.getElementById("trim-rail-img");
+const railShadeTop = document.getElementById("rail-shade-top");
+const railShadeBot = document.getElementById("rail-shade-bot");
+const railActiveFrame = document.getElementById("rail-active-frame");
+const railViewportBox = document.getElementById("rail-viewport-box");
+const railHandleTop = document.getElementById("rail-handle-top");
+const railHandleBot = document.getElementById("rail-handle-bot");
 
 const SNIPASTE_20_COLORS = [
   "#1D1D1F", "#8E8E93", "#8B1A1A", "#FF3B30", "#FF9500", "#FFCC00", "#34C759", "#007AFF", "#5856D6", "#AF52DE",
@@ -128,6 +149,40 @@ let toastTimer = null;
 let idleMemoryTimer = null;
 let scrollBusy = false;
 let scrollUiState = null;
+let scrollPanelHovering = false;
+let trimAutoScrollRaf = 0;
+const trimState = {
+  fullPhysW: 0,
+  fullPhysH: 0,
+  cropTopPhys: 0,
+  cropBottomPhys: 0,
+  mainCssW: 0,
+  mainCssH: 0,
+  railCssW: 0,
+  railCssH: 0,
+  dragging: null,
+  lastClientY: 0
+};
+
+function resetScrollUiAndTrimState() {
+  if (trimAutoScrollRaf) {
+    cancelAnimationFrame(trimAutoScrollRaf);
+    trimAutoScrollRaf = 0;
+  }
+  scrollBusy = false;
+  scrollUiState = null;
+  scrollPanelHovering = false;
+  trimState.dragging = null;
+  trimState.fullPhysW = 0;
+  trimState.fullPhysH = 0;
+  trimState.cropTopPhys = 0;
+  trimState.cropBottomPhys = 0;
+  if (scrollPanel) scrollPanel.classList.add("hidden");
+  if (scrollTrimModal) scrollTrimModal.classList.add("hidden");
+  if (scrollThumbImg) scrollThumbImg.removeAttribute("src");
+  if (trimMainImg) trimMainImg.removeAttribute("src");
+  if (trimRailImg) trimRailImg.removeAttribute("src");
+}
 
 // Dirty-state memoization keys (eliminates 5-Megapixel full-screen uiCanvas redraws & PaintBar offsetWidth reflows!)
 let lastRenderedUiMaskKey = "";
@@ -512,10 +567,7 @@ ipcRenderer.on("snipper-reset", () => {
   if (msaaDebounceTimer) { clearTimeout(msaaDebounceTimer); msaaDebounceTimer = null; }
   if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
   document.body.classList.remove("snip-active", "snip-scrolling");
-  scrollBusy = false;
-  scrollUiState = null;
-  if (scrollPanel) scrollPanel.classList.add("hidden");
-  if (scrollThumbImg) scrollThumbImg.removeAttribute("src");
+  resetScrollUiAndTrimState();
   sel = null;
   hoverWin = null;
   isPressingDetect = false;
@@ -816,9 +868,7 @@ ipcRenderer.on("snipper-pop-session", (_e, payload) => {
   imgSearchDropdown.classList.add("hidden");
   arrowStyleList.classList.add("hidden");
   document.body.classList.remove("snip-scrolling");
-  scrollBusy = false;
-  scrollUiState = null;
-  if (scrollPanel) scrollPanel.classList.add("hidden");
+  resetScrollUiAndTrimState();
 
   detectChainDirty = false;
   lastRenderedUiMaskKey = "";
@@ -841,9 +891,7 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   if (idleMemoryTimer) { clearTimeout(idleMemoryTimer); idleMemoryTimer = null; }
   document.body.classList.remove("snip-scrolling");
   document.body.classList.add("snip-active");
-  scrollBusy = false;
-  scrollUiState = null;
-  if (scrollPanel) scrollPanel.classList.add("hidden");
+  resetScrollUiAndTrimState();
 
   const isNestedPush = Boolean(payload.pushNested);
   const parentUiSnapRects = isNestedPush ? collectVisibleUiSnapRects() : [];
@@ -1029,9 +1077,7 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
 
 ipcRenderer.on("snipper-clear-other-selection", () => {
   document.body.classList.remove("snip-scrolling");
-  scrollBusy = false;
-  scrollUiState = null;
-  if (scrollPanel) scrollPanel.classList.add("hidden");
+  resetScrollUiAndTrimState();
   sel = null;
   hoverWin = null;
   isPressingDetect = false;
@@ -1594,14 +1640,14 @@ function renderUi(forceMaskRedraw = false) {
     if (forceMaskRedraw || scrollMaskKey !== lastRenderedUiMaskKey) {
       lastRenderedUiMaskKey = scrollMaskKey;
       uiCtx.clearRect(0, 0, W + 2, H + 2);
-      if (sr) {
+      if (sr && phase === "scrolling") {
         uiCtx.save();
         uiCtx.setTransform(1, 0, 0, 1, 0, 0);
         // Strictly exterior hollow recording border (0 pixels drawn inside [physX0, physX0+physW) x [physY0, physY0+physH)!)
         uiCtx.strokeStyle = "rgba(255, 255, 255, 0.85)";
         uiCtx.lineWidth = 1;
         uiCtx.strokeRect(sr.physX0 - 2.5, sr.physY0 - 2.5, sr.physW + 5, sr.physH + 5);
-        uiCtx.strokeStyle = phase === "scroll-done" ? "#34C759" : APPLE_BLUE;
+        uiCtx.strokeStyle = APPLE_BLUE;
         uiCtx.lineWidth = 2;
         uiCtx.strokeRect(sr.physX0 - 1, sr.physY0 - 1, sr.physW + 2, sr.physH + 2);
         uiCtx.restore();
@@ -2380,6 +2426,7 @@ function isSnipUiChromeTarget(target) {
     target.closest("#paintbar") ||
     target.closest("#subbar") ||
     target.closest("#scroll-panel") ||
+    target.closest("#scroll-trim-modal") ||
     target.closest("#custom-color-popover") ||
     target.closest("#img-search-dropdown") ||
     target.closest("#arrow-style-list") ||
@@ -2613,8 +2660,8 @@ window.addEventListener("pointerdown", (e) => {
   }
 });
 
-// Prevent clicks on PaintBar / SubBar / ScrollPanel / dropdowns from bubbling into window pointer/mouse selection handlers!
-for (const barEl of [paintbar, subbar, scrollPanel, customColorPopover, imgSearchDropdown, arrowStyleList]) {
+// Prevent clicks on PaintBar / SubBar / ScrollPanel / TrimModal / dropdowns from bubbling into window pointer/mouse selection handlers!
+for (const barEl of [paintbar, subbar, scrollPanel, scrollTrimModal, customColorPopover, imgSearchDropdown, arrowStyleList]) {
   if (!barEl) continue;
   barEl.addEventListener("pointerdown", (e) => e.stopPropagation());
   barEl.addEventListener("pointerup", (e) => e.stopPropagation());
@@ -2623,8 +2670,39 @@ for (const barEl of [paintbar, subbar, scrollPanel, customColorPopover, imgSearc
   barEl.addEventListener("dblclick", (e) => e.stopPropagation());
 }
 
+function syncScrollPanelHoverHit(clientX, clientY) {
+  if (phase !== "scrolling" || !scrollPanel || scrollPanel.classList.contains("hidden")) {
+    if (scrollPanelHovering) {
+      scrollPanelHovering = false;
+      ipcRenderer.send("snipper-scroll-panel-hover", false);
+    }
+    return;
+  }
+  const r = scrollPanel.getBoundingClientRect();
+  const pad = 8;
+  const inside =
+    clientX >= r.left - pad &&
+    clientX <= r.right + pad &&
+    clientY >= r.top - pad &&
+    clientY <= r.bottom + pad;
+  if (inside !== scrollPanelHovering) {
+    scrollPanelHovering = inside;
+    ipcRenderer.send("snipper-scroll-panel-hover", inside);
+  }
+}
+
+window.addEventListener("mousemove", (e) => {
+  if (phase === "scrolling") {
+    syncScrollPanelHoverHit(e.clientX, e.clientY);
+  }
+});
+
 window.addEventListener("pointermove", (e) => {
-  if (phase === "scrolling" || phase === "scroll-done") return;
+  if (phase === "scrolling") {
+    syncScrollPanelHoverHit(e.clientX, e.clientY);
+    return;
+  }
+  if (phase === "scroll-done") return;
   const mx = Math.max(0, Math.min(viewCssW, e.clientX));
   const my = Math.max(0, Math.min(viewCssH, e.clientY));
   const wasInactive = !hasCursor;
@@ -3113,7 +3191,7 @@ function finishWithAction(action, visualEngine = null) {
 }
 
 /* =========================================================================
- * Long Screenshot (Scrolling Capture) Recording & Delivery Controller
+ * Long Screenshot (Manual One-Way Scroll + Post-Scroll Interactive Trim)
  * ========================================================================= */
 function positionScrollPanel() {
   if (!sel || !scrollPanel || scrollPanel.classList.contains("hidden")) return;
@@ -3124,13 +3202,12 @@ function positionScrollPanel() {
   const rightSpace = W - (sel.x + sel.w);
   const leftSpace = sel.x;
   const bottomSpace = H - (sel.y + sel.h);
-  const topSpace = sel.y;
 
   const useVerticalSide = rightSpace >= 204 || leftSpace >= 204;
   scrollPanel.classList.toggle("compact-horiz", !useVerticalSide);
 
   const panelW = scrollPanel.offsetWidth || (useVerticalSide ? 192 : 356);
-  const panelH = scrollPanel.offsetHeight || (useVerticalSide ? 280 : 76);
+  const panelH = scrollPanel.offsetHeight || (useVerticalSide ? 250 : 76);
 
   let left = 8;
   let top = 8;
@@ -3152,51 +3229,388 @@ function positionScrollPanel() {
   scrollPanel.style.top = `${top}px`;
 }
 
-function applyScrollUiState(st) {
-  if (!st || !scrollPanel) return;
+function getMinTrimKeepPhys() {
+  const fullH = Math.max(1, trimState.fullPhysH);
+  return Math.min(fullH, Math.max(24, Math.round(28 * (sf || 1))));
+}
+
+function updateRailViewportIndicator() {
+  if (!trimMainScroll || !railViewportBox || trimState.mainCssH <= 0 || trimState.railCssH <= 0) return;
+  const GUT = 36;
+  const viewH = trimMainScroll.clientHeight;
+  const scrollY = trimMainScroll.scrollTop;
+  const visTopCss = Math.max(0, Math.min(trimState.mainCssH, scrollY - GUT));
+  const visBotCss = Math.max(visTopCss + 4, Math.min(trimState.mainCssH, scrollY + viewH - GUT));
+  const topRatio = visTopCss / trimState.mainCssH;
+  const botRatio = visBotCss / trimState.mainCssH;
+  const rTop = Math.round(topRatio * trimState.railCssH);
+  const rH = Math.max(8, Math.round((botRatio - topRatio) * trimState.railCssH));
+  railViewportBox.style.top = `${rTop}px`;
+  railViewportBox.style.height = `${Math.min(trimState.railCssH - rTop, rH)}px`;
+}
+
+function updateTrimModalVisuals() {
+  const fullW = Math.max(1, trimState.fullPhysW);
+  const fullH = Math.max(1, trimState.fullPhysH);
+  const minKeep = getMinTrimKeepPhys();
+
+  trimState.cropTopPhys = Math.max(0, Math.min(fullH - minKeep, Math.round(trimState.cropTopPhys)));
+  trimState.cropBottomPhys = Math.max(
+    trimState.cropTopPhys + minKeep,
+    Math.min(fullH, Math.round(trimState.cropBottomPhys))
+  );
+
+  const keptPhysH = trimState.cropBottomPhys - trimState.cropTopPhys;
+  const topRatio = trimState.cropTopPhys / fullH;
+  const botRatio = trimState.cropBottomPhys / fullH;
+
+  const topMainCss = topRatio * trimState.mainCssH;
+  const botMainCss = botRatio * trimState.mainCssH;
+
+  if (trimShadeTop) {
+    trimShadeTop.style.height = `${topMainCss}px`;
+  }
+  if (trimShadeBot) {
+    trimShadeBot.style.top = `${botMainCss}px`;
+    trimShadeBot.style.height = `${Math.max(0, trimState.mainCssH - botMainCss)}px`;
+  }
+  if (trimActiveFrame) {
+    trimActiveFrame.style.top = `${topMainCss}px`;
+    trimActiveFrame.style.height = `${Math.max(1, botMainCss - topMainCss)}px`;
+  }
+  if (trimHandleTop) {
+    trimHandleTop.style.top = `${topMainCss}px`;
+    trimHandleTop.setAttribute("aria-valuenow", String(trimState.cropTopPhys));
+  }
+  if (trimHandleBot) {
+    trimHandleBot.style.top = `${botMainCss}px`;
+    trimHandleBot.setAttribute("aria-valuenow", String(trimState.cropBottomPhys));
+  }
+
+  if (trimLblTop) {
+    trimLblTop.textContent =
+      trimState.cropTopPhys > 0
+        ? `上边界 · 已裁去顶部 ${trimState.cropTopPhys.toLocaleString()} px`
+        : "上边界 · 拖动可裁去顶部";
+  }
+  if (trimLblBot) {
+    const cutBot = fullH - trimState.cropBottomPhys;
+    trimLblBot.textContent =
+      cutBot > 0
+        ? `下边界 · 已裁去底部 ${cutBot.toLocaleString()} px`
+        : "下边界 · 拖动可裁去底部";
+  }
+
+  const topRailCss = topRatio * trimState.railCssH;
+  const botRailCss = botRatio * trimState.railCssH;
+  if (railShadeTop) {
+    railShadeTop.style.height = `${topRailCss}px`;
+  }
+  if (railShadeBot) {
+    railShadeBot.style.top = `${botRailCss}px`;
+    railShadeBot.style.height = `${Math.max(0, trimState.railCssH - botRailCss)}px`;
+  }
+  if (railActiveFrame) {
+    railActiveFrame.style.top = `${topRailCss}px`;
+    railActiveFrame.style.height = `${Math.max(2, botRailCss - topRailCss)}px`;
+  }
+  if (railHandleTop) {
+    railHandleTop.style.top = `${topRailCss}px`;
+  }
+  if (railHandleBot) {
+    railHandleBot.style.top = `${botRailCss}px`;
+  }
+
+  const isTrimmed = trimState.cropTopPhys > 0 || trimState.cropBottomPhys < fullH;
+  if (trimDimBadge) {
+    trimDimBadge.textContent = isTrimmed
+      ? `${fullW} × ${keptPhysH.toLocaleString()} px（原高 ${fullH.toLocaleString()} px）`
+      : `${fullW} × ${fullH.toLocaleString()} px`;
+  }
+  if (btnTrimReset) {
+    btnTrimReset.disabled = !isTrimmed;
+  }
+  if (scrollTallHint) {
+    scrollTallHint.classList.toggle("hidden", keptPhysH <= 12000);
+  }
+  updateRailViewportIndicator();
+}
+
+function layoutScrollTrimGeometry() {
+  if (!scrollTrimModal || scrollTrimModal.classList.contains("hidden")) return;
+  const fullW = Math.max(1, trimState.fullPhysW);
+  const fullH = Math.max(1, trimState.fullPhysH);
+  const W = viewCssW || window.innerWidth;
+
+  const naturalDipW = Math.max(80, Math.round(fullW / (sf || 1)));
+  const maxReadableW = Math.max(260, Math.min(920, Math.floor(W * 0.68)));
+  const mainCssW = Math.max(120, Math.min(naturalDipW, maxReadableW));
+  const mainScale = mainCssW / fullW;
+  const mainCssH = Math.max(40, Math.round(fullH * mainScale));
+
+  trimState.mainCssW = mainCssW;
+  trimState.mainCssH = mainCssH;
+  if (trimCanvasStage) {
+    trimCanvasStage.style.width = `${mainCssW}px`;
+    trimCanvasStage.style.height = `${mainCssH}px`;
+  }
+
+  const trackRect = trimRailTrack ? trimRailTrack.getBoundingClientRect() : { width: 100, height: 420 };
+  const availRailW = Math.max(44, (trackRect.width || 100) - 12);
+  const availRailH = Math.max(140, (trackRect.height || 420) - 24);
+  const railScale = Math.min(availRailW / fullW, availRailH / fullH);
+  const railCssW = Math.max(24, Math.round(fullW * railScale));
+  const railCssH = Math.max(44, Math.round(fullH * railScale));
+
+  trimState.railCssW = railCssW;
+  trimState.railCssH = railCssH;
+  if (trimRailBox) {
+    trimRailBox.style.width = `${railCssW}px`;
+    trimRailBox.style.height = `${railCssH}px`;
+  }
+
+  updateTrimModalVisuals();
+}
+
+function scrollMainPreviewToPhysY(physY, align = "center") {
+  if (!trimMainScroll || trimState.fullPhysH <= 0 || trimState.mainCssH <= 0) return;
+  const GUT = 36;
+  const yCss = (physY / trimState.fullPhysH) * trimState.mainCssH + GUT;
+  const vh = trimMainScroll.clientHeight;
+  if (align === "top") {
+    trimMainScroll.scrollTop = Math.max(0, yCss - 42);
+  } else if (align === "bottom") {
+    trimMainScroll.scrollTop = Math.max(0, yCss - vh + 56);
+  } else {
+    trimMainScroll.scrollTop = Math.max(0, yCss - vh * 0.5);
+  }
+  updateRailViewportIndicator();
+}
+
+function openScrollTrimModal(st) {
+  if (!st || !scrollTrimModal) return;
   scrollUiState = st;
+  if (scrollPanel) scrollPanel.classList.add("hidden");
+  scrollTrimModal.classList.remove("hidden");
+
+  const fullW = Math.max(1, Number(st.finalized?.width || st.width || 1));
+  const fullH = Math.max(1, Number(st.finalized?.height || st.totalHeight || 1));
+  trimState.fullPhysW = fullW;
+  trimState.fullPhysH = fullH;
+  trimState.cropTopPhys = 0;
+  trimState.cropBottomPhys = fullH;
+
+  const fullImgSrc = st.finalized?.previewFileUrl || st.previewDataUrl || "";
+  const thumbImgSrc = st.previewDataUrl || fullImgSrc;
+  if (trimMainImg && fullImgSrc) trimMainImg.src = fullImgSrc;
+  if (trimRailImg && thumbImgSrc) trimRailImg.src = thumbImgSrc;
+
+  requestAnimationFrame(() => {
+    layoutScrollTrimGeometry();
+    const dir = st.finalized?.lockedDirection || st.lockedDirection || "down";
+    if (trimMainScroll) {
+      if (dir === "up") {
+        trimMainScroll.scrollTop = 0;
+      } else {
+        trimMainScroll.scrollTop = trimMainScroll.scrollHeight;
+      }
+      updateRailViewportIndicator();
+    }
+  });
+}
+
+// Programmatic helper for --test-port E2E verification of trim handles & cropped delivery
+window.__hcutSetScrollTrimRange = (topPhys, bottomPhys) => {
+  if (trimState.fullPhysH <= 0) return { ok: false };
+  if (typeof topPhys === "number") trimState.cropTopPhys = topPhys;
+  if (typeof bottomPhys === "number") trimState.cropBottomPhys = bottomPhys;
+  updateTrimModalVisuals();
+  return {
+    ok: true,
+    fullPhysW: trimState.fullPhysW,
+    fullPhysH: trimState.fullPhysH,
+    cropTopPhys: trimState.cropTopPhys,
+    cropBottomPhys: trimState.cropBottomPhys,
+    keptPhysH: trimState.cropBottomPhys - trimState.cropTopPhys
+  };
+};
+
+function applyTrimPointerAtClientY(clientY) {
+  const mode = trimState.dragging;
+  if (!mode || trimState.fullPhysH <= 0) return;
+  trimState.lastClientY = clientY;
+  const minKeep = getMinTrimKeepPhys();
+
+  if (mode === "main-top" || mode === "main-bot") {
+    if (!trimCanvasStage || trimState.mainCssH <= 0) return;
+    const r = trimCanvasStage.getBoundingClientRect();
+    const relCss = Math.max(0, Math.min(trimState.mainCssH, clientY - r.top));
+    const physY = Math.round((relCss / trimState.mainCssH) * trimState.fullPhysH);
+    if (mode === "main-top") {
+      trimState.cropTopPhys = Math.max(0, Math.min(trimState.cropBottomPhys - minKeep, physY));
+    } else {
+      trimState.cropBottomPhys = Math.min(trimState.fullPhysH, Math.max(trimState.cropTopPhys + minKeep, physY));
+    }
+    updateTrimModalVisuals();
+    return;
+  }
+
+  if (mode === "rail-top" || mode === "rail-bot" || mode === "rail-pan") {
+    if (!trimRailBox || trimState.railCssH <= 0) return;
+    const r = trimRailBox.getBoundingClientRect();
+    const relCss = Math.max(0, Math.min(trimState.railCssH, clientY - r.top));
+    const physY = Math.round((relCss / trimState.railCssH) * trimState.fullPhysH);
+    if (mode === "rail-top") {
+      trimState.cropTopPhys = Math.max(0, Math.min(trimState.cropBottomPhys - minKeep, physY));
+      updateTrimModalVisuals();
+      scrollMainPreviewToPhysY(trimState.cropTopPhys, "center");
+    } else if (mode === "rail-bot") {
+      trimState.cropBottomPhys = Math.min(trimState.fullPhysH, Math.max(trimState.cropTopPhys + minKeep, physY));
+      updateTrimModalVisuals();
+      scrollMainPreviewToPhysY(trimState.cropBottomPhys, "center");
+    } else {
+      scrollMainPreviewToPhysY(physY, "center");
+    }
+  }
+}
+
+function startTrimAutoScrollLoop() {
+  if (trimAutoScrollRaf) return;
+  const tick = () => {
+    if (!trimState.dragging || (trimState.dragging !== "main-top" && trimState.dragging !== "main-bot")) {
+      trimAutoScrollRaf = 0;
+      return;
+    }
+    if (trimMainScroll) {
+      const sr = trimMainScroll.getBoundingClientRect();
+      const EDGE = 48;
+      let delta = 0;
+      if (trimState.lastClientY < sr.top + EDGE) {
+        delta = -Math.ceil(((sr.top + EDGE - trimState.lastClientY) / EDGE) * 18);
+      } else if (trimState.lastClientY > sr.bottom - EDGE) {
+        delta = Math.ceil(((trimState.lastClientY - (sr.bottom - EDGE)) / EDGE) * 18);
+      }
+      if (delta !== 0) {
+        const prev = trimMainScroll.scrollTop;
+        trimMainScroll.scrollTop += delta;
+        if (trimMainScroll.scrollTop !== prev) {
+          applyTrimPointerAtClientY(trimState.lastClientY);
+        }
+      }
+    }
+    trimAutoScrollRaf = requestAnimationFrame(tick);
+  };
+  trimAutoScrollRaf = requestAnimationFrame(tick);
+}
+
+function beginTrimDrag(mode, e, handleEl) {
+  e.preventDefault();
+  e.stopPropagation();
+  trimState.dragging = mode;
+  trimState.lastClientY = e.clientY;
+  if (handleEl) handleEl.classList.add("dragging");
+  applyTrimPointerAtClientY(e.clientY);
+  if (mode === "main-top" || mode === "main-bot") {
+    startTrimAutoScrollLoop();
+  }
+}
+
+trimHandleTop?.addEventListener("pointerdown", (e) => beginTrimDrag("main-top", e, trimHandleTop));
+trimHandleBot?.addEventListener("pointerdown", (e) => beginTrimDrag("main-bot", e, trimHandleBot));
+railHandleTop?.addEventListener("pointerdown", (e) => beginTrimDrag("rail-top", e, railHandleTop));
+railHandleBot?.addEventListener("pointerdown", (e) => beginTrimDrag("rail-bot", e, railHandleBot));
+trimRailBox?.addEventListener("pointerdown", (e) => {
+  if (e.target && typeof e.target.closest === "function" && e.target.closest(".stm-rail-handle")) return;
+  beginTrimDrag("rail-pan", e, null);
+});
+
+window.addEventListener("pointermove", (e) => {
+  if (!trimState.dragging) return;
+  applyTrimPointerAtClientY(e.clientY);
+});
+
+window.addEventListener("pointerup", () => {
+  if (!trimState.dragging) return;
+  trimState.dragging = null;
+  trimHandleTop?.classList.remove("dragging");
+  trimHandleBot?.classList.remove("dragging");
+  if (trimAutoScrollRaf) {
+    cancelAnimationFrame(trimAutoScrollRaf);
+    trimAutoScrollRaf = 0;
+  }
+});
+
+trimMainScroll?.addEventListener("scroll", () => updateRailViewportIndicator(), { passive: true });
+window.addEventListener("resize", () => {
+  if (phase === "scroll-done") layoutScrollTrimGeometry();
+});
+
+btnTrimJumpTop?.addEventListener("click", () => scrollMainPreviewToPhysY(trimState.cropTopPhys, "top"));
+btnTrimJumpBot?.addEventListener("click", () => scrollMainPreviewToPhysY(trimState.cropBottomPhys, "bottom"));
+btnTrimReset?.addEventListener("click", () => {
+  trimState.cropTopPhys = 0;
+  trimState.cropBottomPhys = trimState.fullPhysH;
+  updateTrimModalVisuals();
+});
+
+function applyScrollUiState(st) {
+  if (!st) return;
+  scrollUiState = st;
+
+  if (st.status === "ready" || phase === "scroll-done") {
+    openScrollTrimModal(st);
+    return;
+  }
+
+  if (!scrollPanel) return;
   const hPx = Number(st.totalHeight || 0);
   const frames = Number(st.frameCount || 1);
   scrollMetrics.textContent = `${hPx.toLocaleString()} px · ${frames} 帧`;
 
-  let pillCls = "scp-status scp-auto";
-  let pillTxt = "自动滚动中";
-  if (st.status === "ready" || phase === "scroll-done") {
-    pillCls = "scp-status scp-done";
-    pillTxt = "拼接完成";
+  let pillCls = "scp-status scp-manual";
+  let pillTxt = "请单向滚动页面";
+  if (st.reverseScrollWarning) {
+    pillCls = "scp-status scp-warn";
+    const dirWord = st.lockedDirection === "up" ? "向上" : "向下";
+    pillTxt = `禁止回滚 · 请继续${dirWord}滚`;
   } else if (st.fastScrollWarning) {
     pillCls = "scp-status scp-warn";
-    pillTxt = "滚动过快，请放慢";
+    pillTxt = "滚动过快，请稍放慢";
   } else if (st.reachedEnd || st.status === "reached-end") {
     pillCls = "scp-status scp-end";
-    pillTxt = st.reachedMaxHeight ? "已达 30,000px 上限" : "已到底部";
-  } else if (st.mode === "manual" || st.autoPaused) {
-    pillCls = "scp-status scp-manual";
-    pillTxt = "手动滚轮模式";
+    pillTxt = st.reachedMaxHeight ? "已达 30,000px 上限" : "已到尽头，可点完成";
+  } else if (st.lockedDirection === "down") {
+    pillCls = "scp-status scp-auto";
+    pillTxt = "已锁定单向向下采集";
+  } else if (st.lockedDirection === "up") {
+    pillCls = "scp-status scp-auto";
+    pillTxt = "已锁定单向向上采集";
   }
   scrollStatusPill.className = pillCls;
   scrollStatusText.textContent = pillTxt;
 
-  const isPausedOrManual = Boolean(st.autoPaused || st.mode === "manual" || st.reachedEnd);
-  if (lblScrollToggle) lblScrollToggle.textContent = isPausedOrManual ? "继续自动" : "暂停自动";
-  if (iconScrollPause) iconScrollPause.classList.toggle("hidden", isPausedOrManual);
-  if (iconScrollPlay) iconScrollPlay.classList.toggle("hidden", !isPausedOrManual);
+  if (scrollDirHint) {
+    if (st.reverseScrollWarning) {
+      scrollDirHint.textContent = "已忽略反向滚动，多截内容可在完成后上下裁切";
+    } else if (st.lockedDirection === "down") {
+      scrollDirHint.textContent = "继续向下滚动采集 · 点完成进入上下长度裁切";
+    } else if (st.lockedDirection === "up") {
+      scrollDirHint.textContent = "继续向上滚动采集 · 点完成进入上下长度裁切";
+    } else {
+      scrollDirHint.textContent = "只朝同一方向滚动 · 多截内容完成后可上下裁切";
+    }
+  }
 
   if (st.previewDataUrl && scrollThumbImg) {
     scrollThumbImg.onload = () => {
-      if (scrollThumbWrap) scrollThumbWrap.scrollTop = scrollThumbWrap.scrollHeight;
+      if (scrollThumbWrap) {
+        scrollThumbWrap.scrollTop = st.lockedDirection === "up" ? 0 : scrollThumbWrap.scrollHeight;
+      }
       positionScrollPanel();
     };
     scrollThumbImg.src = st.previewDataUrl;
   }
 
-  if (scrollTallHint) {
-    scrollTallHint.classList.toggle("hidden", hPx <= 12000);
-  }
-
-  const isDone = st.status === "ready" || phase === "scroll-done";
-  if (scrollRecActions) scrollRecActions.classList.toggle("hidden", isDone);
-  if (scrollDoneActions) scrollDoneActions.classList.toggle("hidden", !isDone);
   positionScrollPanel();
 }
 
@@ -3211,7 +3625,7 @@ async function startLongScreenshotMode() {
     return;
   }
 
-  // Guarantee floating control panel ALWAYS has room strictly OUTSIDE sel so it never occludes sel or falls inside holergn!
+  // Guarantee floating control panel ALWAYS has room strictly OUTSIDE sel so it never occludes sel!
   const W = viewCssW || window.innerWidth;
   const H = viewCssH || window.innerHeight;
   const rSpace = W - (targetSel.x + targetSel.w);
@@ -3226,6 +3640,7 @@ async function startLongScreenshotMode() {
   sel = targetSel;
 
   scrollBusy = true;
+  scrollPanelHovering = false;
   activeGroup = null;
   selectedActionIdx = -1;
   phase = "scrolling";
@@ -3234,14 +3649,15 @@ async function startLongScreenshotMode() {
   // Clear frozen desktop snapshot & annotations so Snipper becomes a 100% live transparent hollow recording frame!
   bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
   annoCtx.clearRect(0, 0, viewCssW + 4, viewCssH + 4);
+  if (scrollTrimModal) scrollTrimModal.classList.add("hidden");
   scrollPanel.classList.remove("hidden");
   if (scrollRecActions) scrollRecActions.classList.remove("hidden");
-  if (scrollDoneActions) scrollDoneActions.classList.add("hidden");
-  if (scrollTallHint) scrollTallHint.classList.add("hidden");
   renderUi(true);
   positionScrollPanel();
 
-  await new Promise((r) => requestAnimationFrame(r));
+  // Wait 2 rAFs + compositor present so cleared bgCanvas & dim mask are 100% committed to DWM before Frame 0!
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  await new Promise((r) => setTimeout(r, 24));
 
   const dispPhysX = displayInfo?.physBounds?.x ?? Math.round((displayInfo?.bounds?.x || 0) * sf);
   const dispPhysY = displayInfo?.physBounds?.y ?? Math.round((displayInfo?.bounds?.y || 0) * sf);
@@ -3272,12 +3688,6 @@ async function startLongScreenshotMode() {
   }
 }
 
-async function toggleLongScreenshotPause() {
-  if (phase !== "scrolling") return;
-  const res = await ipcRenderer.invoke("snipper-scroll-toggle-pause");
-  if (res && res.ok && res.state) applyScrollUiState(res.state);
-}
-
 async function completeLongScreenshotRecording() {
   if (scrollBusy || phase !== "scrolling") return;
   scrollBusy = true;
@@ -3286,7 +3696,7 @@ async function completeLongScreenshotRecording() {
     if (res && res.ok && res.state) {
       phase = "scroll-done";
       renderUi(true);
-      applyScrollUiState(res.state);
+      openScrollTrimModal(res.state);
     }
   } finally {
     scrollBusy = false;
@@ -3297,7 +3707,12 @@ async function deliverLongScreenshot(action) {
   if (scrollBusy || (phase !== "scrolling" && phase !== "scroll-done")) return;
   scrollBusy = true;
   try {
-    await ipcRenderer.invoke("snipper-scroll-deliver", { action });
+    const payload = { action };
+    if (trimState.fullPhysH > 0) {
+      payload.cropTop = trimState.cropTopPhys;
+      payload.cropBottom = trimState.cropBottomPhys;
+    }
+    await ipcRenderer.invoke("snipper-scroll-deliver", payload);
   } finally {
     scrollBusy = false;
   }
@@ -3317,10 +3732,22 @@ ipcRenderer.on("snipper-scroll-finalized", (_e, { state }) => {
   if (phase !== "scrolling" && phase !== "scroll-done") return;
   phase = "scroll-done";
   renderUi(true);
-  applyScrollUiState(state);
+  openScrollTrimModal(state);
 });
 
-if (btnScrollToggle) btnScrollToggle.addEventListener("click", () => toggleLongScreenshotPause());
+scrollPanel?.addEventListener("mouseenter", () => {
+  if (phase === "scrolling" && !scrollPanelHovering) {
+    scrollPanelHovering = true;
+    ipcRenderer.send("snipper-scroll-panel-hover", true);
+  }
+});
+scrollPanel?.addEventListener("mouseleave", () => {
+  if (phase === "scrolling" && scrollPanelHovering) {
+    scrollPanelHovering = false;
+    ipcRenderer.send("snipper-scroll-panel-hover", false);
+  }
+});
+
 document.getElementById("btn-scroll-done")?.addEventListener("click", () => completeLongScreenshotRecording());
 document.getElementById("btn-scroll-cancel")?.addEventListener("click", () => cancelLongScreenshot());
 document.getElementById("btn-scroll-copy")?.addEventListener("click", () => deliverLongScreenshot("copy"));
@@ -3350,9 +3777,6 @@ window.addEventListener("keydown", (e) => {
     } else if (e.key === "Enter") {
       e.preventDefault();
       completeLongScreenshotRecording();
-    } else if (e.code === "Space") {
-      e.preventDefault();
-      toggleLongScreenshotPause();
     }
     return;
   }
@@ -3373,6 +3797,17 @@ window.addEventListener("keydown", (e) => {
     } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "o") {
       e.preventDefault();
       deliverLongScreenshot("ocr");
+    } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "r") {
+      e.preventDefault();
+      trimState.cropTopPhys = 0;
+      trimState.cropBottomPhys = trimState.fullPhysH;
+      updateTrimModalVisuals();
+    } else if (e.key === "Home" && trimMainScroll) {
+      e.preventDefault();
+      trimMainScroll.scrollTop = 0;
+    } else if (e.key === "End" && trimMainScroll) {
+      e.preventDefault();
+      trimMainScroll.scrollTop = trimMainScroll.scrollHeight;
     }
     return;
   }
