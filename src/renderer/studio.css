@@ -514,7 +514,7 @@ html, body {
   height: 48px;
   border-radius: 12px;
   margin-bottom: 12px;
-  filter: drop-shadow(0 6px 14px rgba(0, 122, 255, 0.22));
+  filter: drop-shadow(0 6px 16px rgba(0, 0, 0, 0.22));
 }
 .empty-title {
   font-size: 14px;
