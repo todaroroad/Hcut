@@ -44,7 +44,7 @@ function makePngChunk(typeAscii, dataBuf) {
  * Pure Node zero-dependency 8-bit RGBA PNG encoder.
  * Bypasses Chromium Canvas 16,384px texture limit (supports 18,000px ~ 30,000px+ heights cleanly).
  */
-function encodePngRgba(rgbaBuf, width, height, { compressionLevel = 3 } = {}) {
+function encodePngRgba(rgbaBuf, width, height, { compressionLevel = 3, dpi = 300 } = {}) {
   const w = Math.floor(Number(width));
   const h = Math.floor(Number(height));
   if (!(w > 0 && h > 0)) {
@@ -68,6 +68,14 @@ function encodePngRgba(rgbaBuf, width, height, { compressionLevel = 3 } = {}) {
   ihdr[11] = 0; // Adaptive filtering
   ihdr[12] = 0; // No interlace
 
+  // Standard PNG pHYs chunk (minimum 300 DPI = 11811 px/m) so Word/PPT/PS/journals recognize crisp print density
+  const phys = Buffer.allocUnsafe(9);
+  const safeDpi = Math.max(300, Math.round(Number(dpi) || 300));
+  const ppm = Math.round(safeDpi / 0.0254);
+  phys.writeUInt32BE(ppm, 0);
+  phys.writeUInt32BE(ppm, 4);
+  phys[8] = 1; // unit = meters
+
   // Filter 1 (Sub) on each scanline gives fast compression on UI/text screenshots while remaining O(W*H)
   const strideWithFilter = rowBytes + 1;
   const rawScanlines = Buffer.allocUnsafe(strideWithFilter * h);
@@ -90,7 +98,7 @@ function encodePngRgba(rgbaBuf, width, height, { compressionLevel = 3 } = {}) {
     level: Math.max(1, Math.min(9, compressionLevel | 0))
   });
 
-  const chunks = [PNG_SIGNATURE, makePngChunk("IHDR", ihdr)];
+  const chunks = [PNG_SIGNATURE, makePngChunk("IHDR", ihdr), makePngChunk("pHYs", phys)];
   const MAX_IDAT_CHUNK = 8 * 1024 * 1024;
   for (let off = 0; off < deflated.length; off += MAX_IDAT_CHUNK) {
     chunks.push(makePngChunk("IDAT", deflated.subarray(off, Math.min(deflated.length, off + MAX_IDAT_CHUNK))));

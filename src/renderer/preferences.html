@@ -100,9 +100,9 @@
                 <div class="row-desc">同步应用于工作台、偏好设置、悬浮贴图与截屏工具栏</div>
               </div>
               <div class="apple-segmented" id="theme-segmented" role="radiogroup" aria-label="界面外观">
-                <button class="apple-seg-btn" data-theme-val="light" type="button">浅色</button>
-                <button class="apple-seg-btn" data-theme-val="dark" type="button">深色</button>
-                <button class="apple-seg-btn" data-theme-val="system" type="button">跟随系统</button>
+                <button class="apple-seg-btn" data-theme-val="light" type="button" role="radio" aria-checked="false">浅色</button>
+                <button class="apple-seg-btn" data-theme-val="dark" type="button" role="radio" aria-checked="false">深色</button>
+                <button class="apple-seg-btn" data-theme-val="system" type="button" role="radio" aria-checked="false">跟随系统</button>
               </div>
             </div>
           </div>
@@ -124,12 +124,24 @@
             <div class="setting-row">
               <div class="row-info">
                 <div class="row-title">Ctrl+S 直接存入默认位置（不弹另存为窗口）</div>
-                <div class="row-desc">开启后按下保存立即按时间戳生成无损 PNG，提升连续截屏效率</div>
+                <div class="row-desc">开启后按下保存立即按时间戳落盘，提升连续截屏效率</div>
               </div>
               <label class="apple-switch">
                 <input type="checkbox" id="cfg-quickSaveWithoutDialog" />
                 <span class="apple-switch-track"><span class="apple-switch-thumb"></span></span>
               </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">截图保存质量</div>
+                <div class="row-desc">控制保存文件格式与画质：低档 300 DPI 轻巧（JPG 84%）、中档 300 DPI 高清（JPG 94%）、高档 100% 原画质无损 PNG（剪贴板复制与 OCR 始终保留无损原图）</div>
+              </div>
+              <div class="apple-segmented" id="quality-segmented" role="radiogroup" aria-label="截图保存质量">
+                <button class="apple-seg-btn" data-quality-val="low" type="button" role="radio" aria-checked="false">低 · 300DPI</button>
+                <button class="apple-seg-btn" data-quality-val="medium" type="button" role="radio" aria-checked="false">中 · 高清</button>
+                <button class="apple-seg-btn" data-quality-val="high" type="button" role="radio" aria-checked="true">高 · 原画质</button>
+              </div>
             </div>
           </div>
         </div>
@@ -152,7 +164,7 @@
             <div class="setting-row">
               <div class="row-info">
                 <div class="row-title">剪贴板一键翻译 (默认 Google AI 翻译)</div>
-                <div class="row-desc">读取剪贴板文字（或图片 OCR）送入工作台翻译，支持自动分段开关、拖拽与复制（默认 F2）</div>
+                <div class="row-desc">读取剪贴板文字（或图片 OCR）送入工作台翻译，支持长文分块开关、拖拽与复制（默认 F2）</div>
               </div>
               <div class="hk-ctrl">
                 <span class="hk-pill" id="st-clipTranslate"></span>
@@ -362,6 +374,17 @@
               </div>
               <label class="apple-switch">
                 <input type="checkbox" id="cfg-autoCopyOcrText" />
+                <span class="apple-switch-track"><span class="apple-switch-thumb"></span></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">超长文本翻译自动分块</div>
+                <div class="row-desc">超过 4200 字的文本送去翻译时自动拆成多块，可逐块点选或拖拽发送，避免搜索引擎截断</div>
+              </div>
+              <label class="apple-switch">
+                <input type="checkbox" id="cfg-autoChunkTranslate" />
                 <span class="apple-switch-track"><span class="apple-switch-thumb"></span></span>
               </label>
             </div>

@@ -45,6 +45,14 @@ const {
 } = require("./scroll-stitcher");
 
 const { ScrollSpeedController } = require("./scroll-governor");
+const {
+  normalizeQualityId,
+  getQualityPreset,
+  ensurePngDpi,
+  encodeScreenshotForQuality,
+  readPngDpi,
+  readJpegDpi
+} = require("./image-quality");
 
 ensureDirs();
 try {
@@ -736,6 +744,17 @@ function openSearchInStudio({ query, engineId = null, forceType = null, newTab =
   const targetNavUrl = needsDirectInject ? spec.baseUrl : resolved.url;
 
   if (!config.search.openInBuiltinTab && !TEST_PORT) {
+    if (needsDirectInject && effectiveText) {
+      writeClipboardText(effectiveText).catch(() => {});
+      if (studioWin && !studioWin.isDestroyed()) {
+        studioWin.webContents.send(
+          "studio-toast",
+          "文本超出外部浏览器链接长度，已自动复制到剪贴板，可直接粘贴或开启内置视窗"
+        );
+      }
+      shell.openExternal(targetNavUrl);
+      return { mode: "external-clipboard-fallback", ...resolved };
+    }
     shell.openExternal(targetNavUrl);
     return { mode: "external", ...resolved };
   }
@@ -1461,32 +1480,126 @@ function recordSnipHistory(entry) {
   if (snipHistory.length > 25) snipHistory.shift();
 }
 
-async function savePngBuffer(pngBuf, prefix = "Hcut") {
-  if (!Buffer.isBuffer(pngBuf) || pngBuf.length === 0) return { ok: false };
+async function savePngBuffer(pngBuf, prefix = "Hcut", opts = {}) {
+  if (!Buffer.isBuffer(pngBuf) || pngBuf.length === 0) return { ok: false, error: "empty-buffer" };
+  const effQuality = normalizeQualityId(opts.quality || config.snip?.quality || "high");
+  const encoded = encodeScreenshotForQuality(pngBuf, {
+    quality: effQuality,
+    height: opts.height || 0,
+    nativeImage: electron.nativeImage
+  });
+  if (!encoded || !encoded.ok) {
+    return { ok: false, error: encoded?.error || "encode-failed" };
+  }
+
   const saveDir = getEffectiveSaveDir(config);
-  const defaultPath = path.join(saveDir, buildCaptureFilename(prefix));
+  const defaultPath = path.join(saveDir, buildCaptureFilename(prefix, encoded.ext));
 
   if (config.general?.quickSaveWithoutDialog) {
-    fs.writeFileSync(defaultPath, pngBuf);
-    return { ok: true, filePath: defaultPath, quickSaved: true };
+    fs.writeFileSync(defaultPath, encoded.buffer);
+    return {
+      ok: true,
+      filePath: defaultPath,
+      quickSaved: true,
+      format: encoded.format,
+      quality: encoded.quality,
+      dpi: encoded.dpi,
+      bytes: encoded.buffer.length
+    };
   }
+
+  const isUltraTall = (encoded.height || 0) > 16000;
+  const filters = isUltraTall
+    ? [{ name: "PNG 无损图像 (超高长图 · 300 DPI)", extensions: ["png"] }]
+    : encoded.format === "jpg"
+    ? [
+        { name: "JPEG 图像 (300 DPI)", extensions: ["jpg", "jpeg"] },
+        { name: "PNG 无损图像 (300 DPI)", extensions: ["png"] }
+      ]
+    : [
+        { name: "PNG 无损图像 (原画质 · 300 DPI)", extensions: ["png"] },
+        { name: "JPEG 图像 (300 DPI)", extensions: ["jpg", "jpeg"] }
+      ];
 
   const res = await dialog.showSaveDialog({
     title: "保存截图 — Hcut",
     defaultPath,
-    filters: [{ name: "PNG 图像", extensions: ["png"] }]
+    filters
   });
   if (!res.canceled && res.filePath) {
-    fs.writeFileSync(res.filePath, pngBuf);
-    return { ok: true, filePath: res.filePath, quickSaved: false };
+    let outPath = res.filePath;
+    const extLower = path.extname(outPath).toLowerCase();
+    let finalEnc = encoded;
+
+    if (extLower === ".png" && encoded.format !== "png") {
+      finalEnc = encodeScreenshotForQuality(pngBuf, {
+        quality: effQuality,
+        forceFormat: "png",
+        height: opts.height || 0,
+        nativeImage: electron.nativeImage
+      });
+    } else if ((extLower === ".jpg" || extLower === ".jpeg") && encoded.format !== "jpg") {
+      finalEnc = encodeScreenshotForQuality(pngBuf, {
+        quality: effQuality,
+        forceFormat: "jpg",
+        height: opts.height || 0,
+        nativeImage: electron.nativeImage
+      });
+      if (!finalEnc.ok) {
+        const reason =
+          finalEnc.error === "jpeg-height-exceeded"
+            ? `当前图像高度为 ${finalEnc.height} px，已超过 JPEG 16,000 px 编码上限。`
+            : "当前环境无法完成 JPEG 编码。";
+        const choice = await dialog.showMessageBox({
+          type: "warning",
+          title: "无法保存为 JPG — Hcut",
+          message: `${reason}为避免文件扩展名与实际格式不符，是否改存为无损 300 DPI PNG？`,
+          buttons: ["改存为 PNG (300 DPI)", "取消保存"],
+          defaultId: 0,
+          cancelId: 1
+        });
+        if (choice.response !== 0) {
+          return { ok: false, canceled: true, error: finalEnc.error };
+        }
+        outPath = outPath.replace(/\.(jpe?g)$/i, ".png");
+        finalEnc = encodeScreenshotForQuality(pngBuf, {
+          quality: effQuality,
+          forceFormat: "png",
+          height: opts.height || 0,
+          nativeImage: electron.nativeImage
+        });
+      }
+    }
+
+    if (!finalEnc || !finalEnc.ok) {
+      return { ok: false, error: finalEnc?.error || "encode-failed" };
+    }
+    const finalExt = path.extname(outPath).toLowerCase();
+    if ((finalExt === ".jpg" || finalExt === ".jpeg") && finalEnc.format !== "jpg") {
+      return { ok: false, error: "format-extension-mismatch" };
+    }
+    if (finalExt === ".png" && finalEnc.format !== "png") {
+      return { ok: false, error: "format-extension-mismatch" };
+    }
+
+    fs.writeFileSync(outPath, finalEnc.buffer);
+    return {
+      ok: true,
+      filePath: outPath,
+      quickSaved: false,
+      format: finalEnc.format,
+      quality: finalEnc.quality,
+      dpi: finalEnc.dpi,
+      bytes: finalEnc.buffer.length
+    };
   }
   return { ok: false, canceled: true };
 }
 
-async function savePngDataUrl(dataUrl, prefix = "Hcut") {
-  const m = /^data:image\/\w+;base64,(.+)$/.exec(dataUrl || "");
+async function savePngDataUrl(dataUrl, prefix = "Hcut", opts = {}) {
+  const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(dataUrl || "");
   if (!m) return { ok: false };
-  return await savePngBuffer(Buffer.from(m[1], "base64"), prefix);
+  return await savePngBuffer(Buffer.from(m[1], "base64"), prefix, opts);
 }
 
 /* =========================================================================
@@ -2206,42 +2319,49 @@ async function deliverActiveScrollCapture(action = "copy", cropOpts = {}) {
   const hasParentLayer = snipperSessionStack.length > 0;
   const parentLayer = snipperSessionStack.length;
   scrollCaptureSession = null;
+  const effQuality = normalizeQualityId(cropOpts?.quality || config.snip?.quality || "high");
   const meta = {
     width: outWidth,
     height: outHeight,
     cropTop: appliedCropTop,
     cropBottom: appliedCropBottom,
-    filePath: outFilePath
+    sourceFilePath: outFilePath,
+    quality: effQuality,
+    dpi: 300
   };
 
   if (action === "copy") {
-    const copied = await writeClipboardPngBuffer(outPngBuffer);
+    // Clipboard always keeps 100% lossless original pixels (so pasting & F2 OCR never degrade)
+    const losslessPng = ensurePngDpi(outPngBuffer, 300) || outPngBuffer;
+    const copied = await writeClipboardPngBuffer(losslessPng);
     if (hasParentLayer) {
       await popNestedSnipSession({
-        toastMsg: `已复制长截图 (${outWidth}×${outHeight}) · 已返回第 ${parentLayer} 层`,
+        toastMsg: copied
+          ? `已复制长截图 (${outWidth}×${outHeight}) · 已返回第 ${parentLayer} 层`
+          : `复制长截图失败 · 已返回第 ${parentLayer} 层`,
         resumeFromPark: true
       });
-      return { ok: copied, ...meta, poppedToLayer: parentLayer };
+      return { ...meta, ok: copied, format: "png", bytes: losslessPng.length, poppedToLayer: parentLayer };
     }
     restoreStudioOnCancel = false;
     hideSnipperSession();
-    return { ok: copied, ...meta };
+    return { ...meta, ok: copied, format: "png", bytes: losslessPng.length };
   }
 
   if (action === "save") {
     if (hasParentLayer) {
       if (!config.general?.quickSaveWithoutDialog) suspendSnippersForExternalUi();
-      const saveRes = await savePngBuffer(outPngBuffer, "Hcut_Long");
+      const saveRes = await savePngBuffer(outPngBuffer, "Hcut_Long", { quality: effQuality, height: outHeight });
       await popNestedSnipSession({
         toastMsg: saveRes?.ok ? `已保存长截图 · 已返回第 ${parentLayer} 层` : `已返回第 ${parentLayer} 层`,
         resumeFromPark: true
       });
-      return { ...saveRes, ...meta, poppedToLayer: parentLayer };
+      return { ...meta, ...saveRes, poppedToLayer: parentLayer };
     }
     restoreStudioOnCancel = false;
     hideSnipperSession();
-    const saveRes = await savePngBuffer(outPngBuffer, "Hcut_Long");
-    return { ...saveRes, ...meta };
+    const saveRes = await savePngBuffer(outPngBuffer, "Hcut_Long", { quality: effQuality, height: outHeight });
+    return { ...meta, ...saveRes };
   }
 
   if (action === "pin") {
@@ -3040,28 +3160,43 @@ function setupIpcHandlers() {
     const hasParentLayer = snipperSessionStack.length > 0;
     const finishedLayer = snipperSessionStack.length + 1;
     const parentLayer = snipperSessionStack.length;
+    const effQuality = normalizeQualityId(payload.quality || config.snip?.quality || "high");
+    const rawMatch = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(payload.imageDataUrl || "");
+    const rawPngBuf = rawMatch ? Buffer.from(rawMatch[1], "base64") : null;
 
     if (payload.action === "copy") {
-      await writeClipboardDataUrlPng(payload.imageDataUrl);
+      // Clipboard always preserves 100% lossless original pixels so pasting & F2 OCR never lose sharpness
+      let copied = false;
+      if (rawPngBuf) {
+        const losslessPng = ensurePngDpi(rawPngBuf, 300) || rawPngBuf;
+        copied = await writeClipboardPngBuffer(losslessPng);
+      } else {
+        copied = await writeClipboardDataUrlPng(payload.imageDataUrl);
+      }
       if (hasParentLayer) {
-        await popNestedSnipSession({ toastMsg: `已复制第 ${finishedLayer} 层截图 · 已返回第 ${parentLayer} 层` });
-        return { ok: true, poppedToLayer: parentLayer };
+        await popNestedSnipSession({
+          toastMsg: copied
+            ? `已复制第 ${finishedLayer} 层截图 · 已返回第 ${parentLayer} 层`
+            : `复制第 ${finishedLayer} 层失败 · 已返回第 ${parentLayer} 层`
+        });
+        return { ok: copied, format: "png", quality: effQuality, poppedToLayer: parentLayer };
       }
       restoreStudioOnCancel = false;
       hideSnipperSession();
-      return { ok: true };
+      return { ok: copied, format: "png", quality: effQuality };
     }
 
     if (payload.action === "save") {
+      const saveOpts = { quality: effQuality, height: payload.physRect?.h || 0 };
       if (hasParentLayer) {
         if (config.general?.quickSaveWithoutDialog) {
-          const saveRes = await savePngDataUrl(payload.imageDataUrl, "Hcut");
+          const saveRes = await savePngDataUrl(payload.imageDataUrl, "Hcut", saveOpts);
           await popNestedSnipSession({ toastMsg: `已保存第 ${finishedLayer} 层 · 已返回第 ${parentLayer} 层` });
           return { ...saveRes, poppedToLayer: parentLayer };
         }
         // Temporarily park Snipper while native OS Save-As dialog is visible, then restore Layer N immediately!
         suspendSnippersForExternalUi();
-        const saveRes = await savePngDataUrl(payload.imageDataUrl, "Hcut");
+        const saveRes = await savePngDataUrl(payload.imageDataUrl, "Hcut", saveOpts);
         await popNestedSnipSession({
           toastMsg: saveRes?.ok ? `已保存第 ${finishedLayer} 层 · 已返回第 ${parentLayer} 层` : `已返回第 ${parentLayer} 层`,
           resumeFromPark: true
@@ -3070,7 +3205,7 @@ function setupIpcHandlers() {
       }
       restoreStudioOnCancel = false;
       hideSnipperSession();
-      return await savePngDataUrl(payload.imageDataUrl, "Hcut");
+      return await savePngDataUrl(payload.imageDataUrl, "Hcut", saveOpts);
     }
 
     if (payload.action === "pin" || payload.action === "pin-ocr") {
@@ -3145,13 +3280,34 @@ function setupIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle("snipper-set-quality", (_e, nextQuality) => {
+    const q = normalizeQualityId(nextQuality);
+    if (!config.snip) config.snip = {};
+    config.snip.quality = q;
+    config = saveConfig(config);
+    const meta = { changedKeys: ["snip.quality"] };
+    for (const entry of residentSnippers.values()) {
+      if (entry && entry.win && !entry.win.isDestroyed()) {
+        entry.win.webContents.send("config-updated", config, meta);
+      }
+    }
+    if (prefsWin && !prefsWin.isDestroyed()) {
+      prefsWin.webContents.send("prefs-external-update", config, meta);
+    }
+    if (studioWin && !studioWin.isDestroyed()) {
+      studioWin.webContents.send("config-updated", config, meta);
+    }
+    return { ok: true, quality: q, preset: getQualityPreset(q) };
+  });
+
   // Long Screenshot (Scrolling Capture) IPC
   ipcMain.handle("snipper-scroll-start", async (_e, payload) => await startScrollCaptureSession(payload));
   ipcMain.handle("snipper-scroll-finalize", async () => await finalizeActiveScrollCapture());
   ipcMain.handle("snipper-scroll-deliver", async (_e, payload) =>
     await deliverActiveScrollCapture(payload?.action || "copy", {
       cropTop: payload?.cropTop,
-      cropBottom: payload?.cropBottom
+      cropBottom: payload?.cropBottom,
+      quality: payload?.quality
     })
   );
   ipcMain.handle("snipper-scroll-cancel", async () => await cancelActiveScrollCapture());
@@ -3455,6 +3611,9 @@ function setupIpcHandlers() {
       ...config,
       search: { ...(config.search || {}), autoChunkTranslate: Boolean(enabled) }
     });
+    if (prefsWin && !prefsWin.isDestroyed()) {
+      prefsWin.webContents.send("prefs-external-update", config, { changedKeys: ["search.autoChunkTranslate"] });
+    }
   });
 
   ipcMain.on("studio-pin-current-image", (_e, { imageDataUrl, imageFilePath }) => {
@@ -3563,6 +3722,45 @@ function setupIpcHandlers() {
     }
   });
 
+  ipcMain.handle("prefs-patch-config", (_e, patch) => {
+    const changedKeys = [];
+    const next = {
+      ...config,
+      general: { ...(config.general || {}) },
+      snip: { ...(config.snip || {}) },
+      search: { ...(config.search || {}) }
+    };
+    if (patch?.general && typeof patch.general.theme === "string") {
+      next.general.theme = patch.general.theme;
+      changedKeys.push("general.theme");
+    }
+    if (patch?.snip && typeof patch.snip.quality === "string") {
+      next.snip.quality = normalizeQualityId(patch.snip.quality);
+      changedKeys.push("snip.quality");
+    }
+    if (changedKeys.length === 0) return { ok: true, config, resolvedTheme: getResolvedTheme() };
+
+    config = saveConfig(next);
+    const resolvedTheme = changedKeys.includes("general.theme")
+      ? applyThemePreference(config.general.theme)
+      : getResolvedTheme();
+    const meta = { changedKeys };
+    if (studioWin && !studioWin.isDestroyed()) {
+      studioWin.webContents.send("config-updated", config, meta);
+    }
+    for (const entry of residentSnippers.values()) {
+      if (entry && entry.win && !entry.win.isDestroyed()) {
+        entry.win.webContents.send("config-updated", config, meta);
+      }
+    }
+    for (const rec of pinWindows.values()) {
+      if (rec.win && !rec.win.isDestroyed()) {
+        rec.win.webContents.send("config-updated", config, meta);
+      }
+    }
+    return { ok: true, config, resolvedTheme };
+  });
+
   ipcMain.handle("prefs-save-config", (_e, nextCfg) => {
     const prevLaunch = readLaunchAtLoginRegistry();
     const wantLaunch = Boolean(nextCfg?.general?.launchAtLogin);
@@ -3575,6 +3773,11 @@ function setupIpcHandlers() {
 
     if (studioWin && !studioWin.isDestroyed()) {
       studioWin.webContents.send("config-updated", config);
+    }
+    for (const entry of residentSnippers.values()) {
+      if (entry && entry.win && !entry.win.isDestroyed()) {
+        entry.win.webContents.send("config-updated", config);
+      }
     }
     for (const rec of pinWindows.values()) {
       if (rec.win && !rec.win.isDestroyed()) {
@@ -3614,6 +3817,46 @@ function startTestControlServer(port) {
               tabs: serializeTabs()
             })
           );
+          return;
+        }
+        if (req.url === "/test-quality-export") {
+          const outDir = parsed.outDir || SNAP_DIR;
+          fs.mkdirSync(outDir, { recursive: true });
+          const targetWin = Array.from(residentSnippers.values()).find((e) => e.win && !e.win.isDestroyed())?.win;
+          let srcPngBuf = null;
+          if (parsed.imageDataUrl) {
+            const m = /^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/.exec(parsed.imageDataUrl);
+            if (m) srcPngBuf = Buffer.from(m[1], "base64");
+          } else if (targetWin) {
+            const cap = await targetWin.webContents.capturePage();
+            srcPngBuf = cap.toPNG();
+          }
+          if (!srcPngBuf) {
+            res.end(JSON.stringify({ ok: false, error: "no-source-png" }));
+            return;
+          }
+          const results = {};
+          for (const q of ["low", "medium", "high"]) {
+            const enc = encodeScreenshotForQuality(srcPngBuf, {
+              quality: q,
+              nativeImage: electron.nativeImage
+            });
+            if (!enc || !enc.ok) {
+              res.end(JSON.stringify({ ok: false, error: enc?.error || "encode-failed", quality: q }));
+              return;
+            }
+            const fpath = path.join(outDir, `quality_${q}.${enc.ext}`);
+            fs.writeFileSync(fpath, enc.buffer);
+            const dpiInfo = enc.format === "png" ? readPngDpi(enc.buffer) : readJpegDpi(enc.buffer);
+            results[q] = {
+              format: enc.format,
+              ext: enc.ext,
+              bytes: enc.buffer.length,
+              dpi: dpiInfo,
+              filePath: fpath
+            };
+          }
+          res.end(JSON.stringify({ ok: true, currentConfigQuality: config.snip?.quality || "high", results }));
           return;
         }
         if (req.url === "/scroll-state") {
@@ -3986,6 +4229,182 @@ function startTestControlServer(port) {
               actionResult
             })
           );
+          return;
+        }
+        if (req.url === "/test-studio-ui-layout") {
+          const outDir = parsed.outDir;
+          if (outDir) fs.mkdirSync(outDir, { recursive: true });
+          const sw = showStudioWindow();
+          const origBounds = sw.getBounds();
+          const origThemePref = config.general?.theme || "light";
+          let pw = null;
+
+          try {
+            // Test real minimum window size (960x600) + narrowest 360px left pane, with auto-search paused so zero external network fires
+            sw.setBounds({ x: origBounds.x, y: origBounds.y, width: 960, height: 600 });
+            applyThemePreference("dark");
+            const testCfg = { ...config, search: { ...(config.search || {}), autoSelectSearch: false } };
+            if (parsed.imageDataUrl) {
+              sw.webContents.send("studio-load-task", {
+                mode: "image-ocr",
+                imageDataUrl: parsed.imageDataUrl,
+                config: testCfg,
+                resolvedTheme: "dark"
+              });
+            }
+            const ocrWaitStart = Date.now();
+            let boxCount = 0;
+            while (Date.now() - ocrWaitStart < 12000) {
+              boxCount = await sw.webContents.executeJavaScript(
+                `document.querySelectorAll('#studio-ocr-layer .studio-ocr-box').length`
+              );
+              if (boxCount >= 2) break;
+              await new Promise((r) => setTimeout(r, 150));
+            }
+            if (boxCount < 2) {
+              res.end(JSON.stringify({ ok: false, error: "insufficient-ocr-boxes", boxCount }));
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 200));
+
+            // 1) Set 360px minimum left pane width, select all OCR lines, show popover
+            await sw.webContents.executeJavaScript(`(() => {
+              const lp = document.getElementById('left-pane');
+              lp.style.width = '360px';
+              fitStudioOverlayFonts();
+              reportBrowserSlotBounds();
+            })()`);
+            await new Promise((r) => setTimeout(r, 120));
+
+            await sw.webContents.executeJavaScript(`(() => {
+              fitStudioOverlayFonts();
+              const boxes = Array.from(document.querySelectorAll('#studio-ocr-layer .studio-ocr-box'));
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              const range = document.createRange();
+              range.setStart(boxes[0].firstChild, 0);
+              const lastNode = boxes[boxes.length - 1].firstChild;
+              range.setEnd(lastNode, lastNode.textContent.length);
+              sel.addRange(range);
+              const unionRect = getDomSelectionUnionRect();
+              const txt = boxes.map((b) => b.textContent).join('\\n');
+              showFloatingEditBar(unionRect ? unionRect.right : 180, unionRect ? unionRect.bottom : 180, txt, { anchorRect: unionRect, source: 'image' });
+            })()`);
+            await new Promise((r) => setTimeout(r, 240));
+
+            // Assert on SETTLED post-animation geometry!
+            const settledMetrics = await sw.webContents.executeJavaScript(`(() => {
+              const lp = document.getElementById('left-pane');
+              const eb = document.getElementById('edit_b');
+              const paneR = lp.getBoundingClientRect();
+              const ebR = eb.getBoundingClientRect();
+              const unionRect = getDomSelectionUnionRect();
+              const edHdrR = document.querySelector('#editor-panel .card-header').getBoundingClientRect();
+              const copyAllR = document.getElementById('btn-copy-all').getBoundingClientRect();
+              const searchAllR = document.getElementById('btn-search-all').getBoundingClientRect();
+              const cleanR = document.getElementById('btn-clean-breaks').getBoundingClientRect();
+              const topGoR = document.getElementById('btn-manual-go').getBoundingClientRect();
+              const topThemeR = document.getElementById('btn-toggle-theme').getBoundingClientRect();
+              const dragChipR = document.getElementById('img-drag-chip').getBoundingClientRect();
+              const imgVpR = document.getElementById('img-viewport').getBoundingClientRect();
+              const overlapsSelection = unionRect
+                ? !(ebR.bottom <= unionRect.top + 0.5 || ebR.top >= unionRect.bottom - 0.5 || ebR.right <= unionRect.left + 0.5 || ebR.left >= unionRect.right - 0.5)
+                : true;
+              return {
+                windowSize: { w: window.innerWidth, h: window.innerHeight },
+                boxCount: document.querySelectorAll('#studio-ocr-layer .studio-ocr-box').length,
+                pane: { left: paneR.left, right: paneR.right, width: paneR.width },
+                unionRect,
+                editB: { left: ebR.left, top: ebR.top, right: ebR.right, bottom: ebR.bottom, width: ebR.width, height: ebR.height },
+                overlapsSelection,
+                popoverClippedRight: ebR.right > paneR.right - 2,
+                popoverClippedLeft: ebR.left < paneR.left + 2,
+                popoverSingleRow: ebR.height <= 42,
+                copyAllClippedRight: copyAllR.right > edHdrR.right - 1,
+                searchAllClippedRight: searchAllR.right > edHdrR.right - 1,
+                cleanClippedRight: cleanR.right > edHdrR.right - 1,
+                topbarSearchCollidesTheme: topGoR.right > topThemeR.left - 2,
+                dragChipOverlapsViewport: !(dragChipR.top >= imgVpR.bottom - 1 || dragChipR.bottom <= imgVpR.top + 1),
+                chunkHidden: document.getElementById('auto-chunk-toggle').classList.contains('hidden'),
+                nobrHidden: document.getElementById('eb-nobr').classList.contains('hidden')
+              };
+            })()`);
+
+            if (outDir) {
+              const imgNarrowDark = await sw.webContents.capturePage();
+              fs.writeFileSync(path.join(outDir, "qa_studio_narrow_960x600.png"), imgNarrowDark.toPNG());
+            }
+
+            // 2) Test Image-OCR + Long-Text Chunk Panel at 960x600 / 360px left pane (verify editor stays visible & chunk bar doesn't overflow!)
+            const chunkMetrics = await sw.webContents.executeJavaScript(`(() => {
+              const longText = ('这是一段用于验证超长文本分块与最小窗口布局的测试样例。'.repeat(35) + '\\n\\n').repeat(12);
+              handleTranslateTextPipeline(longText, { engineId: 'google_ai_tr', focusTextMode: false, dispatchFirst: false });
+              const chunkBarR = document.querySelector('.chunk-bar').getBoundingClientRect();
+              const chunkLeftR = document.querySelector('.chunk-bar-left').getBoundingClientRect();
+              const chunkActR = document.querySelector('.chunk-bar-actions').getBoundingClientRect();
+              const edR = document.getElementById('ocr-editor').getBoundingClientRect();
+              const edPanelR = document.getElementById('editor-panel').getBoundingClientRect();
+              // Edit chunk 0, switch to chunk 1, switch back to chunk 0 -> verify edit preserved!
+              const editedPrefix = '[EDITED_BY_USER] ';
+              ocrEditor.value = editedPrefix + ocrEditor.value;
+              ocrEditor.dispatchEvent(new Event('input'));
+              selectTranslateChunk(1, false);
+              selectTranslateChunk(0, false);
+              const editPreserved = ocrEditor.value.startsWith(editedPrefix);
+              return {
+                chunkCount: translateChunks.length,
+                chunkBarOverflows: chunkActR.right > chunkBarR.right + 1,
+                chunkLeftCollidesActions: chunkLeftR.right > chunkActR.left + 1 && Math.abs(chunkLeftR.top - chunkActR.top) < 10,
+                editorVisibleHeight: Math.round(Math.min(edR.bottom, edPanelR.bottom) - edR.top),
+                copyBtnLabel: document.getElementById('copy-all-label').textContent.trim(),
+                editPreserved
+              };
+            })()`);
+
+            if (outDir) {
+              await new Promise((r) => setTimeout(r, 140));
+              const imgChunkDark = await sw.webContents.capturePage();
+              fs.writeFileSync(path.join(outDir, "qa_studio_chunks_960x600.png"), imgChunkDark.toPNG());
+            }
+
+            // 3) Test F2 clipboard-translate AFTER OCR -> old image & OCR mode buttons MUST clear cleanly!
+            const f2Metrics = await sw.webContents.executeJavaScript(`(() => {
+              const shortText = 'Hello world from F2 clipboard translate';
+              handleTranslateTextPipeline(shortText, { engineId: 'google_ai_tr', focusTextMode: true, dispatchFirst: false, resetImageContext: true });
+              return {
+                inTextMode: document.getElementById('left-pane').classList.contains('translate-text-mode'),
+                ocrModeHidden: document.getElementById('ocr-mode-group').classList.contains('hidden'),
+                chunkToggleHiddenOnShortF2: document.getElementById('auto-chunk-toggle').classList.contains('hidden'),
+                lineCount: currentLines.length,
+                editorValue: ocrEditor.value
+              };
+            })()`);
+
+            // 4) Preferences light screenshot & quality segmented heights
+            applyThemePreference("light");
+            pw = openPreferencesWindow();
+            await new Promise((r) => setTimeout(r, 450));
+            const prefsMetrics = await pw.webContents.executeJavaScript(`(() => {
+              const btns = Array.from(document.querySelectorAll('#quality-segmented .apple-seg-btn')).map((b) => {
+                const r = b.getBoundingClientRect();
+                return { text: b.textContent.trim(), width: Math.round(r.width), height: Math.round(r.height), role: b.getAttribute('role'), ariaChecked: b.getAttribute('aria-checked') };
+              });
+              return { qualityBtns: btns };
+            })()`);
+            if (outDir) {
+              const imgPrefsLight = await pw.webContents.capturePage();
+              fs.writeFileSync(path.join(outDir, "qa_prefs_light_v2.png"), imgPrefsLight.toPNG());
+            }
+
+            res.end(JSON.stringify({ ok: true, settledMetrics, chunkMetrics, f2Metrics, prefsMetrics }));
+          } finally {
+            try { if (pw && !pw.isDestroyed()) pw.close(); } catch {}
+            try {
+              sw.setBounds(origBounds);
+              sw.hide();
+            } catch {}
+            try { applyThemePreference(origThemePref); } catch {}
+          }
           return;
         }
         if (req.url === "/render-screenshots") {

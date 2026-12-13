@@ -31,6 +31,8 @@
 
   --accent: #007AFF;
   --accent-hover: #0066D6;
+  --accent-solid: #0066CC;
+  --accent-solid-hover: #0055B3;
   --accent-soft: rgba(0, 122, 255, 0.11);
   --accent-soft-hover: rgba(0, 122, 255, 0.18);
 
@@ -84,6 +86,8 @@
 
   --accent: #0A84FF;
   --accent-hover: #409CFF;
+  --accent-solid: #006CE0;
+  --accent-solid-hover: #005EC4;
   --accent-soft: rgba(10, 132, 255, 0.18);
   --accent-soft-hover: rgba(10, 132, 255, 0.26);
 
@@ -179,6 +183,7 @@ textarea:focus-visible,
 .apple-segmented {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 2px;
   border-radius: 8px;
   background: var(--bg-surface-secondary);
@@ -194,6 +199,7 @@ textarea:focus-visible,
   font-size: 12px;
   font-weight: 500;
   font-family: inherit;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease, transform var(--dur-press) var(--ease-press);
 }

@@ -266,6 +266,82 @@ canvas {
   flex-shrink: 0;
 }
 
+/* Apple Segmented Screenshot Quality Switcher: 低(300 DPI) / 中(高清) / 高(原画质) */
+.sp-quality-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 2px;
+  gap: 1px;
+  border-radius: 7px;
+  background: var(--bg-surface-secondary);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  flex-shrink: 0;
+}
+
+.sp-q-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease, transform 90ms ease;
+}
+
+.sp-q-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.sp-q-btn:active {
+  transform: scale(0.95);
+}
+
+.sp-q-btn.active {
+  background: var(--accent-solid);
+  color: #FFFFFF;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 102, 204, 0.32);
+}
+
+.stm-quality-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.stm-quality-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.stm-quality-seg {
+  height: 28px;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+}
+
+.stm-quality-seg .sp-q-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
 /* Apple Liquid Glass Sub-Bar (paintbar1) */
 #subbar {
   position: fixed;
@@ -1246,14 +1322,15 @@ canvas {
 
 .stm-footer {
   width: min(1180px, 96vw);
-  padding: 10px 16px;
+  padding: 10px 14px;
   border-radius: 13px;
   background: var(--bg-glass-strong);
   box-shadow: var(--shadow-glass), var(--specular-top);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   flex-shrink: 0;
 }
 
@@ -1269,8 +1346,36 @@ canvas {
 .stm-actions {
   margin-left: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+@media (max-width: 980px) {
+  .stm-tall-hint {
+    flex-basis: 100%;
+    order: 2;
+  }
+  .stm-act-btn {
+    padding: 0 10px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 760px) {
+  #paintbar {
+    max-width: calc(100vw - 12px);
+    overflow-x: auto;
+    padding: 0 4px;
+    gap: 1px;
+  }
+  .sp-btn {
+    width: 26px;
+    height: 26px;
+  }
+  .sp-sep {
+    margin: 0 2px;
+  }
 }
 
 .stm-act-btn {

@@ -86,7 +86,7 @@ html, body {
   transform: scale(0.98);
 }
 .nav-item.active {
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #FFFFFF;
 }
 
@@ -409,18 +409,18 @@ html, body {
   padding: 0 16px;
   border: none;
   border-radius: 7px;
-  background: var(--accent);
+  background: var(--accent-solid);
   color: #FFFFFF;
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 500;
-  box-shadow: 0 1px 2px rgba(0, 122, 255, 0.25);
+  box-shadow: 0 1px 2px rgba(0, 102, 204, 0.28);
   cursor: pointer;
   white-space: nowrap;
   transition: background-color var(--dur-fast) ease, transform var(--dur-press) var(--ease-press);
 }
 .ap-pri-btn:hover {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 .ap-pri-btn:active {
   transform: scale(0.97);

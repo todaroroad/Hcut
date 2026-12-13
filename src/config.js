@@ -99,6 +99,7 @@ const DEFAULT_CONFIG = {
     showMagnifier: true,
     hexColorDefault: false,
     copyOnSelection: false,
+    quality: "high", // "low" (300 DPI) | "medium" (高清 300 DPI) | "high" (原画质无损 PNG)
     toolPresets: {}
   },
   pin: {
@@ -144,10 +145,11 @@ function getEffectiveSaveDir(cfg) {
   }
 }
 
-function buildCaptureFilename(prefix = "Hcut") {
+function buildCaptureFilename(prefix = "Hcut", ext = "png") {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, "0");
-  return `${prefix}_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.png`;
+  const cleanExt = String(ext || "png").replace(/^\.+/, "").toLowerCase() || "png";
+  return `${prefix}_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${cleanExt}`;
 }
 
 function deepMerge(base, extra) {
@@ -282,6 +284,10 @@ function resolveSearchUrl(cfg, query, preferredEngineId = null, forceType = null
   }
   const engines = (cfg.search && cfg.search.engines) || DEFAULT_ENGINES;
   let engine = preferredEngineId ? engines.find((e) => e.id === preferredEngineId) : null;
+  if (engine && forceType && engine.type && engine.type !== forceType) {
+    // Explicit forceType ("translate" or "search") overrides a mismatched engine dropdown selection
+    engine = null;
+  }
 
   if (!engine) {
     if (forceType === "translate") {

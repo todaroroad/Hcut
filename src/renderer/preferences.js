@@ -25,10 +25,35 @@ ipcRenderer.on("theme-changed", (_e, { resolved, pref }) => {
   }
 });
 
-ipcRenderer.on("prefs-external-update", (_e, nextCfg) => {
+ipcRenderer.on("prefs-external-update", (_e, nextCfg, meta) => {
   if (!nextCfg) return;
-  cfg = nextCfg;
+  const changed = Array.isArray(meta?.changedKeys) ? new Set(meta.changedKeys) : null;
+  if (!cfg) {
+    cfg = nextCfg;
+  } else {
+    // Only merge externally changed fields so unsaved user drafts (hotkeys/dir/prompt/toggles) are NEVER clobbered!
+    if (!changed || changed.has("general.launchAtLogin")) {
+      if (!cfg.general) cfg.general = {};
+      cfg.general.launchAtLogin = Boolean(nextCfg.general?.launchAtLogin);
+      document.getElementById("cfg-launchAtLogin").checked = cfg.general.launchAtLogin;
+    }
+    if (!changed || changed.has("snip.quality")) {
+      if (!cfg.snip) cfg.snip = {};
+      cfg.snip.quality = nextCfg.snip?.quality || "high";
+      syncQualitySegmented(cfg.snip.quality);
+    }
+    if (!changed || changed.has("search.autoChunkTranslate")) {
+      if (!cfg.search) cfg.search = {};
+      cfg.search.autoChunkTranslate = nextCfg.search?.autoChunkTranslate !== false;
+      const chunkEl = document.getElementById("cfg-autoChunkTranslate");
+      if (chunkEl) chunkEl.checked = cfg.search.autoChunkTranslate;
+    }
+    return;
+  }
   document.getElementById("cfg-launchAtLogin").checked = Boolean(cfg.general?.launchAtLogin);
+  syncQualitySegmented(cfg.snip?.quality || "high");
+  const chunkEl = document.getElementById("cfg-autoChunkTranslate");
+  if (chunkEl) chunkEl.checked = cfg.search?.autoChunkTranslate !== false;
 });
 
 document.querySelectorAll(".nav-item").forEach((item) => {
@@ -48,17 +73,62 @@ document.querySelectorAll(".nav-item").forEach((item) => {
 
 function syncThemeSegmented(themeVal) {
   document.querySelectorAll("#theme-segmented .apple-seg-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.themeVal === themeVal);
+    const active = btn.dataset.themeVal === themeVal;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+    btn.tabIndex = active ? 0 : -1;
   });
 }
+
+function syncQualitySegmented(qualityVal) {
+  const q = qualityVal === "low" || qualityVal === "medium" || qualityVal === "high" ? qualityVal : "high";
+  document.querySelectorAll("#quality-segmented .apple-seg-btn").forEach((btn) => {
+    const active = btn.dataset.qualityVal === q;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+    btn.tabIndex = active ? 0 : -1;
+  });
+}
+
+function bindRadioGroupArrowKeys(groupId) {
+  const grp = document.getElementById(groupId);
+  if (!grp) return;
+  grp.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const btns = Array.from(grp.querySelectorAll('[role="radio"]'));
+    const cur = btns.indexOf(document.activeElement);
+    if (cur < 0 || btns.length < 2) return;
+    e.preventDefault();
+    const nextIdx = e.key === "ArrowRight" ? (cur + 1) % btns.length : (cur - 1 + btns.length) % btns.length;
+    btns[nextIdx].focus();
+    btns[nextIdx].click();
+  });
+}
+bindRadioGroupArrowKeys("theme-segmented");
+bindRadioGroupArrowKeys("quality-segmented");
 
 document.querySelectorAll("#theme-segmented .apple-seg-btn").forEach((btn) => {
   btn.addEventListener("click", async () => {
     if (!cfg) return;
-    cfg.general.theme = btn.dataset.themeVal;
-    syncThemeSegmented(cfg.general.theme);
-    const res = await ipcRenderer.invoke("prefs-save-config", cfg);
+    const val = btn.dataset.themeVal;
+    if (!cfg.general) cfg.general = {};
+    cfg.general.theme = val;
+    syncThemeSegmented(val);
+    // Surgical patch IPC so instant theme toggle NEVER commits unsaved hotkey/dir/prompt drafts!
+    const res = await ipcRenderer.invoke("prefs-patch-config", { general: { theme: val } });
     if (res && res.resolvedTheme) applyTheme(res.resolvedTheme);
+  });
+});
+
+document.querySelectorAll("#quality-segmented .apple-seg-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    if (!cfg) return;
+    const val = btn.dataset.qualityVal;
+    if (!cfg.snip) cfg.snip = {};
+    cfg.snip.quality = val;
+    syncQualitySegmented(val);
+    // Surgical patch IPC so instant quality toggle NEVER commits unsaved hotkey/dir/prompt drafts!
+    await ipcRenderer.invoke("prefs-patch-config", { snip: { quality: val } });
   });
 });
 
@@ -90,6 +160,7 @@ async function init() {
   document.getElementById("cfg-defaultSaveDir").value = cfg.general?.defaultSaveDir || state.defaultCapturesDir || "";
   document.getElementById("cfg-quickSaveWithoutDialog").checked = Boolean(cfg.general?.quickSaveWithoutDialog);
   syncThemeSegmented(cfg.general?.theme || "light");
+  syncQualitySegmented(cfg.snip?.quality || "high");
 
   // Hotkeys
   document.querySelectorAll(".hk-input").forEach((inp) => {
@@ -136,6 +207,7 @@ async function init() {
   // OCR & Search
   document.getElementById("cfg-autoSelectSearch").checked = cfg.search.autoSelectSearch !== false;
   document.getElementById("cfg-openInBuiltinTab").checked = cfg.search.openInBuiltinTab !== false;
+  document.getElementById("cfg-autoChunkTranslate").checked = cfg.search.autoChunkTranslate !== false;
   document.getElementById("cfg-autoCopyOcrText").checked = Boolean(cfg.ocr.autoCopyOcrText);
   document.getElementById("cfg-autoRemoveNewlines").checked = Boolean(cfg.ocr.autoRemoveNewlines);
 
@@ -204,6 +276,7 @@ document.getElementById("btn-save").addEventListener("click", async () => {
 
   cfg.search.autoSelectSearch = document.getElementById("cfg-autoSelectSearch").checked;
   cfg.search.openInBuiltinTab = document.getElementById("cfg-openInBuiltinTab").checked;
+  cfg.search.autoChunkTranslate = document.getElementById("cfg-autoChunkTranslate").checked;
   cfg.search.defaultSearchEngine = document.getElementById("cfg-defaultSearchEngine").value;
   cfg.search.defaultTranslateEngine = document.getElementById("cfg-defaultTranslateEngine").value;
   const promptInputVal = document.getElementById("cfg-aiTranslatePrompt").value.trim();

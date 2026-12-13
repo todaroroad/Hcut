@@ -48,12 +48,26 @@ const btnChunkNext = document.getElementById("btn-chunk-next");
 const btnChunkClose = document.getElementById("btn-chunk-close");
 const chkAutoChunk = document.getElementById("chk-auto-chunk");
 
+const autoChunkToggleEl = document.getElementById("auto-chunk-toggle");
+const ocrModeGroupEl = document.getElementById("ocr-mode-group");
+const ebNobrBtn = document.getElementById("eb-nobr");
+const imgViewport = document.getElementById("img-viewport");
+const imgFooter = document.getElementById("img-footer");
+const imagePanel = document.getElementById("image-panel");
+const editorPanel = document.getElementById("editor-panel");
+const btnChunkCopyFull = document.getElementById("btn-chunk-copy-full");
+const searchAllLabel = document.getElementById("search-all-label");
+const copyAllLabel = document.getElementById("copy-all-label");
+const studioToastEl = document.getElementById("studio-toast");
+
 const TRANSLATE_CHUNK_LIMIT = 4200;
 const TRANSLATE_ENGINE_IDS = new Set(["google_ai_tr", "google_tr", "deepl", "baidu_tr", "bing_dict"]);
 
 let ocrRunner = null;
 let ocrInitPromise = null;
 let config = {};
+let currentTaskKind = "idle"; // "idle" | "image-ocr" | "text-translate" | "text-search"
+let activeTaskSeq = 0;
 let currentImageDataUrl = "";
 let currentImageFilePath = "";
 let currentLines = [];
@@ -68,6 +82,21 @@ let lastAutoSearchedText = "";
 let fullChunkSourceText = "";
 let translateChunks = [];
 let activeChunkIdx = -1;
+let studioToastTimer = null;
+let selectionTimerId = null;
+let selectionEvalSeq = 0;
+
+function showStudioToast(msg, durationMs = 2600) {
+  if (!studioToastEl || !msg) return;
+  studioToastEl.textContent = String(msg);
+  studioToastEl.classList.remove("hidden");
+  clearTimeout(studioToastTimer);
+  studioToastTimer = setTimeout(() => {
+    studioToastEl.classList.add("hidden");
+  }, durationMs);
+}
+
+ipcRenderer.on("studio-toast", (_e, msg) => showStudioToast(msg, 3400));
 
 function setResolvedTheme(resolved) {
   const mode = resolved === "dark" ? "dark" : "light";
@@ -364,36 +393,81 @@ ipcRenderer.on("run-headless-ocr", async (_e, { reqId, imageDataUrl, imageFilePa
 /* =========================================================================
  * 2. Studio Task Handling & Rotated Overlay + Bidirectional Highlight Sync
  * ========================================================================= */
-function applyConfigToUi() {
-  autoSelectSearch = config.search?.autoSelectSearch !== false;
-  chkAutoSearch.checked = autoSelectSearch;
-  autoChunkEnabled = config.search?.autoChunkTranslate !== false;
-  if (chkAutoChunk) chkAutoChunk.checked = autoChunkEnabled;
-
-  const engines = config.search?.engines || [];
-  engineSelect.innerHTML = `<option value="auto">智能分流</option>`;
-  bpQuickEngines.innerHTML = "";
-  for (const eng of engines) {
-    const opt = document.createElement("option");
-    opt.value = eng.id;
-    opt.textContent = eng.name;
-    engineSelect.appendChild(opt);
-
-    const chip = document.createElement("button");
-    chip.className = "bp-chip";
-    chip.textContent = eng.name;
-    chip.addEventListener("click", () => {
-      const q = activeSelectionText || ocrEditor.value.trim() || manualSearchInput.value.trim();
-      if (q) triggerSearch(q, { engineId: eng.id, newTab: true });
-    });
-    bpQuickEngines.appendChild(chip);
-  }
-  if (selectedEngineId) engineSelect.value = selectedEngineId;
+function clearOcrModeHighlight() {
+  const pBtn = document.getElementById("btn-mode-para");
+  const lBtn = document.getElementById("btn-mode-line");
+  pBtn?.classList.remove("active");
+  pBtn?.setAttribute("aria-selected", "false");
+  lBtn?.classList.remove("active");
+  lBtn?.setAttribute("aria-selected", "false");
 }
 
-ipcRenderer.on("config-updated", (_e, nextCfg) => {
+function resetImageOcrContext() {
+  currentImageDataUrl = "";
+  currentImageFilePath = "";
+  currentLines = [];
+  currentParagraphs = [];
+  ocrImg.onload = null;
+  ocrImg.onerror = null;
+  ocrImg.removeAttribute("src");
+  studioOcrLayer.innerHTML = "";
+  imgStage.classList.add("hidden");
+  if (imgFooter) imgFooter.classList.add("hidden");
+  imgEmpty.classList.remove("hidden");
+  btnPinImg.disabled = true;
+  btnReocr.disabled = true;
+  btnImgYandex.disabled = true;
+  imgMeta.textContent = "按 Alt+O 框选识屏，或 Ctrl+V 粘贴图像";
+  clearOcrModeHighlight();
+  hideFloatingEditBar({ clearSelection: true });
+}
+
+function applyConfigToUi(opts = {}) {
+  const changed = Array.isArray(opts.changedKeys) ? new Set(opts.changedKeys) : null;
+  // Surgical patch mode: e.g. changing screenshot quality from Snipper must NEVER clobber temporary Studio toggles!
+  if (changed && changed.size > 0 && !changed.has("search.autoSelectSearch") && !changed.has("search.autoChunkTranslate") && !changed.has("search.engines")) {
+    return;
+  }
+
+  if (!changed || changed.has("search.autoSelectSearch")) {
+    autoSelectSearch = config.search?.autoSelectSearch !== false;
+    chkAutoSearch.checked = autoSelectSearch;
+  }
+  if (!changed || changed.has("search.autoChunkTranslate")) {
+    const nextChunkPref = config.search?.autoChunkTranslate !== false;
+    applyAutoChunkEnabled(nextChunkPref, { persist: false });
+  }
+
+  if (!changed || changed.has("search.engines")) {
+    const engines = config.search?.engines || [];
+    engineSelect.innerHTML = `<option value="auto">智能分流</option>`;
+    bpQuickEngines.innerHTML = "";
+    for (const eng of engines) {
+      const opt = document.createElement("option");
+      opt.value = eng.id;
+      opt.textContent = eng.name;
+      engineSelect.appendChild(opt);
+
+      const chip = document.createElement("button");
+      chip.className = "bp-chip";
+      chip.textContent = eng.name;
+      chip.addEventListener("click", () => {
+        const q =
+          !editB.classList.contains("hidden") && activeSelectionText
+            ? activeSelectionText
+            : ocrEditor.value.trim() || manualSearchInput.value.trim();
+        if (q) dispatchSearchOrTranslate(q, { engineId: eng.id, newTab: true });
+      });
+      bpQuickEngines.appendChild(chip);
+    }
+    if (selectedEngineId) engineSelect.value = selectedEngineId;
+  }
+  syncEditorToolbarContext();
+}
+
+ipcRenderer.on("config-updated", (_e, nextCfg, meta) => {
   config = nextCfg || {};
-  applyConfigToUi();
+  applyConfigToUi({ changedKeys: meta?.changedKeys });
 });
 
 ipcRenderer.on("studio-load-task", async (_e, payload) => {
@@ -404,15 +478,22 @@ ipcRenderer.on("studio-load-task", async (_e, payload) => {
   }
 
   if (payload.mode === "clipboard-translate") {
+    activeTaskSeq++;
+    currentTaskKind = "text-translate";
+    resetImageOcrContext();
     const targetEngine = payload.preferredEngineId || config.search?.defaultTranslateEngine || "google_ai_tr";
     handleTranslateTextPipeline(payload.text || "", {
       engineId: targetEngine,
-      focusTextMode: true
+      focusTextMode: true,
+      resetImageContext: true
     });
     return;
   }
 
   if (payload.mode === "text-search") {
+    activeTaskSeq++;
+    currentTaskKind = "text-search";
+    resetImageOcrContext();
     clearTranslateChunks(false);
     leftPane.classList.remove("translate-text-mode");
     ocrEditor.value = payload.text || "";
@@ -510,23 +591,48 @@ function splitTextIntoTranslateChunks(rawText, maxChars = TRANSLATE_CHUNK_LIMIT)
   return chunks;
 }
 
-function clearTranslateChunks(restoreFullText = false) {
-  if (restoreFullText && fullChunkSourceText) {
-    ocrEditor.value = fullChunkSourceText;
-    updateCharCount();
+function syncEditorEditsToActiveChunk() {
+  if (translateChunks.length <= 1 || activeChunkIdx < 0 || activeChunkIdx >= translateChunks.length) return;
+  translateChunks[activeChunkIdx] = ocrEditor.value;
+  fullChunkSourceText = translateChunks.join("\n\n");
+  if (chunkSummary) {
+    chunkSummary.textContent = `${activeChunkIdx + 1}/${translateChunks.length} 块 · ${fullChunkSourceText.length.toLocaleString()} 字`;
   }
+  if (chunkList) {
+    const card = chunkList.querySelector(`.chunk-item[data-chunk-idx="${activeChunkIdx}"]`);
+    if (card) {
+      const metaEl = card.querySelector(".chunk-item-meta");
+      const prevEl = card.querySelector(".chunk-item-preview");
+      const updated = translateChunks[activeChunkIdx];
+      if (metaEl) metaEl.textContent = `${updated.length.toLocaleString()} 字`;
+      if (prevEl) prevEl.textContent = updated.replace(/\s+/g, " ").slice(0, 140);
+    }
+  }
+}
+
+function clearTranslateChunks(restoreFullText = false) {
+  if (translateChunks.length > 1 && activeChunkIdx >= 0) {
+    syncEditorEditsToActiveChunk();
+  }
+  const mergedText = fullChunkSourceText;
   fullChunkSourceText = "";
   translateChunks = [];
   activeChunkIdx = -1;
   if (chunkPanel) chunkPanel.classList.add("hidden");
   if (chunkList) chunkList.innerHTML = "";
+  if (restoreFullText && mergedText) {
+    ocrEditor.value = mergedText;
+    updateCharCount();
+  } else {
+    syncEditorToolbarContext();
+  }
 }
 
 function syncChunkActiveVisuals() {
   if (!chunkList) return;
   const total = translateChunks.length;
   if (chunkSummary) {
-    chunkSummary.textContent = `第 ${activeChunkIdx + 1} / ${total} 块 · 共 ${fullChunkSourceText.length.toLocaleString()} 字`;
+    chunkSummary.textContent = `${activeChunkIdx + 1}/${total} 块 · ${fullChunkSourceText.length.toLocaleString()} 字`;
   }
   if (btnChunkPrev) btnChunkPrev.disabled = activeChunkIdx <= 0;
   if (btnChunkNext) btnChunkNext.disabled = activeChunkIdx >= total - 1;
@@ -544,6 +650,9 @@ function syncChunkActiveVisuals() {
 
 function selectTranslateChunk(idx, dispatchTranslate = true) {
   if (idx < 0 || idx >= translateChunks.length) return;
+  if (activeChunkIdx >= 0 && activeChunkIdx !== idx && activeChunkIdx < translateChunks.length) {
+    syncEditorEditsToActiveChunk();
+  }
   activeChunkIdx = idx;
   const chunkText = translateChunks[idx];
   ocrEditor.value = chunkText;
@@ -606,7 +715,8 @@ function renderTranslateChunkCards() {
     copyBtn.addEventListener("mousedown", (ev) => ev.stopPropagation());
     copyBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      await ipcRenderer.invoke("clipboard-write-text", piece);
+      const latestPiece = translateChunks[idx] ?? piece;
+      await ipcRenderer.invoke("clipboard-write-text", latestPiece);
       copyBtn.classList.add("copied");
       const span = copyBtn.querySelector("span");
       if (span) span.textContent = "已复制";
@@ -636,13 +746,14 @@ function renderTranslateChunkCards() {
       card.classList.add("dragging");
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = "copy";
+        const latestPiece = translateChunks[idx] ?? piece;
         const activeEng =
           engineSelect && engineSelect.value && engineSelect.value !== "auto"
             ? engineSelect.value
             : config.search?.defaultTranslateEngine || "google_ai_tr";
-        const plainPayload = activeEng === "google_ai_tr" ? formatAiTranslateQuery(config, piece) : piece;
+        const plainPayload = activeEng === "google_ai_tr" ? formatAiTranslateQuery(config, latestPiece) : latestPiece;
         ev.dataTransfer.setData("text/plain", plainPayload);
-        ev.dataTransfer.setData("application/x-hcut-chunk", piece);
+        ev.dataTransfer.setData("application/x-hcut-chunk", latestPiece);
       }
     });
     card.addEventListener("dragend", () => {
@@ -653,14 +764,19 @@ function renderTranslateChunkCards() {
   });
 }
 
-function handleTranslateTextPipeline(rawText, { engineId = null, focusTextMode = false, dispatchFirst = true } = {}) {
+function handleTranslateTextPipeline(rawText, { engineId = null, focusTextMode = false, dispatchFirst = true, resetImageContext = false } = {}) {
   const targetEngine = engineId || config.search?.defaultTranslateEngine || "google_ai_tr";
   selectedEngineId = targetEngine;
   if (engineSelect) engineSelect.value = targetEngine;
   lastAutoSearchedText = "";
+  hideFloatingEditBar({ clearSelection: true });
 
+  if (resetImageContext) {
+    resetImageOcrContext();
+  }
   if (focusTextMode) {
-    leftPane.classList.toggle("translate-text-mode", !currentImageDataUrl);
+    // F2 pure text translate MUST unconditionally enter text-only layout (never leaked into by stale OCR images)
+    leftPane.classList.add("translate-text-mode");
   }
 
   const normalized = String(rawText || "").replace(/\r\n/g, "\n").trim();
@@ -681,33 +797,48 @@ function handleTranslateTextPipeline(rawText, { engineId = null, focusTextMode =
 
   fullChunkSourceText = normalized;
   translateChunks = chunks;
+  activeChunkIdx = -1;
   renderTranslateChunkCards();
   chunkPanel.classList.remove("hidden");
+  syncEditorToolbarContext();
   selectTranslateChunk(0, dispatchFirst);
+}
+
+function applyAutoChunkEnabled(enabled, { persist = false } = {}) {
+  autoChunkEnabled = Boolean(enabled);
+  if (chkAutoChunk) chkAutoChunk.checked = autoChunkEnabled;
+  if (persist) {
+    ipcRenderer.send("studio-save-auto-chunk", autoChunkEnabled);
+  }
+  if (!autoChunkEnabled) {
+    if (translateChunks.length > 1) {
+      syncEditorEditsToActiveChunk();
+      const mergedFull = fullChunkSourceText;
+      clearTranslateChunks(true);
+      if (mergedFull) {
+        manualSearchInput.value = mergedFull.replace(/\s*\n+\s*/g, " ");
+      }
+    }
+  } else if (translateChunks.length <= 1) {
+    const cur = ocrEditor.value.trim();
+    if (cur.length > TRANSLATE_CHUNK_LIMIT) {
+      const targetEng =
+        selectedEngineId && TRANSLATE_ENGINE_IDS.has(selectedEngineId)
+          ? selectedEngineId
+          : config.search?.defaultTranslateEngine || "google_ai_tr";
+      handleTranslateTextPipeline(cur, {
+        engineId: targetEng,
+        focusTextMode: false,
+        dispatchFirst: false
+      });
+    }
+  }
+  syncEditorToolbarContext();
 }
 
 if (chkAutoChunk) {
   chkAutoChunk.addEventListener("change", () => {
-    autoChunkEnabled = chkAutoChunk.checked;
-    ipcRenderer.send("studio-save-auto-chunk", autoChunkEnabled);
-    if (!autoChunkEnabled) {
-      if (translateChunks.length > 1) {
-        const mergedFull = fullChunkSourceText;
-        clearTranslateChunks(true);
-        if (mergedFull) {
-          manualSearchInput.value = mergedFull.replace(/\s*\n+\s*/g, " ");
-        }
-      }
-    } else {
-      const cur = ocrEditor.value.trim();
-      if (cur.length > TRANSLATE_CHUNK_LIMIT) {
-        handleTranslateTextPipeline(cur, {
-          engineId: selectedEngineId && selectedEngineId !== "auto" ? selectedEngineId : (config.search?.defaultTranslateEngine || "google_ai_tr"),
-          focusTextMode: false,
-          dispatchFirst: false
-        });
-      }
-    }
+    applyAutoChunkEnabled(chkAutoChunk.checked, { persist: true });
   });
 }
 
@@ -723,11 +854,19 @@ if (btnChunkNext) {
     }
   });
 }
+if (btnChunkCopyFull) {
+  btnChunkCopyFull.addEventListener("click", async () => {
+    syncEditorEditsToActiveChunk();
+    const fullDoc = fullChunkSourceText || ocrEditor.value;
+    await ipcRenderer.invoke("clipboard-write-text", fullDoc);
+    btnChunkCopyFull.textContent = "已复制";
+    setTimeout(() => (btnChunkCopyFull.textContent = "复制全文"), 1100);
+  });
+}
 if (btnChunkClose) {
   btnChunkClose.addEventListener("click", () => {
-    autoChunkEnabled = false;
-    if (chkAutoChunk) chkAutoChunk.checked = false;
-    ipcRenderer.send("studio-save-auto-chunk", false);
+    // Only merge the current document without permanently mutating global autoChunkTranslate preference!
+    syncEditorEditsToActiveChunk();
     const mergedFull = fullChunkSourceText;
     clearTranslateChunks(true);
     if (mergedFull) manualSearchInput.value = mergedFull.replace(/\s*\n+\s*/g, " ");
@@ -735,6 +874,8 @@ if (btnChunkClose) {
 }
 
 async function loadImageAndRecognize(imageDataUrl, opts = {}) {
+  const mySeq = ++activeTaskSeq;
+  currentTaskKind = "image-ocr";
   leftPane.classList.remove("translate-text-mode");
   clearTranslateChunks(false);
   currentImageDataUrl = imageDataUrl || "";
@@ -746,6 +887,8 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
   });
   imgEmpty.classList.add("hidden");
   imgStage.classList.remove("hidden");
+  if (imgFooter) imgFooter.classList.remove("hidden");
+  hideFloatingEditBar({ clearSelection: true });
   btnPinImg.disabled = false;
   btnReocr.disabled = false;
   btnImgYandex.disabled = false;
@@ -756,22 +899,33 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
     ocrImg.onerror = resolve;
     ocrImg.src = imageDataUrl;
   });
+  if (mySeq !== activeTaskSeq) return;
 
   try {
     const res = await runOcrOnDataUrl(imageDataUrl, {
       imageFilePath: currentImageFilePath || null,
       onProgress: ({ current, total }) => {
-        imgMeta.textContent = `长图分段识别中 (${current}/${total})...`;
+        if (mySeq === activeTaskSeq) {
+          imgMeta.textContent = `长图分段识别中 (${current}/${total})...`;
+        }
       }
     });
+    if (mySeq !== activeTaskSeq) return;
     currentLines = res.lines;
     currentParagraphs = res.paragraphs;
 
     renderStudioOcrOverlay();
     let txt = paragraphMode ? currentParagraphs.join("\n") : currentLines.map((l) => l.text).join("\n");
-    if (config.ocr?.autoRemoveNewlines) {
+    const autoCleaned = Boolean(config.ocr?.autoRemoveNewlines);
+    if (autoCleaned) {
       txt = smartCleanNewlines(txt);
     }
+    const pBtn = document.getElementById("btn-mode-para");
+    const lBtn = document.getElementById("btn-mode-line");
+    pBtn?.classList.toggle("active", !autoCleaned && paragraphMode);
+    pBtn?.setAttribute("aria-selected", !autoCleaned && paragraphMode ? "true" : "false");
+    lBtn?.classList.toggle("active", !autoCleaned && !paragraphMode);
+    lBtn?.setAttribute("aria-selected", !autoCleaned && !paragraphMode ? "true" : "false");
     ocrEditor.value = txt;
     updateCharCount();
 
@@ -794,7 +948,9 @@ async function loadImageAndRecognize(imageDataUrl, opts = {}) {
       triggerSearch(q, { engineId: opts.preferredEngineId || null, newTab: false });
     }
   } catch (err) {
-    imgMeta.textContent = `识别失败: ${err.message}`;
+    if (mySeq === activeTaskSeq) {
+      imgMeta.textContent = `识别失败: ${err.message}`;
+    }
   }
 }
 
@@ -899,18 +1055,41 @@ function syncTextareaSelectionToImageHighlight(selStart, selEnd) {
 /* =========================================================================
  * 3. Select-to-Search (#edit_b Liquid Glass Popover)
  * ========================================================================= */
+const CJK_OR_FULLWIDTH_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
+
+// Single-pass newline boundary cleaner: handles consecutive single-char lines ("甲\n乙\n丙" -> "甲乙丙", "a\nb\nc" -> "a b c")
 function smartCleanNewlines(str) {
-  return String(str || "")
-    .replace(/([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\r?\n\s*([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])/g, "$1$2")
-    .replace(/([^\n])\r?\n\s*([^\n])/g, "$1 $2")
-    .trim();
+  const normalized = String(str || "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) return "";
+  return normalized.replace(/[ \t]*\n+[ \t]*/g, (_match, offset, full) => {
+    const prevCh = offset > 0 ? full[offset - 1] : "";
+    const afterIdx = offset + _match.length;
+    const nextCh = afterIdx < full.length ? full[afterIdx] : "";
+    if (!prevCh || !nextCh) return "";
+    return CJK_OR_FULLWIDTH_RE.test(prevCh) && CJK_OR_FULLWIDTH_RE.test(nextCh) ? "" : " ";
+  });
+}
+
+function resolveEffectiveEngineForDispatch(engineId = null, forceType = null) {
+  const engines = config.search?.engines || [];
+  let chosen = engineId || (engineSelect && engineSelect.value !== "auto" ? engineSelect.value : null);
+  if (chosen && forceType) {
+    const engObj = engines.find((e) => e.id === chosen);
+    if (engObj && engObj.type && engObj.type !== forceType) {
+      chosen = null;
+    }
+  }
+  if (!chosen && forceType === "translate") {
+    chosen = config.search?.defaultTranslateEngine || "google_ai_tr";
+  }
+  return chosen;
 }
 
 function triggerSearch(query, { engineId = null, forceType = null, newTab = false } = {}) {
   const clean = String(query || "").trim();
   if (!clean) return;
   manualSearchInput.value = clean;
-  const chosenEngine = engineId || (engineSelect.value !== "auto" ? engineSelect.value : null);
+  const chosenEngine = resolveEffectiveEngineForDispatch(engineId, forceType);
   ipcRenderer.send("browser-open-search", {
     query: clean,
     engineId: chosenEngine,
@@ -919,36 +1098,270 @@ function triggerSearch(query, { engineId = null, forceType = null, newTab = fals
   });
 }
 
-function showFloatingEditBar(clientX, clientY, text) {
-  activeSelectionText = text.trim();
-  if (!activeSelectionText) {
-    editB.classList.add("hidden");
+function dispatchSearchOrTranslate(query, { engineId = null, forceType = null, newTab = false } = {}) {
+  const clean = String(query || "").trim();
+  if (!clean) return;
+  const chosenEngine = resolveEffectiveEngineForDispatch(engineId, forceType);
+  const isTranslateTarget = Boolean(forceType === "translate" || (chosenEngine && TRANSLATE_ENGINE_IDS.has(chosenEngine)));
+  if (isTranslateTarget && autoChunkEnabled && !newTab && clean.length > TRANSLATE_CHUNK_LIMIT) {
+    handleTranslateTextPipeline(clean, {
+      engineId: chosenEngine || config.search?.defaultTranslateEngine || "google_ai_tr",
+      focusTextMode: false,
+      dispatchFirst: true
+    });
     return;
   }
+  triggerSearch(clean, { engineId: chosenEngine, forceType, newTab });
+}
 
-  const paneRect = leftPane.getBoundingClientRect();
-  const left = Math.max(8, Math.min(paneRect.width - 310, clientX - paneRect.left - 80));
-  const top = Math.max(8, Math.min(paneRect.height - 44, clientY - paneRect.top + 12));
-  editB.style.left = `${left}px`;
-  editB.style.top = `${top}px`;
-  editB.classList.remove("hidden");
-
-  if (autoSelectSearch && activeSelectionText !== lastAutoSearchedText) {
-    lastAutoSearchedText = activeSelectionText;
-    triggerSearch(activeSelectionText, { newTab: false });
+function syncEditorToolbarContext() {
+  const txtLen = (ocrEditor?.value || "").length;
+  const inTextTranslateMode = leftPane?.classList.contains("translate-text-mode");
+  const isChunked = translateChunks.length > 1;
+  // Show "长文分块" switch ONLY when chunks exist, text meets the 4,200-char limit, or long (>2,000) text is in a translate context
+  const showChunkToggle = Boolean(
+    isChunked ||
+      txtLen >= TRANSLATE_CHUNK_LIMIT ||
+      (txtLen > 2000 && (inTextTranslateMode || TRANSLATE_ENGINE_IDS.has(engineSelect?.value)))
+  );
+  if (autoChunkToggleEl) {
+    autoChunkToggleEl.classList.toggle("hidden", !showChunkToggle);
+  }
+  if (ocrModeGroupEl) {
+    ocrModeGroupEl.classList.toggle("hidden", Boolean(inTextTranslateMode || currentLines.length === 0));
+  }
+  if (searchAllLabel) {
+    searchAllLabel.textContent = isChunked ? "搜本块" : "搜全文";
+  }
+  if (copyAllLabel && copyAllLabel.textContent !== "已复制") {
+    copyAllLabel.textContent = isChunked ? "复制本块" : "复制全文";
   }
 }
 
-leftPane.addEventListener("mouseup", (e) => {
-  if (e.target.closest("#edit_b") || e.target.closest(".card-header") || e.target.closest("#img-drag-chip") || e.target.closest("#chunk-panel")) return;
+function hideFloatingEditBar({ clearSelection = true } = {}) {
+  selectionEvalSeq++;
+  if (selectionTimerId) {
+    clearTimeout(selectionTimerId);
+    selectionTimerId = null;
+  }
+  editB.classList.add("hidden");
+  leftPane.classList.remove("has-selection-popover");
+  if (clearSelection) {
+    activeSelectionText = "";
+    lastAutoSearchedText = "";
+    if (CSS && CSS.highlights) CSS.highlights.delete("ocr-sync");
+  }
+}
 
-  setTimeout(() => {
+function rectsOverlap(a, b, tol = 0.5) {
+  return !(a.bottom <= b.top + tol || a.top >= b.bottom - tol || a.right <= b.left + tol || a.left >= b.right - tol);
+}
+
+// Accurate offscreen mirror measurement for <textarea> selection bounds (supports mouse up/down drag, scroll, double-click, keyboard Shift+Arrows & Ctrl+A)
+let textareaMirrorEl = null;
+function measureTextareaSelectionRect(textarea, selStart, selEnd) {
+  if (!textarea || selEnd <= selStart) return null;
+  const edRect = textarea.getBoundingClientRect();
+  if (edRect.width <= 0 || edRect.height <= 0) return null;
+
+  if (!textareaMirrorEl) {
+    textareaMirrorEl = document.createElement("div");
+    textareaMirrorEl.setAttribute("aria-hidden", "true");
+    textareaMirrorEl.style.cssText =
+      "position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;box-sizing:border-box;overflow:hidden;";
+    document.body.appendChild(textareaMirrorEl);
+  }
+
+  const cs = getComputedStyle(textarea);
+  const mirror = textareaMirrorEl;
+  mirror.style.width = `${textarea.clientWidth}px`;
+  mirror.style.fontFamily = cs.fontFamily;
+  mirror.style.fontSize = cs.fontSize;
+  mirror.style.fontWeight = cs.fontWeight;
+  mirror.style.lineHeight = cs.lineHeight;
+  mirror.style.letterSpacing = cs.letterSpacing;
+  mirror.style.paddingTop = cs.paddingTop;
+  mirror.style.paddingRight = cs.paddingRight;
+  mirror.style.paddingBottom = cs.paddingBottom;
+  mirror.style.paddingLeft = cs.paddingLeft;
+  mirror.style.whiteSpace = cs.whiteSpace;
+  mirror.style.overflowWrap = cs.overflowWrap;
+  mirror.style.wordBreak = cs.wordBreak;
+  mirror.style.tabSize = cs.tabSize;
+
+  const val = textarea.value;
+  const beforeText = val.slice(0, selStart);
+  const selectedText = val.slice(selStart, selEnd);
+  const afterText = val.slice(selEnd) || "\u200b";
+
+  mirror.textContent = "";
+  const spanSel = document.createElement("span");
+  spanSel.textContent = selectedText;
+  mirror.append(document.createTextNode(beforeText), spanSel, document.createTextNode(afterText));
+
+  const mRect = mirror.getBoundingClientRect();
+  const sRects = Array.from(spanSel.getClientRects()).filter((r) => r.width > 0.5 && r.height > 0.5);
+  if (sRects.length === 0) return null;
+
+  const rawLeft = Math.min(...sRects.map((r) => r.left)) - mRect.left - textarea.scrollLeft + edRect.left;
+  const rawRight = Math.max(...sRects.map((r) => r.right)) - mRect.left - textarea.scrollLeft + edRect.left;
+  const rawTop = Math.min(...sRects.map((r) => r.top)) - mRect.top - textarea.scrollTop + edRect.top;
+  const rawBottom = Math.max(...sRects.map((r) => r.bottom)) - mRect.top - textarea.scrollTop + edRect.top;
+
+  // Intersect with visible textarea viewport
+  const visTop = Math.max(edRect.top, rawTop);
+  const visBottom = Math.min(edRect.bottom, rawBottom);
+  const visLeft = Math.max(edRect.left, rawLeft);
+  const visRight = Math.min(edRect.right, rawRight);
+  if (visBottom <= visTop) return null;
+
+  return { left: visLeft, top: visTop, right: visRight, bottom: visBottom };
+}
+
+function showFloatingEditBar(clientX, clientY, text, { anchorRect = null, source = "image" } = {}) {
+  activeSelectionText = String(text || "").trim();
+  if (!activeSelectionText) {
+    hideFloatingEditBar({ clearSelection: true });
+    return;
+  }
+
+  // Only show "去换行搜" in popover when the selected text actually spans multiple lines
+  if (ebNobrBtn) {
+    ebNobrBtn.classList.toggle("hidden", !/[\r\n]/.test(activeSelectionText));
+  }
+
+  // Measure REAL unscaled layout dimensions from origin (disable animation during measurement so scale(0.96) never underestimates width!)
+  editB.style.animation = "none";
+  editB.style.visibility = "hidden";
+  editB.style.left = "0px";
+  editB.style.top = "0px";
+  editB.classList.remove("hidden");
+  const paneRect = leftPane.getBoundingClientRect();
+  const PAD = 8;
+  const GAP = 10;
+  const barW = Math.min(Math.max(120, paneRect.width - PAD * 2), Math.ceil(editB.offsetWidth) || 240);
+  const barH = Math.ceil(editB.offsetHeight) || 36;
+
+  // Horizontal placement: center on selection rect (or cursor), strictly clamped inside leftPane!
+  const desiredCenterX = anchorRect
+    ? (anchorRect.left + anchorRect.right) * 0.5 - paneRect.left
+    : clientX - paneRect.left;
+  const maxLeft = Math.max(PAD, paneRect.width - barW - PAD);
+  const left = Math.round(Math.max(PAD, Math.min(maxLeft, desiredCenterX - barW * 0.5)));
+
+  // Vertical placement: strictly OUTSIDE visible selected text box; if selection fills viewport, dock onto dedicated non-content chrome!
+  let top = PAD;
+  if (source === "image" && anchorRect && imgViewport) {
+    const vpRect = imgViewport.getBoundingClientRect();
+    const visTop = Math.max(vpRect.top, anchorRect.top);
+    const visBottom = Math.min(vpRect.bottom, anchorRect.bottom);
+    const minTop = Math.max(PAD, vpRect.top - paneRect.top + 4);
+    const maxTop = Math.max(minTop, vpRect.bottom - paneRect.top - barH - 4);
+    const belowTop = visBottom - paneRect.top + GAP;
+    const aboveTop = visTop - paneRect.top - barH - GAP;
+
+    if (belowTop <= maxTop) {
+      top = belowTop;
+    } else if (aboveTop >= minTop) {
+      top = aboveTop;
+    } else if (imgFooter && !imgFooter.classList.contains("hidden")) {
+      // Selection covers full image viewport -> dock cleanly over the non-content #img-footer strip (0px over image text & 0px over editor header!)
+      const ftRect = imgFooter.getBoundingClientRect();
+      top = Math.max(PAD, Math.min(paneRect.height - barH - PAD, ftRect.bottom - paneRect.top - barH + 2));
+    } else {
+      const panelBottom = (imagePanel ? imagePanel.getBoundingClientRect().bottom : vpRect.bottom) - paneRect.top;
+      top = Math.max(PAD, Math.min(paneRect.height - barH - PAD, panelBottom - Math.round(barH * 0.5)));
+    }
+  } else if (source === "editor" && ocrEditor) {
+    const edRect = ocrEditor.getBoundingClientRect();
+    const minTop = Math.max(PAD, edRect.top - paneRect.top + 4);
+    const maxTop = Math.max(minTop, edRect.bottom - paneRect.top - barH - 6);
+    const visTop = anchorRect ? Math.max(edRect.top, anchorRect.top) : clientY - 10;
+    const visBottom = anchorRect ? Math.min(edRect.bottom, anchorRect.bottom) : clientY + 12;
+    const belowTop = visBottom - paneRect.top + 8;
+    const aboveTop = visTop - paneRect.top - barH - 8;
+    if (belowTop <= maxTop) {
+      top = belowTop;
+    } else if (aboveTop >= minTop) {
+      top = aboveTop;
+    } else {
+      // Selection fills visible editor viewport: dock at bottom edge of left pane (never invade editor header buttons)
+      top = maxTop;
+    }
+  } else {
+    top = Math.max(PAD, Math.min(paneRect.height - barH - PAD, clientY - paneRect.top + 14));
+  }
+
+  editB.style.left = `${left}px`;
+  editB.style.top = `${Math.round(top)}px`;
+  editB.style.visibility = "";
+  void editB.offsetWidth;
+  editB.style.animation = "";
+  leftPane.classList.add("has-selection-popover");
+
+  if (autoSelectSearch && activeSelectionText !== lastAutoSearchedText) {
+    lastAutoSearchedText = activeSelectionText;
+    dispatchSearchOrTranslate(activeSelectionText, { newTab: false });
+  }
+}
+
+function getDomSelectionUnionRect() {
+  const selObj = window.getSelection();
+  if (!selObj || selObj.rangeCount === 0) return null;
+  const range = selObj.getRangeAt(0);
+  const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0.5 && r.height > 0.5);
+  if (rects.length > 0) {
+    return {
+      left: Math.min(...rects.map((r) => r.left)),
+      top: Math.min(...rects.map((r) => r.top)),
+      right: Math.max(...rects.map((r) => r.right)),
+      bottom: Math.max(...rects.map((r) => r.bottom))
+    };
+  }
+  const br = range.getBoundingClientRect();
+  return br && (br.width > 0 || br.height > 0) ? br : null;
+}
+
+function evaluateEditorSelection(fallbackX = 0, fallbackY = 0) {
+  const s = ocrEditor.selectionStart;
+  const end = ocrEditor.selectionEnd;
+  const sub = ocrEditor.value.slice(s, end).trim();
+  syncTextareaSelectionToImageHighlight(s, end);
+  if (!sub) {
+    hideFloatingEditBar({ clearSelection: true });
+    return;
+  }
+  const anchorRect = measureTextareaSelectionRect(ocrEditor, s, end);
+  const edRect = ocrEditor.getBoundingClientRect();
+  const cx = anchorRect ? (anchorRect.left + anchorRect.right) * 0.5 : (fallbackX || edRect.left + edRect.width * 0.5);
+  const cy = anchorRect ? anchorRect.bottom : (fallbackY || edRect.top + 30);
+  showFloatingEditBar(cx, cy, sub, { anchorRect, source: "editor" });
+}
+
+document.addEventListener("mousedown", (e) => {
+  if (editB.classList.contains("hidden")) return;
+  if (e.target.closest("#edit_b") || e.target.closest("#studio-ocr-layer") || e.target === ocrEditor) return;
+  hideFloatingEditBar({ clearSelection: true });
+});
+
+leftPane.addEventListener("mouseup", (e) => {
+  if (
+    e.target.closest("#edit_b") ||
+    e.target.closest(".card-header") ||
+    e.target.closest("#img-footer") ||
+    e.target.closest("#chunk-panel")
+  ) {
+    return;
+  }
+
+  const evalSeq = ++selectionEvalSeq;
+  if (selectionTimerId) clearTimeout(selectionTimerId);
+  selectionTimerId = setTimeout(() => {
+    selectionTimerId = null;
+    if (evalSeq !== selectionEvalSeq) return;
+
     if (document.activeElement === ocrEditor) {
-      const s = ocrEditor.selectionStart;
-      const end = ocrEditor.selectionEnd;
-      const sub = ocrEditor.value.slice(s, end).trim();
-      syncTextareaSelectionToImageHighlight(s, end);
-      showFloatingEditBar(e.clientX, e.clientY, sub);
+      evaluateEditorSelection(e.clientX, e.clientY);
       return;
     }
 
@@ -956,33 +1369,65 @@ leftPane.addEventListener("mouseup", (e) => {
     if (domSel) {
       const idx = ocrEditor.value.indexOf(domSel);
       if (idx >= 0) syncTextareaSelectionToImageHighlight(idx, idx + domSel.length);
-      showFloatingEditBar(e.clientX, e.clientY, domSel);
+      const anchorRect = getDomSelectionUnionRect();
+      showFloatingEditBar(e.clientX, e.clientY, domSel, { anchorRect, source: "image" });
     } else {
-      editB.classList.add("hidden");
-      if (CSS && CSS.highlights) CSS.highlights.delete("ocr-sync");
+      hideFloatingEditBar({ clearSelection: true });
     }
   }, 20);
 });
 
+ocrEditor.addEventListener("keyup", (e) => {
+  if (e.key === "Escape") return;
+  const isSelKey = e.shiftKey || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a");
+  if (!isSelKey) return;
+  const evalSeq = ++selectionEvalSeq;
+  if (selectionTimerId) clearTimeout(selectionTimerId);
+  selectionTimerId = setTimeout(() => {
+    selectionTimerId = null;
+    if (evalSeq !== selectionEvalSeq || document.activeElement !== ocrEditor) return;
+    evaluateEditorSelection();
+  }, 25);
+});
+
+imgViewport?.addEventListener("scroll", () => hideFloatingEditBar({ clearSelection: false }), { passive: true });
+ocrEditor?.addEventListener("scroll", () => hideFloatingEditBar({ clearSelection: false }), { passive: true });
+window.addEventListener("resize", () => hideFloatingEditBar({ clearSelection: false }));
+window.addEventListener("blur", () => {
+  imgStage.classList.remove("alt-drag-mode");
+  hideFloatingEditBar({ clearSelection: true });
+});
+let lastLeftPaneWidth = 0;
+new ResizeObserver(() => {
+  const w = Math.round(leftPane.getBoundingClientRect().width);
+  if (lastLeftPaneWidth && Math.abs(w - lastLeftPaneWidth) > 2) {
+    hideFloatingEditBar({ clearSelection: false });
+  }
+  lastLeftPaneWidth = w;
+}).observe(leftPane);
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") hideFloatingEditBar({ clearSelection: true });
+});
+
 document.getElementById("eb-search").addEventListener("click", () => {
-  if (activeSelectionText) triggerSearch(activeSelectionText, { forceType: "search", newTab: false });
+  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { forceType: "search", newTab: false });
 });
 document.getElementById("eb-translate").addEventListener("click", () => {
-  if (activeSelectionText) triggerSearch(activeSelectionText, { forceType: "translate", newTab: false });
+  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { forceType: "translate", newTab: false });
 });
 document.getElementById("eb-newtab").addEventListener("click", () => {
-  if (activeSelectionText) triggerSearch(activeSelectionText, { newTab: true });
+  if (activeSelectionText) dispatchSearchOrTranslate(activeSelectionText, { newTab: true });
 });
 document.getElementById("eb-nobr").addEventListener("click", () => {
   if (!activeSelectionText) return;
   const cleaned = smartCleanNewlines(activeSelectionText);
   activeSelectionText = cleaned;
-  triggerSearch(cleaned, { newTab: false });
+  dispatchSearchOrTranslate(cleaned, { newTab: false });
 });
 document.getElementById("eb-copy").addEventListener("click", async () => {
   if (activeSelectionText) {
     await ipcRenderer.invoke("clipboard-write-text", activeSelectionText);
-    editB.classList.add("hidden");
+    hideFloatingEditBar({ clearSelection: true });
   }
 });
 
@@ -991,8 +1436,14 @@ document.getElementById("eb-copy").addEventListener("click", async () => {
  * ========================================================================= */
 function updateCharCount() {
   charCount.textContent = `${ocrEditor.value.replace(/\s+/g, "").length} 字`;
+  syncEditorToolbarContext();
 }
-ocrEditor.addEventListener("input", updateCharCount);
+ocrEditor.addEventListener("input", () => {
+  clearOcrModeHighlight();
+  hideFloatingEditBar({ clearSelection: true });
+  syncEditorEditsToActiveChunk();
+  updateCharCount();
+});
 
 document.getElementById("btn-new-snip").addEventListener("click", () => ipcRenderer.send("studio-trigger-snip", "instant-ocr"));
 document.getElementById("btn-open-prefs").addEventListener("click", () => ipcRenderer.send("studio-open-prefs"));
@@ -1057,7 +1508,6 @@ window.addEventListener("keydown", (e) => {
 window.addEventListener("keyup", (e) => {
   if (e.key === "Alt") imgStage.classList.remove("alt-drag-mode");
 });
-window.addEventListener("blur", () => imgStage.classList.remove("alt-drag-mode"));
 
 // Drop onto Right Pane when no tab is open yet (#browser-placeholder):
 // - Image files -> visual search & upload
@@ -1121,18 +1571,22 @@ chkAutoSearch.addEventListener("change", () => {
 engineSelect.addEventListener("change", () => {
   selectedEngineId = engineSelect.value;
   lastAutoSearchedText = "";
-  const q = activeSelectionText || manualSearchInput.value.trim();
-  if (q) triggerSearch(q, { newTab: false });
+  syncEditorToolbarContext();
+  const q =
+    !editB.classList.contains("hidden") && activeSelectionText
+      ? activeSelectionText
+      : manualSearchInput.value.trim();
+  if (q) dispatchSearchOrTranslate(q, { newTab: false });
+});
+
+manualSearchInput.addEventListener("input", () => {
+  activeSelectionText = "";
 });
 
 function executeManualSearch(newTab = false) {
   const val = manualSearchInput.value.trim();
   if (!val) return;
-  if (autoChunkEnabled && TRANSLATE_ENGINE_IDS.has(engineSelect.value) && val.length > TRANSLATE_CHUNK_LIMIT) {
-    handleTranslateTextPipeline(val, { engineId: engineSelect.value, focusTextMode: false });
-    return;
-  }
-  triggerSearch(val, { newTab });
+  dispatchSearchOrTranslate(val, { newTab });
 }
 document.getElementById("btn-manual-go").addEventListener("click", () => executeManualSearch(false));
 manualSearchInput.addEventListener("keydown", (e) => {
@@ -1141,11 +1595,12 @@ manualSearchInput.addEventListener("keydown", (e) => {
 
 document.getElementById("btn-mode-para").addEventListener("click", (e) => {
   paragraphMode = true;
-  e.target.classList.add("active");
-  e.target.setAttribute("aria-selected", "true");
+  e.currentTarget.classList.add("active");
+  e.currentTarget.setAttribute("aria-selected", "true");
   const other = document.getElementById("btn-mode-line");
   other.classList.remove("active");
   other.setAttribute("aria-selected", "false");
+  if (translateChunks.length > 1) clearTranslateChunks(false);
   if (currentParagraphs.length > 0) {
     ocrEditor.value = currentParagraphs.join("\n");
     updateCharCount();
@@ -1153,11 +1608,12 @@ document.getElementById("btn-mode-para").addEventListener("click", (e) => {
 });
 document.getElementById("btn-mode-line").addEventListener("click", (e) => {
   paragraphMode = false;
-  e.target.classList.add("active");
-  e.target.setAttribute("aria-selected", "true");
+  e.currentTarget.classList.add("active");
+  e.currentTarget.setAttribute("aria-selected", "true");
   const other = document.getElementById("btn-mode-para");
   other.classList.remove("active");
   other.setAttribute("aria-selected", "false");
+  if (translateChunks.length > 1) clearTranslateChunks(false);
   if (currentLines.length > 0) {
     ocrEditor.value = currentLines.map((l) => l.text).join("\n");
     updateCharCount();
@@ -1165,6 +1621,9 @@ document.getElementById("btn-mode-line").addEventListener("click", (e) => {
 });
 document.getElementById("btn-clean-breaks").addEventListener("click", () => {
   ocrEditor.value = smartCleanNewlines(ocrEditor.value);
+  clearOcrModeHighlight();
+  hideFloatingEditBar({ clearSelection: true });
+  syncEditorEditsToActiveChunk();
   updateCharCount();
 });
 document.getElementById("btn-search-all").addEventListener("click", () => {
@@ -1172,11 +1631,7 @@ document.getElementById("btn-search-all").addEventListener("click", () => {
   if (!full) return;
   const eng = engineSelect.value;
   if (TRANSLATE_ENGINE_IDS.has(eng)) {
-    if (autoChunkEnabled && full.length > TRANSLATE_CHUNK_LIMIT) {
-      handleTranslateTextPipeline(full, { engineId: eng, focusTextMode: false });
-      return;
-    }
-    triggerSearch(full, { engineId: eng, newTab: false });
+    dispatchSearchOrTranslate(full, { engineId: eng, newTab: false });
     return;
   }
   const q = smartCleanNewlines(full).slice(0, 180);
@@ -1184,9 +1639,12 @@ document.getElementById("btn-search-all").addEventListener("click", () => {
 });
 document.getElementById("btn-copy-all").addEventListener("click", async () => {
   await ipcRenderer.invoke("clipboard-write-text", ocrEditor.value);
-  const lbl = document.getElementById("copy-all-label");
-  lbl.textContent = "已复制";
-  setTimeout(() => (lbl.textContent = "复制全文"), 1200);
+  if (copyAllLabel) {
+    copyAllLabel.textContent = "已复制";
+    setTimeout(() => {
+      copyAllLabel.textContent = translateChunks.length > 1 ? "复制本块" : "复制全文";
+    }, 1200);
+  }
 });
 
 window.addEventListener("paste", (e) => {
@@ -1210,6 +1668,7 @@ window.addEventListener("paste", (e) => {
 let resizingSplit = false;
 splitResizer.addEventListener("mousedown", () => {
   resizingSplit = true;
+  hideFloatingEditBar();
   splitResizer.classList.add("dragging");
 });
 window.addEventListener("mousemove", (e) => {
@@ -1310,4 +1769,5 @@ document.querySelectorAll("[data-nav]").forEach((btn) => {
   btn.addEventListener("click", () => ipcRenderer.send("browser-nav", btn.dataset.nav));
 });
 
+syncEditorToolbarContext();
 ensureOcrInitialized();

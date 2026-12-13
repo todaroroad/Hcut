@@ -152,6 +152,37 @@ let scrollUiState = null;
 let scrollPanelHovering = false;
 let lastSentScrollPanelRectKey = "";
 let lastScrollPanelPhysRect = null;
+let snipQuality = "high";
+const SNIP_QUALITY_LABELS = {
+  low: "低 · 300 DPI 轻巧 JPG",
+  medium: "中 · 300 DPI 高清 JPG",
+  high: "高 · 原画质无损 PNG"
+};
+
+function normalizeSnipQuality(val) {
+  const s = String(val || "").toLowerCase();
+  return s === "low" || s === "medium" || s === "high" ? s : "high";
+}
+
+function updateScrollSaveButtonLabel() {
+  const lblEl = document.getElementById("btn-scroll-save-lbl");
+  if (!lblEl) return;
+  const keptH = trimState.fullPhysH > 0 ? Math.max(0, trimState.cropBottomPhys - trimState.cropTopPhys) : 0;
+  const useJpg = (snipQuality === "low" || snipQuality === "medium") && !(keptH > 16000);
+  lblEl.textContent = useJpg ? "保存 JPG (Ctrl+S)" : "保存 PNG (Ctrl+S)";
+}
+
+function syncSnipQualityUi(val) {
+  snipQuality = normalizeSnipQuality(val);
+  document.querySelectorAll(".sp-q-btn[data-quality]").forEach((btn) => {
+    const active = btn.dataset.quality === snipQuality;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+    btn.tabIndex = active ? 0 : -1;
+  });
+  updateScrollSaveButtonLabel();
+}
+
 let trimFrameRaf = 0;
 const trimState = {
   fullPhysW: 0,
@@ -976,6 +1007,12 @@ ipcRenderer.on("snipper-pop-session", (_e, payload) => {
   }
 });
 
+ipcRenderer.on("config-updated", (_e, nextCfg) => {
+  if (!nextCfg) return;
+  config = nextCfg;
+  syncSnipQualityUi(config.snip?.quality || "high");
+});
+
 ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   if (idleMemoryTimer) { clearTimeout(idleMemoryTimer); idleMemoryTimer = null; }
   document.body.classList.remove("snip-scrolling");
@@ -1087,6 +1124,7 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   pendingTextPos = null;
   customColorPopover.classList.add("hidden");
   if (snipToast) snipToast.classList.add("hidden");
+  syncSnipQualityUi(config?.snip?.quality || "high");
   updateToolButtons();
 
   viewCssW = exactCssW;
@@ -3216,6 +3254,40 @@ document.querySelectorAll("#img-search-dropdown .sp-dd-item").forEach((item) => 
   item.addEventListener("click", () => finishWithAction("image-search", item.dataset.vengine));
 });
 
+document.querySelectorAll(".sp-q-btn[data-quality]").forEach((btn) => {
+  btn.addEventListener("click", async (e) => {
+    const nextQ = normalizeSnipQuality(btn.dataset.quality);
+    syncSnipQualityUi(nextQ);
+    if (config && config.snip) config.snip.quality = nextQ;
+    if (e.detail > 0) btn.blur(); // Pointer click releases focus so Enter still finishes capture normally
+    try {
+      await ipcRenderer.invoke("snipper-set-quality", nextQ);
+    } catch {}
+    const keptH =
+      phase === "scroll-done" && trimState.fullPhysH > 0
+        ? Math.max(0, trimState.cropBottomPhys - trimState.cropTopPhys)
+        : 0;
+    if ((nextQ === "low" || nextQ === "medium") && keptH > 16000) {
+      showSnipToast(`保存画质：${nextQ === "low" ? "低" : "中"}（超 16,000px 将自动无损 300 DPI PNG 保存）`, 1500);
+    } else {
+      showSnipToast(`保存画质：${SNIP_QUALITY_LABELS[nextQ] || nextQ}`, 1100);
+    }
+  });
+  btn.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const grp = btn.closest('[role="radiogroup"]');
+    if (!grp) return;
+    const radios = Array.from(grp.querySelectorAll('[role="radio"]'));
+    const cur = radios.indexOf(btn);
+    if (cur < 0 || radios.length < 2) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const nextIdx = e.key === "ArrowRight" ? (cur + 1) % radios.length : (cur - 1 + radios.length) % radios.length;
+    radios[nextIdx].focus();
+    radios[nextIdx].click();
+  });
+});
+
 document.getElementById("btn-cancel").addEventListener("click", () => ipcRenderer.send("snipper-cancel"));
 document.getElementById("btn-pin").addEventListener("click", () => finishWithAction("pin"));
 document.getElementById("btn-save").addEventListener("click", () => finishWithAction("save"));
@@ -3271,6 +3343,7 @@ function finishWithAction(action, visualEngine = null) {
   ipcRenderer.invoke("snipper-finish", {
     action,
     visualEngine,
+    quality: snipQuality,
     imageDataUrl: dataUrl,
     rect,
     physRect,
@@ -3473,6 +3546,7 @@ function updateTrimModalVisuals({ syncRailViewport = false, force = false } = {}
     trimState.lastTallHidden = nextTallHidden;
     scrollTallHint.classList.toggle("hidden", nextTallHidden);
   }
+  updateScrollSaveButtonLabel();
 
   if (syncRailViewport) {
     updateRailViewportIndicator(null, { force });
@@ -4111,7 +4185,7 @@ async function deliverLongScreenshot(action) {
   endTrimDrag({ commitPending: true });
   scrollBusy = true;
   try {
-    const payload = { action };
+    const payload = { action, quality: snipQuality };
     if (trimState.fullPhysH > 0) {
       payload.cropTop = trimState.cropTopPhys;
       payload.cropBottom = trimState.cropBottomPhys;
@@ -4187,10 +4261,11 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (phase === "scroll-done") {
+    const activeIsInteractiveBtn = Boolean(document.activeElement && document.activeElement.closest(".stm-footer button"));
     if (e.key === "Escape") {
       e.preventDefault();
       cancelLongScreenshot();
-    } else if (e.key === "Enter" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c")) {
+    } else if ((e.key === "Enter" && !activeIsInteractiveBtn) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c")) {
       e.preventDefault();
       deliverLongScreenshot("copy");
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
@@ -4290,6 +4365,9 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "Enter") {
+    if (document.activeElement && document.activeElement.closest('#paintbar button, [role="radiogroup"]')) {
+      return; // Let focused toolbar/radio button handle Enter natively instead of hijacking to copy
+    }
     e.preventDefault();
     finishWithAction(sessionMode === "instant-ocr" ? "ocr" : "copy");
     return;

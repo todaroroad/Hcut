@@ -166,6 +166,15 @@
 
     <span class="sp-sep"></span>
 
+    <!-- Screenshot Quality Segmented Control: 低(300 DPI) / 中(高清) / 高(原画质) -->
+    <div id="snip-quality-group" class="sp-quality-seg" role="radiogroup" aria-label="截图保存质量">
+      <button type="button" class="sp-q-btn" role="radio" aria-checked="false" data-quality="low" title="保存画质：低 · 300 DPI 轻巧 JPG (84%)（复制与 OCR 仍为原图）">低</button>
+      <button type="button" class="sp-q-btn" role="radio" aria-checked="false" data-quality="medium" title="保存画质：中 · 300 DPI 高清 JPG (94%)（复制与 OCR 仍为原图）">中</button>
+      <button type="button" class="sp-q-btn active" role="radio" aria-checked="true" data-quality="high" title="保存画质：高 · 100% 原画质无损 PNG (300 DPI)">高</button>
+    </div>
+
+    <span class="sp-sep"></span>
+
     <!-- Snipaste Exact Finish Sequence: Cancel | Pin | Save | Copy -->
     <button class="sp-btn sp-cancel-btn" id="btn-cancel" title="退出截屏 (Esc)">
       <svg viewBox="0 0 16 16" width="14" height="14">
@@ -420,8 +429,16 @@
     </div>
 
     <div class="stm-footer">
+      <div class="stm-quality-wrap">
+        <span class="stm-quality-label">画质</span>
+        <div id="trim-quality-group" class="sp-quality-seg stm-quality-seg" role="radiogroup" aria-label="长截图保存画质">
+          <button type="button" class="sp-q-btn" role="radio" aria-checked="false" data-quality="low" title="保存画质：低 · 300 DPI 轻巧 JPG (84%)（超高长图自动无损 PNG）">低 · 300DPI</button>
+          <button type="button" class="sp-q-btn" role="radio" aria-checked="false" data-quality="medium" title="保存画质：中 · 300 DPI 高清 JPG (94%)（超高长图自动无损 PNG）">中 · 高清</button>
+          <button type="button" class="sp-q-btn active" role="radio" aria-checked="true" data-quality="high" title="保存画质：高 · 100% 原画质无损 PNG (300 DPI)">高 · 原画质</button>
+        </div>
+      </div>
       <div id="scroll-tall-hint" class="stm-tall-hint hidden">
-        当前保留高度已超 12,000px，建议优先「保存 PNG」避免聊天软件剪贴板压缩
+        当前保留高度已超 12,000px，建议优先保存避免剪贴板压缩
       </div>
       <div class="stm-actions">
         <button type="button" class="scp-btn scp-cancel stm-act-btn" id="btn-scroll-discard" title="放弃并关闭 (Esc)">
@@ -443,12 +460,12 @@
           </svg>
           <span>识字 (O)</span>
         </button>
-        <button type="button" class="scp-btn scp-secondary stm-act-btn" id="btn-scroll-save" title="保存裁切后的无损 PNG 长图 (Ctrl+S)">
+        <button type="button" class="scp-btn scp-secondary stm-act-btn" id="btn-scroll-save" title="保存裁切后的长图 (Ctrl+S)">
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M2.5 2.5h8.8l2.2 2.2v8.8a1 1 0 01-1 1h-10a1 1 0 01-1-1v-10a1 1 0 011-1z"/>
             <path d="M5 2.5v3.8h5.5V2.5M4.8 14.5V9.5h6.4v5"/>
           </svg>
-          <span>保存 PNG (Ctrl+S)</span>
+          <span id="btn-scroll-save-lbl">保存 PNG (Ctrl+S)</span>
         </button>
         <button type="button" class="scp-btn scp-primary stm-act-btn stm-act-primary" id="btn-scroll-copy" title="复制裁切后的长图到剪贴板 (Enter / Ctrl+C)">
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
