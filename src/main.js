@@ -1152,7 +1152,16 @@ function applyNestedSnipperPagesToDisplays(displays, pagesMap, layerDepth) {
 async function startSnipSession(mode = "normal") {
   if (snipperStarting) return { ok: false, busy: true };
   if (scrollCaptureSession) {
-    await abortScrollCaptureInternal();
+    const activeWin = scrollCaptureSession.snipperWin;
+    if (activeWin && !activeWin.isDestroyed()) {
+      try {
+        activeWin.webContents.send("snipper-toast", {
+          msg: "当前正在进行长截图，请先完成或按 Esc 取消",
+          durationMs: 1600
+        });
+      } catch {}
+    }
+    return { ok: false, scrollSessionActive: true };
   }
   setStudioTabsBackgroundThrottling(true);
   if (delayedSnipTimer) {
@@ -3454,14 +3463,15 @@ function startTestControlServer(port) {
         if (req.url === "/scroll-state") {
           let actionResult = null;
           if (parsed.cmd === "start") {
+            let snipRes = null;
             if (!snipperActive) {
-              await startSnipSession("normal");
+              snipRes = await startSnipSession("normal");
               await new Promise((r) => setTimeout(r, 80));
             }
             const firstEntry = Array.from(residentSnippers.values()).find((e) => e.win && !e.win.isDestroyed());
             if (firstEntry) {
               const rectArg = parsed.rect ? JSON.stringify(parsed.rect) : "null";
-              await firstEntry.win.webContents.executeJavaScript(`(async () => {
+              const jsRes = await firstEntry.win.webContents.executeJavaScript(`(async () => {
                 const r = ${rectArg};
                 if (r) {
                   sel = snapRectToPhys(clampRectToScreen(r));
@@ -3473,8 +3483,11 @@ function startTestControlServer(port) {
                   renderUi(true);
                 }
                 await startLongScreenshotMode();
-                return true;
+                return { phase, scrollBusy, sel, toast: document.getElementById("snip-toast")?.textContent || "" };
               })()`);
+              actionResult = { snipRes, jsRes };
+            } else {
+              actionResult = { snipRes, error: "no-resident-snipper" };
             }
           } else if (parsed.cmd === "finalize") {
             actionResult = await finalizeActiveScrollCapture();
@@ -3523,6 +3536,265 @@ function startTestControlServer(port) {
                 await new Promise((r) => setTimeout(r, 120));
                 const img = await targetWin.webContents.capturePage();
                 fs.writeFileSync(parsed.screenshotPath, img.toPNG());
+              }
+            }
+          } else if (parsed.cmd === "test-trim-drag") {
+            const targetWin =
+              scrollCaptureSession?.snipperWin ||
+              Array.from(residentSnippers.values()).find((e) => e.win && !e.win.isDestroyed())?.win;
+            if (targetWin && !targetWin.isDestroyed()) {
+              const wc = targetWin.webContents;
+              const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+              const sendMouse = (type, x, y, extra = {}) => {
+                wc.sendInputEvent({
+                  type,
+                  x: Math.round(x),
+                  y: Math.round(y),
+                  button: "left",
+                  clickCount: type === "mouseDown" || type === "mouseUp" ? 1 : 0,
+                  ...extra
+                });
+              };
+
+              // 0. Check geometry + click "看顶部" to reproduce Astra P1 #1 scenario (pill center inside top 48px edge!)
+              const prep = await wc.executeJavaScript(`(async () => {
+                const modal = document.getElementById("scroll-trim-modal");
+                const topH = document.getElementById("trim-handle-top");
+                const botH = document.getElementById("trim-handle-bot");
+                const topPill = topH?.querySelector(".stm-trim-pill");
+                const topLine = topH?.querySelector(".stm-trim-line");
+                const botPill = botH?.querySelector(".stm-trim-pill");
+                const botLine = botH?.querySelector(".stm-trim-line");
+                if (!modal || modal.classList.contains("hidden") || !topH || !botH) return { ok: false };
+                // Move top cut line slightly down first so upward auto-scroll would actually drift if P1 #1 existed!
+                const initTop = Math.min(Math.round(trimState.fullPhysH * 0.25), 240);
+                window.__hcutSetScrollTrimRange(initTop, trimState.fullPhysH);
+                document.getElementById("btn-trim-jump-top")?.click();
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const pt = topPill.getBoundingClientRect();
+                const lt = topLine.getBoundingClientRect();
+                const pb = botPill.getBoundingClientRect();
+                const lb = botLine.getBoundingClientRect();
+                return {
+                  ok: true,
+                  initTop,
+                  fullPhysW: trimState.fullPhysW,
+                  fullPhysH: trimState.fullPhysH,
+                  topPillClearOfLine: pt.bottom <= lt.top + 0.5,
+                  botPillClearOfLine: pb.top >= lb.bottom - 0.5,
+                  pillGapTopPx: Math.round((lt.top - pt.bottom) * 10) / 10,
+                  pillGapBotPx: Math.round((pb.top - lb.bottom) * 10) / 10,
+                  topClickX: pt.left + pt.width * 0.5,
+                  topClickY: pt.top + pt.height * 0.5,
+                  modalBackdropFilter: getComputedStyle(modal).backdropFilter
+                };
+              })()`);
+
+              if (!prep || !prep.ok) {
+                actionResult = { ok: false, error: "trim-modal-not-visible" };
+              } else {
+                // 1. REAL Chromium sendInputEvent: press & hold TOP PILL still for 180ms (~10 frames) after "看顶部"
+                sendMouse("mouseMove", prep.topClickX, prep.topClickY);
+                await sleep(20);
+                sendMouse("mouseDown", prep.topClickX, prep.topClickY);
+                await sleep(180);
+                const holdCheck = await wc.executeJavaScript(`({
+                  dragging: trimState.dragging,
+                  cropTopPhys: trimState.cropTopPhys,
+                  driftWhileHeld: trimState.cropTopPhys - ${prep.initTop}
+                })`);
+
+                // 2. REAL Chromium drag downward + release INSIDE #scroll-trim-modal
+                const visualCountBeforeRealDrag = await wc.executeJavaScript(`trimState.perfVisualUpdateCount`);
+                for (let step = 1; step <= 20; step++) {
+                  sendMouse("mouseMove", prep.topClickX, prep.topClickY + step * 5, { modifiers: ["leftButtonDown"] });
+                  await sleep(8);
+                }
+                const finalReleaseY = prep.topClickY + 115;
+                sendMouse("mouseUp", prep.topClickX, finalReleaseY);
+                await sleep(60);
+                const afterTopRelease = await wc.executeJavaScript(`(async () => {
+                  const snap0 = trimState.cropTopPhys;
+                  const drag0 = trimState.dragging;
+                  const cls0 = document.getElementById("trim-handle-top").classList.contains("dragging");
+                  for (let i = 0; i < 4; i++) await new Promise((r) => requestAnimationFrame(r));
+                  return {
+                    cropTopPhys: snap0,
+                    cropTopStable4Frames: trimState.cropTopPhys === snap0,
+                    draggingAfterUp: drag0,
+                    hasDraggingClassAfterUp: cls0,
+                    visualUpdatesDuringDrag: trimState.perfVisualUpdateCount - ${visualCountBeforeRealDrag}
+                  };
+                })()`);
+
+                // 3. Real stray mouseMove AFTER release must NOT move handle
+                sendMouse("mouseMove", prep.topClickX, finalReleaseY + 120);
+                await sleep(50);
+                const cropAfterStray = await wc.executeJavaScript(`trimState.cropTopPhys`);
+
+                // 4. Scroll to bottom ("看底部") + REAL Chromium drag upward on BOTTOM PILL + release
+                const botPrep = await wc.executeJavaScript(`(async () => {
+                  document.getElementById("btn-trim-jump-bot")?.click();
+                  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                  const pb = document.querySelector("#trim-handle-bot .stm-trim-pill").getBoundingClientRect();
+                  return {
+                    botStartCrop: trimState.cropBottomPhys,
+                    botClickX: pb.left + pb.width * 0.5,
+                    botClickY: pb.top + pb.height * 0.5
+                  };
+                })()`);
+                sendMouse("mouseMove", botPrep.botClickX, botPrep.botClickY);
+                await sleep(20);
+                sendMouse("mouseDown", botPrep.botClickX, botPrep.botClickY);
+                await sleep(40);
+                const botJumpAfterDown = await wc.executeJavaScript(`trimState.cropBottomPhys - ${botPrep.botStartCrop}`);
+                for (let step = 1; step <= 14; step++) {
+                  sendMouse("mouseMove", botPrep.botClickX, botPrep.botClickY - step * 6, { modifiers: ["leftButtonDown"] });
+                  await sleep(8);
+                }
+                sendMouse("mouseUp", botPrep.botClickX, botPrep.botClickY - 90);
+                await sleep(60);
+                const afterBotRelease = await wc.executeJavaScript(`({
+                  botCropAfterDrag: trimState.cropBottomPhys,
+                  botDraggingAfterUp: trimState.dragging
+                })`);
+
+                // 5. REAL Chromium drag on Minimap #rail-handle-top across multiple moves + release
+                const railPrep = await wc.executeJavaScript(`(() => {
+                  const r = document.getElementById("rail-handle-top").getBoundingClientRect();
+                  const box = document.getElementById("trim-rail-box").getBoundingClientRect();
+                  return {
+                    railStartCrop: trimState.cropTopPhys,
+                    rx: r.left + r.width * 0.5,
+                    ry: r.top + r.height - 3,
+                    boxH: box.height
+                  };
+                })()`);
+                sendMouse("mouseMove", railPrep.rx, railPrep.ry);
+                await sleep(20);
+                sendMouse("mouseDown", railPrep.rx, railPrep.ry);
+                await sleep(20);
+                const railStepPx = Math.max(8, Math.round(railPrep.boxH * 0.14));
+                sendMouse("mouseMove", railPrep.rx, railPrep.ry - railStepPx, { modifiers: ["leftButtonDown"] });
+                await sleep(30);
+                sendMouse("mouseUp", railPrep.rx, railPrep.ry - railStepPx);
+                await sleep(50);
+                const afterRailDrag = await wc.executeJavaScript(`({
+                  railCropAfterDrag: trimState.cropTopPhys,
+                  railMoved: trimState.cropTopPhys !== ${railPrep.railStartCrop},
+                  railDraggingAfterUp: trimState.dragging
+                })`);
+
+                // 6. Synthetic edge-case probes: (a) 120-move single-frame burst coalesces to <= 1 visual update,
+                // (b) non-active pointerId pointerup CANNOT terminate active drag,
+                // (c) pointerup finalClientY commits exact final Y,
+                // (d) missed-pointerup buttons=0 failsafe releases cleanly.
+                const synthChecks = await wc.executeJavaScript(`(async () => {
+                  const topPill = document.querySelector("#trim-handle-top .stm-trim-pill");
+                  document.getElementById("btn-trim-jump-top")?.click();
+                  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                  const pr = topPill.getBoundingClientRect();
+                  const y0 = pr.top + pr.height * 0.5;
+                  topPill.dispatchEvent(new PointerEvent("pointerdown", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 1, pointerId: 41, clientX: pr.left + 10, clientY: y0
+                  }));
+                  // Secondary pointerId=99 pointerup MUST NOT cancel active pointerId=41 drag!
+                  window.dispatchEvent(new PointerEvent("pointerup", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 0, pointerId: 99, clientX: pr.left + 10, clientY: y0
+                  }));
+                  const survivedForeignPointerUp = trimState.dragging === "main-top";
+
+                  // 120 rapid pointermove events in same frame -> must dispatch fast & coalesce to <= 1 visual update!
+                  const vBefore = trimState.perfVisualUpdateCount;
+                  const t0 = performance.now();
+                  for (let i = 1; i <= 120; i++) {
+                    window.dispatchEvent(new PointerEvent("pointermove", {
+                      bubbles: true, cancelable: true, button: 0, buttons: 1, pointerId: 41, clientX: pr.left + 10, clientY: y0 + i * 0.5
+                    }));
+                  }
+                  const burstDispatchMs = Math.round((performance.now() - t0) * 100) / 100;
+                  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                  const visualUpdatesFor120Moves = trimState.perfVisualUpdateCount - vBefore;
+                  const cropBeforeFinalUp = trimState.cropTopPhys;
+
+                  // Release at +15px beyond last move -> finalClientY on pointerup MUST be committed!
+                  window.dispatchEvent(new PointerEvent("pointerup", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 0, pointerId: 41, clientX: pr.left + 10, clientY: y0 + 75
+                  }));
+                  const pointerUpCommittedFinalY = trimState.cropTopPhys > cropBeforeFinalUp;
+                  const releasedCleanly = trimState.dragging === null;
+
+                  // Missed-pointerup failsafe (active pointerId=42 receives buttons=0 move)
+                  const pr2 = topPill.getBoundingClientRect();
+                  const y1 = pr2.top + pr2.height * 0.5;
+                  topPill.dispatchEvent(new PointerEvent("pointerdown", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 1, pointerId: 42, clientX: pr2.left + 10, clientY: y1
+                  }));
+                  window.dispatchEvent(new PointerEvent("pointermove", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 0, pointerId: 42, clientX: pr2.left + 10, clientY: y1
+                  }));
+                  const failsafeReleased = trimState.dragging === null;
+
+                  return {
+                    survivedForeignPointerUp,
+                    burstDispatchMs,
+                    visualUpdatesFor120Moves,
+                    pointerUpCommittedFinalY,
+                    releasedCleanly,
+                    failsafeReleased,
+                    finalCropTop: trimState.cropTopPhys,
+                    finalCropBot: trimState.cropBottomPhys
+                  };
+                })()`);
+
+                // 7. Nested F1 guard during scroll-done (Astra P1 #3): startSnipSession must refuse & keep modal intact!
+                const nestedGuard = await startSnipSession("normal");
+                const modalStillVisibleAfterF1 = await wc.executeJavaScript(
+                  `Boolean(phase === "scroll-done" && !document.getElementById("scroll-trim-modal")?.classList.contains("hidden"))`
+                );
+
+                const checks = {
+                  pillsClearOfLines: prep.topPillClearOfLine && prep.botPillClearOfLine,
+                  noDriftWhileHeld: holdCheck.dragging === "main-top" && holdCheck.driftWhileHeld === 0,
+                  topRealDragMovedAndReleased:
+                    afterTopRelease.cropTopPhys > prep.initTop &&
+                    afterTopRelease.draggingAfterUp === null &&
+                    !afterTopRelease.hasDraggingClassAfterUp &&
+                    afterTopRelease.cropTopStable4Frames &&
+                    cropAfterStray === afterTopRelease.cropTopPhys,
+                  botRealDragZeroJumpAndReleased:
+                    botJumpAfterDown === 0 &&
+                    afterBotRelease.botCropAfterDrag < botPrep.botStartCrop &&
+                    afterBotRelease.botDraggingAfterUp === null,
+                  railRealDragMovedAndReleased:
+                    afterRailDrag.railMoved && afterRailDrag.railDraggingAfterUp === null,
+                  foreignPointerIsolated: synthChecks.survivedForeignPointerUp,
+                  singleRafCoalesced: synthChecks.visualUpdatesFor120Moves <= 1,
+                  finalUpCommitted: synthChecks.pointerUpCommittedFinalY && synthChecks.releasedCleanly,
+                  missedUpFailsafeWorked: synthChecks.failsafeReleased,
+                  nestedF1BlockedCleanly:
+                    nestedGuard?.ok === false && nestedGuard?.scrollSessionActive === true && modalStillVisibleAfterF1,
+                  noBackdropBlur: prep.modalBackdropFilter === "none"
+                };
+                const allPassed = Object.values(checks).every(Boolean);
+
+                actionResult = {
+                  ok: allPassed,
+                  checks,
+                  fullPhysW: prep.fullPhysW,
+                  fullPhysH: prep.fullPhysH,
+                  pillGapTopPx: prep.pillGapTopPx,
+                  pillGapBotPx: prep.pillGapBotPx,
+                  holdCheck,
+                  afterTopRelease,
+                  botJumpAfterDown,
+                  afterBotRelease,
+                  afterRailDrag,
+                  synthChecks,
+                  nestedGuard,
+                  modalStillVisibleAfterF1,
+                  modalBackdropFilter: prep.modalBackdropFilter
+                };
               }
             }
           } else if (parsed.cmd === "deliver") {

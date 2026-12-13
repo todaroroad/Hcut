@@ -856,8 +856,8 @@ canvas {
   position: fixed;
   inset: 0;
   z-index: 48;
-  background: rgba(14, 16, 20, 0.80);
-  backdrop-filter: blur(14px);
+  /* Zero full-screen backdrop-filter readback: keeps 3440x1440 DirectComposition at steady 120fps during handle drags */
+  background: rgba(14, 16, 20, 0.92);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -866,6 +866,7 @@ canvas {
   gap: 12px;
   user-select: none;
   cursor: default;
+  contain: layout style;
 }
 
 .stm-modal.hidden {
@@ -962,7 +963,7 @@ canvas {
   min-width: 0;
   min-height: 0;
   border-radius: 14px;
-  background: rgba(24, 26, 32, 0.72);
+  background: rgba(24, 26, 32, 0.86);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
   overflow-y: auto;
   overflow-x: auto;
@@ -970,7 +971,8 @@ canvas {
   display: flex;
   justify-content: center;
   align-items: flex-start;
-  padding: 36px 28px;
+  padding: 44px 28px;
+  contain: layout style;
 }
 
 .stm-main-scroll::-webkit-scrollbar {
@@ -990,6 +992,7 @@ canvas {
   flex-shrink: 0;
   background: #FFFFFF;
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.36);
+  contain: layout style;
 }
 
 #trim-main-img {
@@ -997,40 +1000,72 @@ canvas {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  will-change: transform;
+  transform: translateZ(0);
 }
 
 .stm-shade {
   position: absolute;
   left: 0;
   right: 0;
+  height: 100%;
   background: rgba(12, 14, 18, 0.58);
   pointer-events: none;
+  will-change: transform;
+  contain: strict;
 }
 
 .stm-shade-top {
   top: 0;
+  transform-origin: top center;
+  transform: scaleY(0);
+}
+
+.stm-shade-bot {
+  bottom: 0;
+  transform-origin: bottom center;
+  transform: scaleY(0);
 }
 
 .stm-active-frame {
   position: absolute;
+  top: 0;
   left: 0;
   right: 0;
-  border: 1.5px solid #007AFF;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55);
+  height: 100%;
+  transform-origin: top center;
+  border-left: 2px solid #007AFF;
+  border-right: 2px solid #007AFF;
+  border-top: none;
+  border-bottom: none;
   pointer-events: none;
+  will-change: transform;
+  contain: strict;
 }
 
 .stm-trim-handle {
   position: absolute;
+  top: 0;
   left: -10px;
   right: -10px;
-  height: 28px;
-  margin-top: -14px;
+  height: 34px;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: ns-resize;
+  touch-action: none;
   z-index: 6;
+  will-change: transform;
+  contain: layout style;
+}
+
+/* Offset pills into the cut-off exterior zone so 100% of the cut seam & kept text remain completely unobstructed */
+.stm-handle-top {
+  margin-top: -30px;
+}
+
+.stm-handle-bot {
+  margin-top: -4px;
 }
 
 .stm-trim-line {
@@ -1040,10 +1075,19 @@ canvas {
   height: 2px;
   background: #007AFF;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.80);
+  pointer-events: none;
+}
+
+.stm-handle-top .stm-trim-line {
+  bottom: 3px;
+}
+
+.stm-handle-bot .stm-trim-line {
+  top: 3px;
 }
 
 .stm-trim-pill {
-  position: relative;
+  position: absolute;
   z-index: 1;
   height: 22px;
   padding: 0 10px;
@@ -1057,13 +1101,22 @@ canvas {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
   transition: transform 90ms ease, background-color 120ms ease;
+}
+
+.stm-handle-top .stm-trim-pill {
+  bottom: 8px;
+}
+
+.stm-handle-bot .stm-trim-pill {
+  top: 8px;
 }
 
 .stm-trim-handle:hover .stm-trim-pill,
 .stm-trim-handle.dragging .stm-trim-pill {
   background: #0062CC;
-  transform: scale(1.05);
+  transform: scale(1.04);
 }
 
 /* Right Full-Height Overview Minimap Rail */
@@ -1078,6 +1131,7 @@ canvas {
   flex-direction: column;
   align-items: center;
   gap: 8px;
+  contain: layout style;
 }
 
 .stm-rail-label {
@@ -1093,7 +1147,7 @@ canvas {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 10px 4px;
+  padding: 16px 4px;
 }
 
 .stm-rail-box {
@@ -1102,6 +1156,8 @@ canvas {
   border-radius: 4px;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
   cursor: pointer;
+  touch-action: none;
+  contain: layout style;
 }
 
 #trim-rail-img {
@@ -1114,38 +1170,65 @@ canvas {
 
 .stm-rail-active {
   position: absolute;
+  top: 0;
   left: 0;
   right: 0;
-  border: 1.5px solid #007AFF;
+  height: 100%;
+  transform-origin: top center;
+  border-left: 1.5px solid #007AFF;
+  border-right: 1.5px solid #007AFF;
+  border-top: none;
+  border-bottom: none;
   pointer-events: none;
+  will-change: transform;
+  contain: strict;
 }
 
 .stm-rail-vp {
   position: absolute;
+  top: 0;
   left: 2px;
   right: 2px;
+  height: 0;
   border: 1px dashed rgba(255, 255, 255, 0.90);
   background: rgba(0, 122, 255, 0.14);
   border-radius: 2px;
   pointer-events: none;
+  will-change: transform;
+  contain: layout style;
 }
 
 .stm-rail-handle {
   position: absolute;
+  top: 0;
   left: -6px;
   right: -6px;
-  height: 18px;
-  margin-top: -9px;
+  height: 16px;
   display: flex;
-  align-items: center;
   justify-content: center;
   cursor: ns-resize;
+  touch-action: none;
   z-index: 5;
+  will-change: transform;
+  contain: layout style;
+}
+
+/* Extend top/bottom minimap rail hit zones outward into their respective cut-off exterior zones so close handles never occlude each other */
+.stm-rail-handle-top {
+  margin-top: -15px;
+  align-items: flex-end;
+  padding-bottom: 1px;
+}
+
+.stm-rail-handle-bot {
+  margin-top: -1px;
+  align-items: flex-start;
+  padding-top: 1px;
 }
 
 .stm-rail-grip {
   width: 100%;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
   background: #007AFF;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35), 0 0 0 1px #FFFFFF;
