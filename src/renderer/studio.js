@@ -1006,7 +1006,7 @@ function fitStudioOverlayFonts() {
 
 window.addEventListener("resize", () => {
   requestAnimationFrame(fitStudioOverlayFonts);
-  reportBrowserSlotBounds();
+  reportBrowserSlotBounds({ sync: true });
 });
 
 new ResizeObserver(() => requestAnimationFrame(fitStudioOverlayFonts)).observe(imgStage);
@@ -1664,44 +1664,192 @@ window.addEventListener("paste", (e) => {
   }
 });
 
-// Split Pane Drag Resizer
+// Split Pane Drag Resizer (Hover Prewarm + Single Atomic Detach + DOM 1:1 Drag Snapshot -> ZERO WebContentsView overlap/lag!)
+const workspaceEl = document.getElementById("workspace");
+const browserDragSnapshot = document.getElementById("browser-drag-snapshot");
 let resizingSplit = false;
-splitResizer.addEventListener("mousedown", () => {
-  resizingSplit = true;
-  hideFloatingEditBar();
-  splitResizer.classList.add("dragging");
-});
-window.addEventListener("mousemove", (e) => {
+let activeSplitPointerId = null;
+let activeSplitDragSeq = 0;
+let dragSnapshotActive = false;
+let nativeViewHiddenForDrag = false;
+let splitFontRaf = 0;
+let dragUnfreezeTimer = null;
+let lastReportedBrowserKey = "";
+let prewarmedDragSnapshot = null; // { dataUrl, width, height, ts }
+let prewarmInFlight = false;
+
+function readBrowserSlotBoundsPayload() {
+  const r = browserSlot.getBoundingClientRect();
+  return {
+    x: Math.round(r.left),
+    y: Math.round(r.top),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+    visible: hasActiveTab && r.width > 80 && r.height > 80
+  };
+}
+
+function reportBrowserSlotBounds({ sync = false, force = false } = {}) {
+  if ((dragSnapshotActive || nativeViewHiddenForDrag || resizingSplit) && !force) return;
+  const payload = readBrowserSlotBoundsPayload();
+  const key = `${payload.x},${payload.y},${payload.width},${payload.height},${payload.visible ? 1 : 0}`;
+  if (!force && key === lastReportedBrowserKey) return;
+  lastReportedBrowserKey = key;
+  if (sync) {
+    try {
+      ipcRenderer.sendSync("browser-update-bounds-sync", payload);
+      return;
+    } catch {}
+  }
+  ipcRenderer.send("browser-update-bounds", payload);
+}
+
+function clearDragSnapshot() {
+  if (dragUnfreezeTimer) {
+    clearTimeout(dragUnfreezeTimer);
+    dragUnfreezeTimer = null;
+  }
+  if (browserDragSnapshot) {
+    browserDragSnapshot.classList.add("hidden");
+    browserDragSnapshot.removeAttribute("src");
+  }
+}
+
+function detachNativeViewForDrag(dragSeq) {
+  if (nativeViewHiddenForDrag || !hasActiveTab) return;
+  try {
+    if (ipcRenderer.sendSync("browser-drag-hide", { dragSeq })) {
+      nativeViewHiddenForDrag = true;
+    }
+  } catch {}
+}
+
+function finishSplitDrag() {
   if (!resizingSplit) return;
-  const pct = Math.min(70, Math.max(28, (e.clientX / window.innerWidth) * 100));
-  leftPane.style.width = `${pct.toFixed(1)}%`;
-  requestAnimationFrame(() => {
-    fitStudioOverlayFonts();
-    reportBrowserSlotBounds();
+  const finishedSeq = activeSplitDragSeq;
+  resizingSplit = false;
+  const wasFrozen = dragSnapshotActive || nativeViewHiddenForDrag;
+  dragSnapshotActive = false;
+  nativeViewHiddenForDrag = false;
+  prewarmedDragSnapshot = null;
+  splitResizer.classList.remove("dragging");
+  document.body.classList.remove("is-resizing-split");
+  if (activeSplitPointerId !== null) {
+    try { splitResizer.releasePointerCapture(activeSplitPointerId); } catch {}
+    activeSplitPointerId = null;
+  }
+  fitStudioOverlayFonts();
+  const finalBounds = readBrowserSlotBoundsPayload();
+  lastReportedBrowserKey = `${finalBounds.x},${finalBounds.y},${finalBounds.width},${finalBounds.height},${finalBounds.visible ? 1 : 0}`;
+  ipcRenderer.send("browser-drag-end", { dragSeq: finishedSeq, bounds: finalBounds });
+  if (wasFrozen) {
+    if (dragUnfreezeTimer) clearTimeout(dragUnfreezeTimer);
+    dragUnfreezeTimer = setTimeout(() => {
+      if (!resizingSplit) clearDragSnapshot();
+    }, 55);
+  } else {
+    clearDragSnapshot();
+  }
+}
+
+// Pre-warm a fresh decoded browser snapshot when cursor approaches the divider -> 0ms instant freeze on pointerdown!
+splitResizer.addEventListener("pointerenter", () => {
+  if (resizingSplit || !hasActiveTab || prewarmInFlight) return;
+  if (prewarmedDragSnapshot && Date.now() - prewarmedDragSnapshot.ts < 800) return;
+  prewarmInFlight = true;
+  ipcRenderer.invoke("browser-drag-freeze", { prewarm: true }).then((res) => {
+    if (res && res.ok && !resizingSplit) {
+      prewarmedDragSnapshot = {
+        dataUrl: res.dataUrl,
+        width: res.width,
+        height: res.height,
+        ts: Date.now()
+      };
+    }
+  }).catch(() => {}).finally(() => {
+    prewarmInFlight = false;
   });
 });
-window.addEventListener("mouseup", () => {
-  if (resizingSplit) {
-    resizingSplit = false;
-    splitResizer.classList.remove("dragging");
-    reportBrowserSlotBounds();
+
+splitResizer.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  resizingSplit = true;
+  dragSnapshotActive = false;
+  nativeViewHiddenForDrag = false;
+  activeSplitPointerId = e.pointerId;
+  const mySeq = ++activeSplitDragSeq;
+  clearDragSnapshot();
+  hideFloatingEditBar({ clearSelection: true });
+  splitResizer.classList.add("dragging");
+  document.body.classList.add("is-resizing-split");
+  try { splitResizer.setPointerCapture(e.pointerId); } catch {}
+
+  if (hasActiveTab && browserDragSnapshot) {
+    if (prewarmedDragSnapshot && Date.now() - prewarmedDragSnapshot.ts < 2500) {
+      // 0ms instant atomic swap: paint pre-warmed snapshot & immediately detach native WebContentsView!
+      const snap = prewarmedDragSnapshot;
+      browserDragSnapshot.style.width = `${snap.width}px`;
+      browserDragSnapshot.style.height = `${snap.height}px`;
+      browserDragSnapshot.src = snap.dataUrl;
+      browserDragSnapshot.classList.remove("hidden");
+      dragSnapshotActive = true;
+      detachNativeViewForDrag(mySeq);
+    } else {
+      // Fallback when clicked without prior hover: capture fresh frame; if user moves sooner, pointermove detaches immediately!
+      ipcRenderer.invoke("browser-drag-freeze", { dragSeq: mySeq }).then(async (res) => {
+        if (!res || !res.ok || !resizingSplit || mySeq !== activeSplitDragSeq) return;
+        browserDragSnapshot.style.width = `${res.width}px`;
+        browserDragSnapshot.style.height = `${res.height}px`;
+        browserDragSnapshot.src = res.dataUrl;
+        try { await browserDragSnapshot.decode(); } catch {}
+        if (!resizingSplit || mySeq !== activeSplitDragSeq) {
+          clearDragSnapshot();
+          return;
+        }
+        browserDragSnapshot.classList.remove("hidden");
+        dragSnapshotActive = true;
+        detachNativeViewForDrag(mySeq);
+      }).catch(() => {});
+    }
   }
 });
+
+function handleSplitPointerMove(e) {
+  if (!resizingSplit) return;
+  // Guarantee native WebContentsView NEVER steals pointer events or overhangs leftPane even on fast un-hovered drags!
+  if (hasActiveTab && !nativeViewHiddenForDrag) {
+    detachNativeViewForDrag(activeSplitDragSeq);
+  }
+  const wsRect = workspaceEl ? workspaceEl.getBoundingClientRect() : { left: 12, width: window.innerWidth - 24 };
+  const innerLeft = wsRect.left + 12;
+  const innerWidth = Math.max(712, wsRect.width - 24);
+  const resizerW = splitResizer.offsetWidth || 12;
+  const minLeft = 360;
+  const maxLeft = Math.max(minLeft, Math.min(Math.round(innerWidth * 0.70), innerWidth - resizerW - 340));
+  const rawLeft = e.clientX - innerLeft - resizerW * 0.5;
+  const clampedPx = Math.round(Math.max(minLeft, Math.min(maxLeft, rawLeft)));
+  const prevWidth = Math.round(leftPane.getBoundingClientRect().width);
+  if (clampedPx === prevWidth) return;
+
+  leftPane.style.width = `${((clampedPx / innerWidth) * 100).toFixed(3)}%`;
+
+  if (!splitFontRaf) {
+    splitFontRaf = requestAnimationFrame(() => {
+      splitFontRaf = 0;
+      fitStudioOverlayFonts();
+    });
+  }
+}
+
+window.addEventListener("pointermove", handleSplitPointerMove);
+window.addEventListener("pointerup", () => finishSplitDrag());
+window.addEventListener("pointercancel", () => finishSplitDrag());
+window.addEventListener("blur", () => finishSplitDrag());
 
 /* =========================================================================
  * 5. Right-Pane Safari-Style Multi-Tab Strip & WebContentsView Sync
  * ========================================================================= */
-function reportBrowserSlotBounds() {
-  const r = browserSlot.getBoundingClientRect();
-  ipcRenderer.send("browser-update-bounds", {
-    x: r.left,
-    y: r.top,
-    width: r.width,
-    height: r.height,
-    visible: hasActiveTab && r.width > 80 && r.height > 80
-  });
-}
-
 new ResizeObserver(() => reportBrowserSlotBounds()).observe(browserSlot);
 
 ipcRenderer.on("studio-ensure-browser-open", (_e, { query }) => {

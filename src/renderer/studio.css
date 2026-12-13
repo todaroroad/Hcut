@@ -852,6 +852,23 @@ kbd {
   align-items: center;
   justify-content: center;
   background: var(--bg-surface);
+  overflow: hidden;
+}
+
+#browser-drag-snapshot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+  z-index: 5;
+}
+
+body.is-resizing-split,
+body.is-resizing-split * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 #browser-placeholder {

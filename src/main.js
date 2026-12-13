@@ -108,6 +108,10 @@ let nextTabId = 1;
 const searchTabs = new Map();
 let activeSearchTabId = null;
 let lastBrowserBounds = { x: 480, y: 92, width: 680, height: 640, visible: false };
+let attachedSearchTabId = null;
+let lastAppliedBrowserBounds = null;
+let browserSplitDragging = false;
+let lastEndedBrowserDragSeq = 0;
 
 let hotkeyStatus = {};
 
@@ -505,6 +509,8 @@ function broadcastTabsToStudio() {
 }
 
 function detachAllSearchViews() {
+  attachedSearchTabId = null;
+  lastAppliedBrowserBounds = null;
   if (!studioWin || studioWin.isDestroyed()) return;
   for (const tab of searchTabs.values()) {
     try {
@@ -513,20 +519,66 @@ function detachAllSearchViews() {
   }
 }
 
+function setViewVisibleSafe(view, visible) {
+  if (!view) return;
+  try {
+    if (typeof view.setVisible === "function") {
+      view.setVisible(visible);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 function syncActiveSearchTabBounds() {
   if (!studioWin || studioWin.isDestroyed()) return;
-  detachAllSearchViews();
-  if (!studioWin.isVisible() || !lastBrowserBounds.visible || !activeSearchTabId) return;
+  if (!studioWin.isVisible() || !lastBrowserBounds.visible || !activeSearchTabId) {
+    detachAllSearchViews();
+    return;
+  }
   const tab = searchTabs.get(activeSearchTabId);
-  if (!tab) return;
+  if (!tab) {
+    detachAllSearchViews();
+    return;
+  }
+  if (browserSplitDragging) {
+    if (attachedSearchTabId !== null) {
+      detachAllSearchViews();
+    }
+    return;
+  }
   try {
-    studioWin.contentView.addChildView(tab.view);
-    tab.view.setBounds({
+    // Only detach/attach when switching tabs — NEVER detach/re-attach on bounds updates!
+    if (attachedSearchTabId !== activeSearchTabId) {
+      for (const [id, other] of searchTabs.entries()) {
+        if (id !== activeSearchTabId) {
+          try { studioWin.contentView.removeChildView(other.view); } catch {}
+        }
+      }
+      try { studioWin.contentView.addChildView(tab.view); } catch {}
+      attachedSearchTabId = activeSearchTabId;
+      lastAppliedBrowserBounds = null;
+    }
+
+    const nextBounds = {
       x: Math.max(0, Math.round(lastBrowserBounds.x)),
       y: Math.max(0, Math.round(lastBrowserBounds.y)),
       width: Math.max(120, Math.round(lastBrowserBounds.width)),
       height: Math.max(120, Math.round(lastBrowserBounds.height))
-    });
+    };
+
+    const same =
+      lastAppliedBrowserBounds &&
+      lastAppliedBrowserBounds.x === nextBounds.x &&
+      lastAppliedBrowserBounds.y === nextBounds.y &&
+      lastAppliedBrowserBounds.width === nextBounds.width &&
+      lastAppliedBrowserBounds.height === nextBounds.height;
+
+    setViewVisibleSafe(tab.view, true);
+    if (!same) {
+      tab.view.setBounds(nextBounds);
+      lastAppliedBrowserBounds = nextBounds;
+    }
   } catch {}
 }
 
@@ -3647,6 +3699,64 @@ function setupIpcHandlers() {
     syncActiveSearchTabBounds();
   });
 
+  ipcMain.on("browser-update-bounds-sync", (e, bounds) => {
+    lastBrowserBounds = { ...lastBrowserBounds, ...bounds };
+    syncActiveSearchTabBounds();
+    e.returnValue = true;
+  });
+
+  ipcMain.handle("browser-drag-freeze", async (_e, { dragSeq = 0, prewarm = false } = {}) => {
+    const seq = Number(dragSeq) || 0;
+    if (!prewarm && seq <= lastEndedBrowserDragSeq) return { ok: false, stale: true };
+    if (!studioWin || studioWin.isDestroyed() || !studioWin.isVisible() || !activeSearchTabId) {
+      return { ok: false };
+    }
+    const tab = searchTabs.get(activeSearchTabId);
+    if (!tab || !tab.view?.webContents || tab.view.webContents.isDestroyed()) {
+      return { ok: false };
+    }
+    try {
+      const b = tab.view.getBounds();
+      const cap = await tab.view.webContents.capturePage();
+      if (!prewarm && seq <= lastEndedBrowserDragSeq) return { ok: false, stale: true };
+      const jpg = cap.toJPEG(88);
+      if (!Buffer.isBuffer(jpg) || jpg.length === 0) return { ok: false };
+      return {
+        ok: true,
+        dragSeq: seq,
+        tabId: activeSearchTabId,
+        width: Math.max(120, Math.round(b.width || lastBrowserBounds.width)),
+        height: Math.max(120, Math.round(b.height || lastBrowserBounds.height)),
+        dataUrl: `data:image/jpeg;base64,${jpg.toString("base64")}`
+      };
+    } catch {
+      return { ok: false };
+    }
+  });
+
+  ipcMain.on("browser-drag-hide", (e, { dragSeq = 0 } = {}) => {
+    const seq = Number(dragSeq) || 0;
+    if (seq <= lastEndedBrowserDragSeq) {
+      e.returnValue = false;
+      return;
+    }
+    browserSplitDragging = true;
+    // Detach ONCE at drag start so native WebContentsView NEVER paints over leftPane or steals mouseMove/mouseUp!
+    detachAllSearchViews();
+    e.returnValue = true;
+  });
+
+  ipcMain.on("browser-drag-end", (_e, { dragSeq = 0, bounds = null } = {}) => {
+    const seq = Number(dragSeq) || 0;
+    if (seq > lastEndedBrowserDragSeq) lastEndedBrowserDragSeq = seq;
+    browserSplitDragging = false;
+    if (bounds && typeof bounds === "object") {
+      lastBrowserBounds = { ...lastBrowserBounds, ...bounds };
+    }
+    lastAppliedBrowserBounds = null;
+    syncActiveSearchTabBounds();
+  });
+
   ipcMain.on("browser-open-search", (_e, opts) => openSearchInStudio(opts || {}));
 
   ipcMain.on("browser-switch-tab", (_e, tabId) => {
@@ -3670,6 +3780,10 @@ function setupIpcHandlers() {
     if (activeSearchTabId === tabId) {
       const remaining = Array.from(searchTabs.keys());
       activeSearchTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+    }
+    if (attachedSearchTabId === tabId) {
+      attachedSearchTabId = null;
+      lastAppliedBrowserBounds = null;
     }
     syncActiveSearchTabBounds();
     broadcastTabsToStudio();
@@ -4229,6 +4343,108 @@ function startTestControlServer(port) {
               actionResult
             })
           );
+          return;
+        }
+        if (req.url === "/test-split-drag") {
+          const sw = showStudioWindow();
+          const origBounds = sw.getBounds();
+          let openedTabId = null;
+          try {
+            sw.setBounds({ x: origBounds.x, y: origBounds.y, width: 1280, height: 820 });
+            // Open an offline data: URL search tab so we have a real live native WebContentsView without external network
+            const sampleHtml = encodeURIComponent(
+              "<!doctype html><html><body style='margin:0;background:#1f2937;color:#f8fafc;font:24px sans-serif;padding:24px;'>Live WebContentsView Test</body></html>"
+            );
+            const tab = openSearchInStudio({
+              query: "split-drag-test",
+              directUrl: `data:text/html;charset=utf-8,${sampleHtml}`,
+              titlePrefix: "测试标签",
+              newTab: true
+            });
+            openedTabId = tab?.id || null;
+            await new Promise((r) => setTimeout(r, 450));
+
+            const startInfo = await sw.webContents.executeJavaScript(`(() => {
+              const r = document.getElementById('split-resizer').getBoundingClientRect();
+              const s = document.getElementById('browser-slot').getBoundingClientRect();
+              return { rx: Math.round(r.left + r.width / 2), ry: Math.round(r.top + r.height / 2), slotX: Math.round(s.left), slotW: Math.round(s.width) };
+            })()`);
+
+            sw.focus();
+            await new Promise((r) => setTimeout(r, 40));
+            // Hover resizer first (just like real mouse approach -> triggers 0ms prewarm snapshot!)
+            sw.webContents.sendInputEvent({ type: "mouseMove", x: startInfo.rx, y: startInfo.ry });
+            await new Promise((r) => setTimeout(r, 220));
+            // Real Chromium input drag: right to x=780, left to x=410, right to x=680
+            sw.webContents.sendInputEvent({ type: "mouseDown", x: startInfo.rx, y: startInfo.ry, button: "left", clickCount: 1 });
+            await new Promise((r) => setTimeout(r, 40));
+
+            const midStates = [];
+            for (const targetX of [780, 410, 680]) {
+              sw.webContents.sendInputEvent({ type: "mouseMove", x: targetX, y: startInfo.ry, button: "left" });
+              await new Promise((r) => setTimeout(r, 40));
+              const st = await sw.webContents.executeJavaScript(`(() => {
+                const snap = document.getElementById('browser-drag-snapshot');
+                const lp = document.getElementById('left-pane').getBoundingClientRect();
+                const sl = document.getElementById('browser-slot').getBoundingClientRect();
+                return {
+                  leftW: Math.round(lp.width),
+                  slotX: Math.round(sl.left),
+                  slotW: Math.round(sl.width),
+                  snapshotVisible: snap && !snap.classList.contains('hidden'),
+                  resizingSplit: document.body.classList.contains('is-resizing-split')
+                };
+              })()`);
+              midStates.push({ targetX, ...st, mainBrowserSplitDragging: browserSplitDragging, attachedTabDuringDrag: attachedSearchTabId });
+            }
+
+            sw.webContents.sendInputEvent({ type: "mouseUp", x: 680, y: startInfo.ry, button: "left", clickCount: 1 });
+            await new Promise((r) => setTimeout(r, 150));
+
+            const endState = await sw.webContents.executeJavaScript(`(() => {
+              const snap = document.getElementById('browser-drag-snapshot');
+              const lp = document.getElementById('left-pane').getBoundingClientRect();
+              const sl = document.getElementById('browser-slot').getBoundingClientRect();
+              return {
+                leftW: Math.round(lp.width),
+                slotX: Math.round(sl.left),
+                slotY: Math.round(sl.top),
+                slotW: Math.round(sl.width),
+                slotH: Math.round(sl.height),
+                snapshotHiddenAfterRelease: !snap || snap.classList.contains('hidden'),
+                resizingClassCleared: !document.body.classList.contains('is-resizing-split')
+              };
+            })()`);
+
+            const activeTab = activeSearchTabId ? searchTabs.get(activeSearchTabId) : null;
+            const nativeViewBounds = activeTab ? activeTab.view.getBounds() : null;
+            const nativeViewAttached = Boolean(activeTab && attachedSearchTabId === activeSearchTabId);
+            res.end(
+              JSON.stringify({
+                ok: true,
+                startInfo,
+                midStates,
+                endState,
+                nativeViewBounds,
+                nativeViewVisible: nativeViewAttached,
+                mainBrowserSplitDraggingAfterRelease: browserSplitDragging,
+                boundsDeltaX: nativeViewBounds ? Math.abs(nativeViewBounds.x - endState.slotX) : 999,
+                boundsDeltaW: nativeViewBounds ? Math.abs(nativeViewBounds.width - endState.slotW) : 999
+              })
+            );
+          } finally {
+            if (openedTabId && searchTabs.has(openedTabId)) {
+              const t = searchTabs.get(openedTabId);
+              try { studioWin.contentView.removeChildView(t.view); } catch {}
+              try { t.view.webContents.close(); } catch {}
+              searchTabs.delete(openedTabId);
+              if (activeSearchTabId === openedTabId) activeSearchTabId = null;
+              attachedSearchTabId = null;
+              lastAppliedBrowserBounds = null;
+              broadcastTabsToStudio();
+            }
+            try { sw.setBounds(origBounds); sw.hide(); } catch {}
+          }
           return;
         }
         if (req.url === "/test-studio-ui-layout") {
