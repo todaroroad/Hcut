@@ -564,6 +564,346 @@ function testOneWayUpwardLockAndStickyPeel() {
   return { height: fin.height, lockedDirection: fin.lockedDirection };
 }
 
+/**
+ * Helper: Builds a deterministic 5-column staggered masonry waterfall document (Xiaohongshu / Pinterest style)
+ * with textured image cards & titles, plus a renderer supporting a centered 40%-width floating top search capsule
+ * and per-column live DOM mutations (cursor hover dark overlay / video autoplay / lazy grey-skeleton-to-photo pop-in).
+ */
+function createWaterfallFixture({ W = 800, VIEW_H = 440, DOC_H = 1280 } = {}) {
+  const doc = Buffer.alloc(W * DOC_H * 4, 255);
+  fillRectRgba(doc, W, DOC_H, 0, 0, W, DOC_H, 248, 249, 251);
+
+  const COLS = 5;
+  const padX = 20;
+  const gapX = 12;
+  const colW = Math.floor((W - padX * 2 - gapX * (COLS - 1)) / COLS);
+  const colRects = [];
+  const cardColors = [
+    [224, 96, 85],
+    [66, 133, 244],
+    [52, 168, 83],
+    [244, 180, 0],
+    [156, 86, 214],
+    [24, 162, 184],
+    [232, 118, 52]
+  ];
+
+  const colCards = Array.from({ length: COLS }, () => []);
+  for (let c = 0; c < COLS; c++) {
+    const cx = padX + c * (colW + gapX);
+    colRects.push({ x0: cx, x1: cx + colW, w: colW });
+    let y = 16 + ((c * 37) % 58);
+    let idx = 0;
+    while (y + 110 < DOC_H - 12) {
+      const cardH = 112 + (((c * 29 + idx * 43) % 5) * 18);
+      if (y + cardH >= DOC_H - 8) break;
+      const baseCol = cardColors[(c * 3 + idx * 2) % cardColors.length];
+      // Card body
+      fillRectRgba(doc, W, DOC_H, cx, y, colW, cardH, 255, 255, 255);
+      // Textured photo cover (unique 2D deterministic pattern per card!)
+      const imgH = cardH - 34;
+      fillRectRgba(doc, W, DOC_H, cx + 2, y + 2, colW - 4, imgH, baseCol[0], baseCol[1], baseCol[2]);
+      let s = ((c + 1) * 73856093 ^ (idx + 1) * 19349663) >>> 0;
+      for (let b = 0; b < 14; b++) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        const bx = cx + 6 + (s % Math.max(8, colW - 36));
+        const by = y + 6 + ((s >>> 8) % Math.max(8, imgH - 22));
+        const bw = 14 + ((s >>> 16) % 24);
+        const bh = 10 + ((s >>> 20) % 18);
+        const cr = (baseCol[0] + 45 + (s & 63)) % 255;
+        const cg = (baseCol[1] + 35 + ((s >>> 6) & 63)) % 255;
+        const cb = (baseCol[2] + 55 + ((s >>> 12) & 63)) % 255;
+        fillRectRgba(doc, W, DOC_H, bx, by, Math.min(bw, cx + colW - 4 - bx), Math.min(bh, y + imgH - by), cr, cg, cb);
+      }
+      // Card title lines
+      drawPseudoTextLine(doc, W, DOC_H, cx + 6, y + imgH + 8, 10, 4100 + c * 100 + idx * 13, [[30, 32, 36], [90, 94, 102]]);
+      colCards[c].push({ x: cx, y, w: colW, h: cardH, imgH });
+      y += cardH + 14;
+      idx++;
+    }
+  }
+
+  // Distinct signature color for centered 40%-width floating search capsule (y=10..56, x=240..560)
+  const capX = Math.floor(W * 0.30);
+  const capW = Math.floor(W * 0.40);
+  const capY = 10;
+  const capH = 46;
+  const CAPSULE_SIG = [235, 241, 250];
+
+  function renderFrame(scrollY, { drawFloatingCapsule = true, hoverCols = [], skeletonCols = [], brightCols = [] } = {}) {
+    const f = Buffer.allocUnsafe(W * VIEW_H * 4);
+    doc.copy(f, 0, scrollY * W * 4, (scrollY + VIEW_H) * W * 4);
+
+    // Simulate cursor hover dark dimming overlay + video autoplay glow on hoverCols
+    for (const c of hoverCols) {
+      const { x0, x1 } = colRects[c];
+      for (let y = 0; y < VIEW_H; y++) {
+        const rowOff = y * W * 4;
+        for (let x = x0; x < x1; x++) {
+          const p = rowOff + x * 4;
+          f[p] = Math.max(0, f[p] - 92);
+          f[p + 1] = Math.max(0, f[p + 1] - 92);
+          f[p + 2] = Math.max(0, f[p + 2] - 88);
+        }
+      }
+    }
+
+    // Simulate unloaded grey skeleton placeholder on skeletonCols
+    for (const c of skeletonCols) {
+      const { x0, w } = colRects[c];
+      fillRectRgba(f, W, VIEW_H, x0, 0, w, VIEW_H, 232, 233, 236);
+    }
+
+    // Simulate bright newly loaded vibrant video/photo takeover on brightCols
+    for (const c of brightCols) {
+      const { x0, w } = colRects[c];
+      fillRectRgba(f, W, VIEW_H, x0, 0, w, VIEW_H, 252, 212, 40);
+      drawPseudoTextLine(f, W, VIEW_H, x0 + 8, 90, 14, 9999 + c, [[200, 20, 60]]);
+    }
+
+    // Centered floating top search capsule (leaves cards visible on left, right, AND top 10px gap!)
+    if (drawFloatingCapsule) {
+      fillRectRgba(f, W, VIEW_H, capX, capY, capW, capH, CAPSULE_SIG[0], CAPSULE_SIG[1], CAPSULE_SIG[2]);
+      fillRectRgba(f, W, VIEW_H, capX, capY, capW, 2, 180, 192, 212);
+      fillRectRgba(f, W, VIEW_H, capX, capY + capH - 2, capW, 2, 180, 192, 212);
+      drawPseudoTextLine(f, W, VIEW_H, capX + 18, capY + 16, 13, 818181, [[40, 44, 54], [255, 40, 80]]);
+    }
+    return f;
+  }
+
+  return { W, VIEW_H, DOC_H, doc, colRects, capX, capW, capY, capH, CAPSULE_SIG, renderFrame };
+}
+
+/**
+ * Scenario 8: 5-Column Waterfall Masonry + 40% Centered Floating Search Capsule + 2 Mutating Columns
+ */
+function testWaterfallFloatingCapsuleAndMutatingColumns() {
+  const fx = createWaterfallFixture({ W: 800, VIEW_H: 440, DOC_H: 1280 });
+  const stitcher = new ScrollStitcher({ width: fx.W, frameHeight: fx.VIEW_H, pixelFormat: "rgba" });
+
+  // Frame 0: col 3 starts as grey skeleton, col 1 normal
+  const offsets = [0, 142, 285, 431, 588, 720, 840];
+  const frameMutations = [
+    { hoverCols: [], skeletonCols: [3] },         // Frame 0: col 3 unloaded grey skeleton
+    { hoverCols: [1], skeletonCols: [] },         // Frame 1: col 1 hovered darkened + col 3 popped in bright photo (2 cols mutated!)
+    { hoverCols: [1], skeletonCols: [4] },        // Frame 2: col 1 still hovered + col 4 skeleton (1 col mutated)
+    { hoverCols: [2], skeletonCols: [4] },        // Frame 3: cursor moved col 1 -> col 2 (2 cols mutated!)
+    { hoverCols: [2], skeletonCols: [] },         // Frame 4: col 4 popped in bright photo (1 col mutated)
+    { hoverCols: [], skeletonCols: [3] },         // Frame 5: col 2 unhovered + col 3 lazy skeleton (2 cols mutated!)
+    { hoverCols: [1], skeletonCols: [] }          // Frame 6: col 1 hovered + col 3 popped in (2 cols mutated!)
+  ];
+
+  for (let i = 0; i < offsets.length; i++) {
+    const f = fx.renderFrame(offsets[i], { drawFloatingCapsule: true, ...frameMutations[i] });
+    const res = stitcher.pushFrame(f, { hwWheelDirection: "down" });
+    assert.strictEqual(res.accepted, true, `Waterfall frame ${i} must be accepted despite 2 mutating columns + floating capsule`);
+    assert.strictEqual(res.fastScrollWarning, false, `Waterfall frame ${i} must not warn`);
+    if (i > 0) {
+      const expectedDy = offsets[i] - offsets[i - 1];
+      assert.strictEqual(res.dy, expectedDy, `Waterfall frame ${i} dy expected ${expectedDy}, got ${res.dy} (0px drift required)`);
+      assert.strictEqual(res.stickyTop, 0, "Centered 40% floating capsule must NOT trigger full-width stickyTop");
+    }
+  }
+
+  // Verify 2D strip mask detected the centered floating capsule (>= 50px in center strips, 0 in outer strips)
+  const maxStripTop = Math.max(...stitcher.stripStickyTop);
+  assert.ok(maxStripTop >= fx.capY + fx.capH - 2, `Expected center stripStickyTop >= ${fx.capY + fx.capH - 2}, got ${maxStripTop}`);
+  assert.strictEqual(stitcher.stripStickyTop[0], 0, "Outer left scrolling strip must keep stripStickyTop=0");
+
+  const final = stitcher.finalize({ encodePng: false });
+  assert.strictEqual(final.height, fx.DOC_H, `Expected exact waterfall height ${fx.DOC_H}, got ${final.height}`);
+
+  // Verify centered floating search capsule was NEVER stamped mid-image below y=64!
+  let capsuleStampRowsBelowTop = 0;
+  for (let y = fx.capY + fx.capH + 8; y < final.height; y++) {
+    let matchesBorder = 0;
+    let samples = 0;
+    for (let x = fx.capX + 10; x < fx.capX + fx.capW - 10; x += 6) {
+      const p = (y * fx.W + x) * 4;
+      samples++;
+      if (
+        Math.abs(final.rgba[p] - 180) <= 2 &&
+        Math.abs(final.rgba[p + 1] - 192) <= 2 &&
+        Math.abs(final.rgba[p + 2] - 212) <= 2
+      ) {
+        matchesBorder++;
+      }
+    }
+    if (samples > 0 && matchesBorder / samples > 0.85) {
+      capsuleStampRowsBelowTop++;
+    }
+  }
+  assert.strictEqual(capsuleStampRowsBelowTop, 0, `Floating search capsule must NEVER be stamped mid-image (found ${capsuleStampRowsBelowTop} border rows)`);
+
+  return { height: final.height, maxStripTop, steps: final.acceptedSteps };
+}
+
+/**
+ * Scenario 9: Lost-Overlap Self-Healing ("滚回去续上") — Case B (above frontier + mutating columns) & Case A (into overlap)
+ */
+function testLostOverlapScrollBackToReconnect() {
+  const fx = createWaterfallFixture({ W: 800, VIEW_H: 440, DOC_H: 1400 });
+  const stitcher = new ScrollStitcher({ width: fx.W, frameHeight: fx.VIEW_H, pixelFormat: "rgba" });
+
+  // Normal stitching to Y_frontier = 260
+  assert.strictEqual(stitcher.pushFrame(fx.renderFrame(0)).accepted, true);
+  const s1 = stitcher.pushFrame(fx.renderFrame(130), { hwWheelDirection: "down" });
+  assert.strictEqual(s1.accepted, true);
+  assert.strictEqual(s1.dy, 130);
+  const s2 = stitcher.pushFrame(fx.renderFrame(260), { hwWheelDirection: "down" });
+  assert.strictEqual(s2.accepted, true);
+  assert.strictEqual(s2.dy, 130);
+  const heightAtFrontier = stitcher.getPreviewHeight(); // 700
+  assert.strictEqual(heightAtFrontier, 260 + fx.VIEW_H);
+
+  // Fast jump > 92% VIEW_H (260 -> 720, dy=460 > VIEW_H) -> triggers fastScrollWarning + lostOverlap!
+  const jump = stitcher.pushFrame(fx.renderFrame(720), { hwWheelDirection: "down" });
+  assert.strictEqual(jump.accepted, false);
+  assert.strictEqual(jump.fastScrollWarning, true);
+  assert.strictEqual(jump.lostOverlap, true);
+  assert.strictEqual(jump.reanchorReady, false);
+  assert.strictEqual(stitcher.getPreviewHeight(), heightAtFrontier);
+
+  // Case B: User scrolls back UP ABOVE frontier (Y = 150, 110px before frontier=260),
+  // EVEN THOUGH columns 0 & 4 mutated while user was away!
+  const backAbove = stitcher.pushFrame(
+    fx.renderFrame(150, { hoverCols: [0], skeletonCols: [4] }),
+    { hwWheelDirection: "up" }
+  );
+  assert.strictEqual(backAbove.accepted, false);
+  assert.strictEqual(backAbove.reanchorReady, true, "Scrolling back above frontier must activate reanchorReady");
+  assert.strictEqual(backAbove.reanchorOffsetPx, 110, `Expected reanchorOffsetPx=110, got ${backAbove.reanchorOffsetPx}`);
+  assert.strictEqual(backAbove.fastScrollWarning, false, "Reanchor found must clear fastScrollWarning");
+  assert.strictEqual(backAbove.reverseScrollWarning, false, "Recovering from lostOverlap must NOT show scary reverseScrollWarning");
+  assert.strictEqual(stitcher.getPreviewHeight(), heightAtFrontier);
+
+  // User scrolls back DOWN to Y = 210 (still 50px before frontier) -> slides live anchor smoothly, ZERO duplicate rows!
+  const approach = stitcher.pushFrame(
+    fx.renderFrame(210, { hoverCols: [0], skeletonCols: [4] }),
+    { hwWheelDirection: "down" }
+  );
+  assert.strictEqual(approach.accepted, false);
+  assert.strictEqual(approach.reanchorReady, true);
+  assert.strictEqual(approach.reanchorOffsetPx, 50, `Expected remaining offset 50, got ${approach.reanchorOffsetPx}`);
+  assert.strictEqual(stitcher.getPreviewHeight(), heightAtFrontier);
+
+  // Now mutate a 3rd column (col 2 -> bright) so stale lastAcceptedFrame (Y=260) differs in 3 full columns,
+  // while live reanchorState (Y=210) already incorporates cols 0 & 4 -> crossing frontier to Y=360 MUST reconnect cleanly!
+  const crossed = stitcher.pushFrame(
+    fx.renderFrame(360, { hoverCols: [0], skeletonCols: [4], brightCols: [2] }),
+    { hwWheelDirection: "down" }
+  );
+  assert.strictEqual(crossed.accepted, true, "Scrolling past frontier from reanchorState MUST reconnect seamlessly");
+  assert.strictEqual(crossed.reconnected, true);
+  assert.strictEqual(crossed.dy, 100, `Expected exact netNewDy=100 (360-260), got ${crossed.dy}`);
+  assert.strictEqual(crossed.fastScrollWarning, false);
+  assert.strictEqual(crossed.reverseScrollWarning, false);
+  assert.strictEqual(crossed.lostOverlap, false);
+  assert.strictEqual(crossed.reanchorReady, false);
+  assert.strictEqual(stitcher.getPreviewHeight(), 360 + fx.VIEW_H, "ZERO duplicate rows & ZERO gap on reconnect");
+
+  // Case A: Another fast jump (360 -> 860), then user rolls UP directly INTO overlap zone [360, 360+0.85*440] at Y=470!
+  const jump2 = stitcher.pushFrame(fx.renderFrame(860), { hwWheelDirection: "down" });
+  assert.strictEqual(jump2.accepted, false);
+  assert.strictEqual(jump2.fastScrollWarning, true);
+  assert.strictEqual(jump2.lostOverlap, true);
+
+  const backIntoOverlap = stitcher.pushFrame(
+    fx.renderFrame(470, { hoverCols: [0], skeletonCols: [4] }),
+    { hwWheelDirection: "up" }
+  );
+  assert.strictEqual(backIntoOverlap.accepted, true, "Case A: rolling up into forward overlap zone MUST accept immediately");
+  assert.strictEqual(backIntoOverlap.dy, 110, `Case A expected dy=110, got ${backIntoOverlap.dy}`);
+  assert.strictEqual(backIntoOverlap.lostOverlap, false);
+  assert.strictEqual(backIntoOverlap.fastScrollWarning, false);
+  assert.strictEqual(backIntoOverlap.reverseScrollWarning, false);
+
+  // Continue normal scrolling after reconnect
+  const nextStep = stitcher.pushFrame(fx.renderFrame(600, { hoverCols: [0], skeletonCols: [4] }), { hwWheelDirection: "down" });
+  assert.strictEqual(nextStep.accepted, true);
+  assert.strictEqual(nextStep.dy, 130);
+
+  const fin = stitcher.finalize({ encodePng: false });
+  assert.strictEqual(fin.height, 600 + fx.VIEW_H, `Expected exact height ${600 + fx.VIEW_H}, got ${fin.height}`);
+
+  // Verify clean unmutated column 1 & column 3 match ground truth pixel-for-pixel across the entire reconnected height (below capsule)!
+  for (const cleanCol of [1, 3]) {
+    const { x0, x1 } = fx.colRects[cleanCol];
+    let maxDiff = 0;
+    for (let y = fx.capY + fx.capH + 10; y < fin.height; y++) {
+      const off = y * fx.W * 4;
+      for (let x = x0; x < x1; x++) {
+        const p = off + x * 4;
+        const d = Math.max(
+          Math.abs(fin.rgba[p] - fx.doc[p]),
+          Math.abs(fin.rgba[p + 1] - fx.doc[p + 1]),
+          Math.abs(fin.rgba[p + 2] - fx.doc[p + 2])
+        );
+        if (d > maxDiff) maxDiff = d;
+      }
+    }
+    assert.strictEqual(maxDiff, 0, `Clean column ${cleanCol} must have 0px drift/gap/duplicate across reconnect (maxDiff=${maxDiff})`);
+  }
+
+  return { height: fin.height, steps: fin.acceptedSteps };
+}
+
+/**
+ * Scenario 10: Manual 1-Click forceReanchorHere Fallback for Destructive Virtual-DOM Recycling
+ */
+function testManualForceReanchorHereFallback() {
+  const W = 360;
+  const VIEW_H = 300;
+  const DOC_H = 720;
+
+  const docA = Buffer.alloc(W * DOC_H * 4, 255);
+  fillRectRgba(docA, W, DOC_H, 0, 0, W, DOC_H, 248, 250, 252);
+  for (let i = 0, y = 14; y < DOC_H - 16; y += 22, i++) {
+    drawPseudoTextLine(docA, W, DOC_H, 18, y, 12, 1200 + i * 23, [[25, 28, 34], [0, 110, 235]]);
+  }
+
+  // Completely different recycled virtual-DOM document section B
+  const docB = Buffer.alloc(W * DOC_H * 4, 255);
+  fillRectRgba(docB, W, DOC_H, 0, 0, W, DOC_H, 32, 36, 44);
+  for (let i = 0, y = 14; y < DOC_H - 16; y += 24, i++) {
+    drawPseudoTextLine(docB, W, DOC_H, 22, y, 12, 8800 + i * 37, [[230, 234, 240], [82, 208, 130]]);
+  }
+
+  const slice = (buf, sy) => buf.subarray(sy * W * 4, (sy + VIEW_H) * W * 4);
+  const st = new ScrollStitcher({ width: W, frameHeight: VIEW_H, pixelFormat: "rgba" });
+
+  assert.strictEqual(st.pushFrame(slice(docA, 0)).accepted, true);
+  assert.strictEqual(st.pushFrame(slice(docA, 120), { hwWheelDirection: "down" }).accepted, true);
+  assert.strictEqual(st.getPreviewHeight(), 420);
+
+  // Disjoint recycled view triggers lostOverlap / fastScrollWarning
+  const lost = st.pushFrame(slice(docB, 0), { hwWheelDirection: "down" });
+  assert.strictEqual(lost.accepted, false);
+  assert.strictEqual(lost.fastScrollWarning, true);
+  assert.strictEqual(lost.lostOverlap, true);
+
+  // User clicks "在此处续接" -> forceReanchorHere cleanly resets frontier & appends 2px divider + docB[0..VIEW_H)
+  const forced = st.forceReanchorHere(slice(docB, 0));
+  assert.strictEqual(forced.accepted, true);
+  assert.strictEqual(forced.forcedReanchor, true);
+  assert.strictEqual(forced.lostOverlap, false);
+  assert.strictEqual(forced.fastScrollWarning, false);
+  assert.strictEqual(st.getPreviewHeight(), 420 + 2 + VIEW_H);
+
+  // Subsequent normal scroll in docB resumes seamlessly!
+  const afterForce = st.pushFrame(slice(docB, 110), { hwWheelDirection: "down" });
+  assert.strictEqual(afterForce.accepted, true);
+  assert.strictEqual(afterForce.dy, 110);
+
+  const fin = st.finalize({ encodePng: false });
+  assert.strictEqual(fin.height, 420 + 2 + VIEW_H + 110);
+  // Verify section A top [0..420) and section B [422..422+410) match ground truth pixel-for-pixel
+  assert.strictEqual(compareBodyRegionIgnoringScrollbar(fin.rgba, 0, docA, 0, W, 420, 0), 0);
+  assert.strictEqual(compareBodyRegionIgnoringScrollbar(fin.rgba, 422, docB, 0, W, VIEW_H + 110, 0), 0);
+
+  return { height: fin.height, steps: fin.acceptedSteps };
+}
+
 (async () => {
   const t0 = Date.now();
   const r1 = testStickyHeaderFooterAndScrollbar();
@@ -587,7 +927,16 @@ function testOneWayUpwardLockAndStickyPeel() {
   const r7 = testOneWayUpwardLockAndStickyPeel();
   console.log("[PASS] 7. One-Way Upward Lock + Sticky Peel + Reverse Block ->", JSON.stringify(r7));
 
-  console.log(`ALL 7 SCROLL-STITCHER TEST SUITES PASSED in ${Date.now() - t0}ms!`);
+  const r8 = testWaterfallFloatingCapsuleAndMutatingColumns();
+  console.log("[PASS] 8. 5-Column Waterfall + 40% Floating Search Capsule + 2 Mutating Columns ->", JSON.stringify(r8));
+
+  const r9 = testLostOverlapScrollBackToReconnect();
+  console.log("[PASS] 9. Lost-Overlap Self-Healing Reconnect (Case A & Case B + Mutating Columns) ->", JSON.stringify(r9));
+
+  const r10 = testManualForceReanchorHereFallback();
+  console.log("[PASS] 10. Manual forceReanchorHere Continuation Fallback ->", JSON.stringify(r10));
+
+  console.log(`ALL 10 SCROLL-STITCHER TEST SUITES PASSED in ${Date.now() - t0}ms!`);
 })().catch((err) => {
   console.error("[FAIL] test-scroll-stitcher.cjs:", err);
   process.exit(1);

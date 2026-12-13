@@ -1754,6 +1754,8 @@ function stopWheelGovernorForSession(sess) {
     sess.govPingTimer = null;
   }
   if (sess) {
+    sess.govWanted = false;
+    sess.govRearming = false;
     sess.govActive = false;
     sess.govClamping = false;
   }
@@ -1761,6 +1763,61 @@ function stopWheelGovernorForSession(sess) {
     return screenDaemon.stopWheelGovernor().catch(() => {});
   }
   return Promise.resolve();
+}
+
+async function armWheelGovernorForSession(sess, { isRearm = false } = {}) {
+  if (
+    !sess ||
+    !sess.govWanted ||
+    !sess.speedController ||
+    sess.stopRequested ||
+    sess.finalizeRequested ||
+    scrollCaptureSession !== sess
+  ) {
+    return false;
+  }
+  const initRate = sess.speedController.currentRateDeltaPerSec;
+  sess.lastPushedGovRate = initRate;
+  const govRes = await screenDaemon
+    .startWheelGovernor({
+      targetX: sess.physRect.x + Math.floor(sess.physRect.w * 0.5),
+      targetY: sess.physRect.y + Math.floor(sess.physRect.h * 0.5),
+      ignorePid: process.pid,
+      rateDeltaPerSec: initRate,
+      panelRect: sess.panelPhysRect
+    })
+    .catch(() => null);
+
+  if (scrollCaptureSession !== sess || sess.stopRequested || sess.finalizeRequested || !sess.govWanted) {
+    if (govRes && govRes.ok && govRes.hookInstalled) {
+      screenDaemon.stopWheelGovernor().catch(() => {});
+    }
+    return false;
+  }
+
+  if (govRes && govRes.ok && govRes.hookInstalled) {
+    sess.govActive = true;
+    // StartWheelGovernor resets native cumulative counters -> reset our local baseline in sync!
+    sess.lastGovPassedAbs = 0;
+    sess.lastGovPassedSigned = 0;
+    if (!isRearm && typeof govRes.scrollLines === "number") {
+      const refinedRate = sess.speedController.applySystemScrollLines(govRes.scrollLines);
+      if (Math.abs(refinedRate - sess.lastPushedGovRate) / Math.max(1, sess.lastPushedGovRate) >= 0.05) {
+        sess.lastPushedGovRate = refinedRate;
+        screenDaemon.updateWheelGovernorRate(refinedRate);
+      }
+    }
+    if (!sess.govPingTimer) {
+      // Independent 500ms heartbeat keeps native 3500ms fail-open watchdog fed smoothly
+      sess.govPingTimer = setInterval(() => {
+        if (scrollCaptureSession === sess && sess.govActive && !sess.stopRequested && !sess.finalizeRequested) {
+          screenDaemon.pingWheelGovernor();
+        }
+      }, 500);
+    }
+    return true;
+  }
+  return false;
 }
 
 function abortScrollCaptureSyncCleanup() {
@@ -1832,6 +1889,9 @@ function serializeScrollSessionState(sess, includePreview = false) {
     reachedMaxHeight: Boolean(sess.stitcher.reachedMaxHeight),
     fastScrollWarning: Boolean(sess.fastScrollWarning),
     reverseScrollWarning: Boolean(sess.reverseScrollWarning),
+    lostOverlap: Boolean(sess.stitcher.lostOverlap),
+    reanchorReady: Boolean(sess.reanchorReady),
+    reanchorOffsetPx: Number(sess.reanchorOffsetPx || 0),
     speedGovernor: {
       enabled: !TEST_PORT,
       active: Boolean(sess.govActive),
@@ -1904,6 +1964,26 @@ async function captureRectFrameBgra(sess) {
     sess.lastGovPassedAbs = passedAbs;
     sess.lastGovPassedSigned = passedSigned;
     sess.govDroppedCount = Number(res.govDroppedCount || 0);
+
+    // Self-heal if native watchdog transiently unhooked mid-session (1s cooldown)
+    if (
+      sess.govWanted &&
+      res.govActive === false &&
+      !sess.stopRequested &&
+      !sess.finalizeRequested &&
+      !sess.govRearming
+    ) {
+      const now = Date.now();
+      if (now - (sess.lastGovRearmAt || 0) >= 1000) {
+        sess.lastGovRearmAt = now;
+        sess.govRearming = true;
+        armWheelGovernorForSession(sess, { isRearm: true })
+          .catch(() => false)
+          .finally(() => {
+            sess.govRearming = false;
+          });
+      }
+    }
   }
 
   const pixelBytes = sess.physRect.w * sess.physRect.h * 4;
@@ -1969,12 +2049,15 @@ async function runScrollCaptureLoop(sess) {
           ? sess.lastHwWheelDir
           : null;
 
-      // Instant reverse-wheel feedback even when page is clamped at top/bottom boundary
+      // Instant reverse-wheel feedback ONLY during normal recording (never while user rolls back to recover lostOverlap!)
       if (
         sess.stitcher.lockedDirection &&
         activeWheelDir &&
         activeWheelDir !== sess.stitcher.lockedDirection &&
-        !sess.reverseScrollWarning
+        !sess.reverseScrollWarning &&
+        !sess.fastScrollWarning &&
+        !sess.stitcher.lostOverlap &&
+        !sess.stitcher.reanchorState
       ) {
         sess.reverseScrollWarning = true;
         sess.fastScrollWarning = false;
@@ -1988,12 +2071,16 @@ async function runScrollCaptureLoop(sess) {
       const isMoving = motionMad > 1.35;
       if (isMoving) lastMotionAt = Date.now();
 
+      const inRecoveryState = Boolean(
+        sess.stitcher.lostOverlap || sess.stitcher.reanchorState || sess.fastScrollWarning
+      );
+
       const refBuf = sess.lastAcceptedBgra;
       const frontierMad = refBuf
         ? computeFrameMad(refBuf, probeBuf, sess.physRect.w, sess.physRect.h, { pixelFormat: "bgra" })
         : 999;
 
-      if (frontierMad < 1.22) {
+      if (!inRecoveryState && frontierMad < 1.22) {
         // Discard stale bottom-of-page / idle wheel ticks so they never skew a later gain segment
         if (!isMoving && Date.now() - lastMotionAt > 360 && sess.pendingStepPassedAbs > 0) {
           sess.pendingStepPassedAbs = 0;
@@ -2001,24 +2088,44 @@ async function runScrollCaptureLoop(sess) {
           if (sess.speedController) sess.speedController.resetSegment();
         }
         if (!isMoving && pendingThumbRefresh) {
-          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
-          if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
-          pendingThumbRefresh = false;
-          lastThumbAt = Date.now();
-          sendScrollProgressToRenderer(sess, true);
+          const now = Date.now();
+          const canvasPixels = sess.physRect.w * sess.stitcher.getPreviewHeight();
+          if (canvasPixels <= 1_800_000 || now - lastThumbAt >= 160) {
+            const thumb = sess.stitcher.getPreviewThumbnail({
+              maxWidth: 140,
+              maxHeight: 340,
+              compressionLevel: 1
+            });
+            if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
+            pendingThumbRefresh = false;
+            lastThumbAt = now;
+            sendScrollProgressToRenderer(sess, true);
+          }
         }
         continue;
+      }
+
+      if (inRecoveryState && !isMoving && sess.lastProcessedProbeBgra) {
+        const sameProbeMad = computeFrameMad(sess.lastProcessedProbeBgra, probeBuf, sess.physRect.w, sess.physRect.h, {
+          pixelFormat: "bgra"
+        });
+        if (sameProbeMad < 1.15) {
+          continue;
+        }
       }
 
       const bodyEst = Math.max(
         48,
         sess.physRect.h - sess.stitcher.stickyTop - sess.stitcher.stickyBottom
       );
-      const minStepDy = isMoving ? Math.max(16, Math.round(bodyEst * 0.24)) : 2;
+      const minStepDy = isMoving && !inRecoveryState ? Math.max(16, Math.round(bodyEst * 0.24)) : 2;
 
       const prevReverse = sess.reverseScrollWarning;
       const prevFast = sess.fastScrollWarning;
+      const prevReanchorReady = sess.reanchorReady;
+      const prevLostOverlap = Boolean(sess.stitcher.lostOverlap);
 
+      sess.lastProcessedProbeBgra = probeBuf;
       const pushRes = sess.stitcher.pushFrame(probeBuf, {
         pixelFormat: "bgra",
         hwWheelDirection: activeWheelDir,
@@ -2059,6 +2166,8 @@ async function runScrollCaptureLoop(sess) {
 
       sess.reverseScrollWarning = Boolean(pushRes.reverseScrollWarning);
       sess.fastScrollWarning = Boolean(pushRes.fastScrollWarning);
+      sess.reanchorReady = Boolean(pushRes.reanchorReady);
+      sess.reanchorOffsetPx = Number(pushRes.reanchorOffsetPx || 0);
 
       if (pushRes.accepted) {
         sess.lastAcceptedBgra = probeBuf;
@@ -2066,8 +2175,15 @@ async function runScrollCaptureLoop(sess) {
         sess.status = sess.reachedEnd ? "reached-end" : "recording";
 
         const now = Date.now();
-        if (!isMoving || now - lastThumbAt >= 95) {
-          const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
+        const canvasPixels = sess.physRect.w * sess.stitcher.getPreviewHeight();
+        const isLargeCanvas = canvasPixels > 1_800_000;
+        const thumbIntervalMs = isLargeCanvas ? 240 : 95;
+        if ((!isMoving && (!isLargeCanvas || now - lastThumbAt >= 160)) || now - lastThumbAt >= thumbIntervalMs) {
+          const thumb = sess.stitcher.getPreviewThumbnail({
+            maxWidth: 140,
+            maxHeight: 340,
+            compressionLevel: 1
+          });
           if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
           lastThumbAt = now;
           pendingThumbRefresh = false;
@@ -2079,6 +2195,8 @@ async function runScrollCaptureLoop(sess) {
       } else if (
         sess.reverseScrollWarning !== prevReverse ||
         sess.fastScrollWarning !== prevFast ||
+        sess.reanchorReady !== prevReanchorReady ||
+        Boolean(sess.stitcher.lostOverlap) !== prevLostOverlap ||
         pushRes.reachedEnd
       ) {
         if (pushRes.reachedEnd) {
@@ -2138,6 +2256,9 @@ async function startScrollCaptureSession(payload) {
       frameHeight: Math.round(physRect.h),
       scaleFactor: payload.scaleFactor || 1
     }),
+    govWanted: !TEST_PORT,
+    govRearming: false,
+    lastGovRearmAt: 0,
     govActive: false,
     govClamping: false,
     govDroppedCount: 0,
@@ -2160,8 +2281,11 @@ async function startScrollCaptureSession(payload) {
     finalizeRequested: false,
     fastScrollWarning: false,
     reverseScrollWarning: false,
+    reanchorReady: false,
+    reanchorOffsetPx: 0,
     reachedEnd: false,
     lastAcceptedBgra: null,
+    lastProcessedProbeBgra: null,
     latestPreviewDataUrl: "",
     finalized: null,
     loopPromise: null
@@ -2214,39 +2338,15 @@ async function startScrollCaptureSession(payload) {
 
     sess.stitcher.pushFrame(frame0, { pixelFormat: "bgra" });
     sess.lastAcceptedBgra = frame0;
-    const thumb0 = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
+    sess.lastProcessedProbeBgra = frame0;
+    const thumb0 = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340, compressionLevel: 1 });
     if (thumb0) sess.latestPreviewDataUrl = thumb0.dataUrl;
 
     // 2.5 Start scoped WH_MOUSE_LL pure pass-through / drop-excess scroll governor ONLY after Frame 0 succeeds
     // (explicitly disabled under --test-port so automated E2E never touches the developer's OS mouse hook!)
-    if (!TEST_PORT && sess.speedController) {
-      const initRate = sess.speedController.currentRateDeltaPerSec;
-      sess.lastPushedGovRate = initRate;
-      const govRes = await screenDaemon
-        .startWheelGovernor({
-          targetX: sess.physRect.x + Math.floor(sess.physRect.w * 0.5),
-          targetY: sess.physRect.y + Math.floor(sess.physRect.h * 0.5),
-          ignorePid: process.pid,
-          rateDeltaPerSec: initRate,
-          panelRect: sess.panelPhysRect
-        })
-        .catch(() => null);
-      if (govRes && govRes.ok && govRes.hookInstalled) {
-        sess.govActive = true;
-        if (typeof govRes.scrollLines === "number") {
-          const refinedRate = sess.speedController.applySystemScrollLines(govRes.scrollLines);
-          if (Math.abs(refinedRate - sess.lastPushedGovRate) / Math.max(1, sess.lastPushedGovRate) >= 0.05) {
-            sess.lastPushedGovRate = refinedRate;
-            screenDaemon.updateWheelGovernorRate(refinedRate);
-          }
-        }
-        // Independent 500ms heartbeat keeps native 1500ms fail-open watchdog fed smoothly
-        sess.govPingTimer = setInterval(() => {
-          if (scrollCaptureSession === sess && sess.govActive && !sess.stopRequested && !sess.finalizeRequested) {
-            screenDaemon.pingWheelGovernor();
-          }
-        }, 500);
-      }
+    sess.govWanted = !TEST_PORT && Boolean(sess.speedController);
+    if (sess.govWanted) {
+      await armWheelGovernorForSession(sess, { isRearm: false });
     }
 
     // 3. Register temporary global Enter (Finish) & Escape (Cancel) shortcuts while user scrolls underlying app
@@ -2261,6 +2361,34 @@ async function startScrollCaptureSession(payload) {
     await cleanupScrollNativeResources({ restoreSnipperInteractive: true });
     return { ok: false, error: err.message };
   }
+}
+
+async function forceReanchorActiveScrollCapture() {
+  const sess = scrollCaptureSession;
+  if (!sess || sess.finalized || sess.stopRequested || sess.finalizeRequested) {
+    return { ok: false, error: "no-active-scroll-session" };
+  }
+  const freshBuf = await captureRectFrameBgra(sess);
+  if (!freshBuf) {
+    return { ok: false, error: "capture-failed" };
+  }
+  const res = sess.stitcher.forceReanchorHere(freshBuf, { pixelFormat: "bgra" });
+  sess.lastAcceptedBgra = freshBuf;
+  sess.lastProcessedProbeBgra = freshBuf;
+  sess.fastScrollWarning = false;
+  sess.reverseScrollWarning = false;
+  sess.reanchorReady = false;
+  sess.reanchorOffsetPx = 0;
+  sess.reachedEnd = Boolean(res.reachedEnd);
+  sess.status = sess.reachedEnd ? "reached-end" : "recording";
+  sess.pendingStepPassedAbs = 0;
+  sess.pendingStepPassedSigned = 0;
+  if (sess.speedController) sess.speedController.resetSegment();
+
+  const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340, compressionLevel: 1 });
+  if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
+  sendScrollProgressToRenderer(sess, true);
+  return { ok: true, state: serializeScrollSessionState(sess, true) };
 }
 
 async function finalizeActiveScrollCapture() {
@@ -2283,13 +2411,15 @@ async function finalizeActiveScrollCapture() {
 
     // Capture one final resting frame check in case user scrolled a few pixels right before pressing Enter
     try {
-      const tailProbe = await captureRectFrameBgra(sess);
-      if (tailProbe && sess.lastAcceptedBgra) {
-        const tailMad = computeFrameMad(sess.lastAcceptedBgra, tailProbe, sess.physRect.w, sess.physRect.h, {
-          pixelFormat: "bgra"
-        });
-        if (tailMad >= 1.25) {
-          sess.stitcher.pushFrame(tailProbe, { pixelFormat: "bgra", minStepDy: 1 });
+      if (!sess.stitcher.lostOverlap) {
+        const tailProbe = await captureRectFrameBgra(sess);
+        if (tailProbe && sess.lastAcceptedBgra) {
+          const tailMad = computeFrameMad(sess.lastAcceptedBgra, tailProbe, sess.physRect.w, sess.physRect.h, {
+            pixelFormat: "bgra"
+          });
+          if (tailMad >= 1.25) {
+            sess.stitcher.pushFrame(tailProbe, { pixelFormat: "bgra", minStepDy: 1 });
+          }
         }
       }
     } catch {}
@@ -3402,6 +3532,7 @@ function setupIpcHandlers() {
 
   // Long Screenshot (Scrolling Capture) IPC
   ipcMain.handle("snipper-scroll-start", async (_e, payload) => await startScrollCaptureSession(payload));
+  ipcMain.handle("snipper-scroll-force-reanchor", async () => await forceReanchorActiveScrollCapture());
   ipcMain.handle("snipper-scroll-finalize", async () => await finalizeActiveScrollCapture());
   ipcMain.handle("snipper-scroll-deliver", async (_e, payload) =>
     await deliverActiveScrollCapture(payload?.action || "copy", {

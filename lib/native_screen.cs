@@ -15,8 +15,8 @@ using Accessibility;
 [assembly: AssemblyDescription("Hcut Native Screen Capture & Window Engine")]
 [assembly: AssemblyProduct("Hcut")]
 [assembly: AssemblyCompany("Hcut")]
-[assembly: AssemblyVersion("1.2.3.0")]
-[assembly: AssemblyFileVersion("1.2.3.0")]
+[assembly: AssemblyVersion("1.2.7.0")]
+[assembly: AssemblyFileVersion("1.2.7.0")]
 
 class NativeScreen {
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -291,9 +291,9 @@ class NativeScreen {
     const uint WM_APP_GOV_STOP = 0x8002;
     const uint WM_APP_GOV_RATE = 0x8003;
     const double GOV_WHEEL_DELTA = 120.0;
-    const double GOV_BUCKET_CAP = 210.0; // 1.75x notch: blocks 2-notch bursts while avoiding discrete quantization stall
+    const double GOV_BUCKET_CAP = 135.0; // 1.125x notch: single 120-notch passes at 0ms while blocking 2-notch Chromium fling bursts!
 
-    static readonly long s_govWatchdogTicks = (long)(Stopwatch.Frequency * 1.5);
+    static readonly long s_govWatchdogTicks = (Stopwatch.Frequency * 7) / 2; // 3.5s fail-open watchdog
     static readonly long s_govClampHysteresisTicks = (long)(Stopwatch.Frequency * 0.35);
     static uint s_govThreadId = 0;
     static readonly ManualResetEventSlim s_govThreadReady = new ManualResetEventSlim(false);
@@ -1321,7 +1321,7 @@ class NativeScreen {
                         }
                         bool installed = s_hMouseHook != IntPtr.Zero;
                         Interlocked.Exchange(ref s_govHookInstalled, installed ? 1 : 0);
-                        s_govActiveRate = Math.Max(30.0, Math.Min(2880.0, (double)Interlocked.Read(ref s_govRateDeltaPerSec)));
+                        s_govActiveRate = Math.Max(30.0, Math.Min(1080.0, (double)Interlocked.Read(ref s_govRateDeltaPerSec)));
                         s_govTokens = GOV_WHEEL_DELTA;
                         s_govLastRefillTs = Stopwatch.GetTimestamp();
                         if (installed) {
@@ -1342,7 +1342,7 @@ class NativeScreen {
                     }
                     if (msg.message == WM_APP_GOV_RATE) {
                         RefillGovTokensOnHookThread(Stopwatch.GetTimestamp());
-                        s_govActiveRate = Math.Max(30.0, Math.Min(2880.0, (double)Interlocked.Read(ref s_govRateDeltaPerSec)));
+                        s_govActiveRate = Math.Max(30.0, Math.Min(1080.0, (double)Interlocked.Read(ref s_govRateDeltaPerSec)));
                         continue;
                     }
                     if (msg.message == WM_TIMER) {
@@ -1456,7 +1456,7 @@ class NativeScreen {
                 );
             }
 
-            int clampedRate = Math.Max(30, Math.Min(2880, rateDeltaPerSec));
+            int clampedRate = Math.Max(30, Math.Min(1080, rateDeltaPerSec));
             Interlocked.Exchange(ref s_govRateDeltaPerSec, clampedRate);
             Interlocked.Exchange(ref s_govPanelRectPacked, PackRectAtomic(pL, pT, pR, pB));
             Interlocked.Exchange(ref s_govLastHeartbeatTs, Stopwatch.GetTimestamp());
@@ -1486,7 +1486,7 @@ class NativeScreen {
     }
 
     static void UpdateWheelGovRateNoReply(int rateDeltaPerSec) {
-        int clamped = Math.Max(30, Math.Min(2880, rateDeltaPerSec));
+        int clamped = Math.Max(30, Math.Min(1080, rateDeltaPerSec));
         Interlocked.Exchange(ref s_govRateDeltaPerSec, clamped);
         Interlocked.Exchange(ref s_govLastHeartbeatTs, Stopwatch.GetTimestamp());
         if (s_govThreadId != 0 && Volatile.Read(ref s_govHookInstalled) == 1) {

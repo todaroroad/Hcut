@@ -11,16 +11,15 @@
  */
 
 const WHEEL_DELTA = 120;
-// 1.75 * WHEEL_DELTA = 210 (< 240): strictly prevents 2 simultaneous 120-notches from bursting back-to-back,
-// while preserving fractional refill carryover between discrete hardware wheel ticks so sustained fast spins
-// hug ~97-100% of rateDeltaPerSec without discrete quantization stall!
-const DEFAULT_BUCKET_CAP = 210;
+// 1.125 * WHEEL_DELTA = 135: single 120-notch still passes at 0ms latency, while strictly blocking
+// back-to-back 2-notch bursts that trigger Chromium's exponential wheel-fling booster!
+const DEFAULT_BUCKET_CAP = 135;
 const WHEEL_PAGESCROLL_UINT = 0xffffffff;
 const DEFAULT_CLAMP_HYSTERESIS_MS = 350;
-const DEFAULT_WATCHDOG_MS = 1500;
+const DEFAULT_WATCHDOG_MS = 3500;
 const MIN_RATE_DELTA_PER_SEC = 30; // Allows down to 1 notch / 4s on tiny capture ROIs (never clamps upward!)
-const MAX_RATE_DELTA_PER_SEC = 2880; // 24 notches/sec hard ceiling
-const MAX_PIXEL_VEL_PER_SEC = 3400; // Hard visual & compositor safety ceiling (phys px/s)
+const MAX_RATE_DELTA_PER_SEC = 1080; // 9 notches/sec hard ceiling
+const MAX_PIXEL_VEL_PER_SEC = 1650; // Hard visual & compositor safety ceiling (phys px/s)
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -273,9 +272,15 @@ class ScrollSpeedController {
     } else {
       this.isPageScrollMode = false;
       this.scrollLines = Math.max(1, Math.round(n));
-      // Conservative initial gain estimate (slightly overestimates px/notch so cold start errs safe)
-      const est = Math.round(this.scrollLines * 48 * this.scaleFactor);
-      this.estimatedGainPxPerNotch = clamp(est, 96, 480);
+      if (this.frameHeight >= 800) {
+        // Conservative cold-start on tall/fullscreen browser ROIs so the very first flick doesn't overshoot
+        const est = Math.round(this.scrollLines * 68 * this.scaleFactor);
+        this.estimatedGainPxPerNotch = clamp(est, 120, 620);
+      } else {
+        // Conservative initial gain estimate (slightly overestimates px/notch so cold start errs safe)
+        const est = Math.round(this.scrollLines * 48 * this.scaleFactor);
+        this.estimatedGainPxPerNotch = clamp(est, 96, 480);
+      }
     }
     return this.recomputeRate();
   }
@@ -323,6 +328,19 @@ class ScrollSpeedController {
 
     const prevRate = this.currentRateDeltaPerSec;
     let gainUpdated = false;
+
+    // Emergency brake on fastScrollWarning (lost overlap): immediately tighten safetyScale & push lower rate!
+    if (fastScrollWarning && !reverseScrollWarning && !inPlaceChange) {
+      this.safetyScale = Math.max(0.30, this.safetyScale * 0.62);
+      this.resetSegment();
+      const nextRate = this.recomputeRate();
+      return {
+        rateDeltaPerSec: nextRate,
+        rateChanged: Math.abs(nextRate - prevRate) / Math.max(1, prevRate) >= 0.05,
+        gainUpdated: false,
+        estimatedGainPxPerNotch: Math.round(this.estimatedGainPxPerNotch)
+      };
+    }
 
     // Never calibrate gain on invalid/boundary/warning/stationary states!
     if (
@@ -413,10 +431,13 @@ class ScrollSpeedController {
     // 2x loop-period safety margin absorbs GC / BitBlt spikes + browser smooth-scroll acceleration
     const tEff = Math.max(0.075, this.emaLoopPeriodSec * 2.0);
     const vPxMax = Math.min(MAX_PIXEL_VEL_PER_SEC, (this.safeStepRatio * this.bodyHeight) / tEff);
-    const safeVPx = vPxMax * this.safetyScale;
-    const rawDeltaPerSec = (safeVPx / Math.max(24, this.estimatedGainPxPerNotch)) * WHEEL_DELTA;
+    const baseDeltaPerSec = Math.min(
+      MAX_RATE_DELTA_PER_SEC,
+      (vPxMax / Math.max(24, this.estimatedGainPxPerNotch)) * WHEEL_DELTA
+    );
+    const scaledDeltaPerSec = baseDeltaPerSec * this.safetyScale;
     this.currentRateDeltaPerSec = Math.round(
-      clamp(rawDeltaPerSec, MIN_RATE_DELTA_PER_SEC, MAX_RATE_DELTA_PER_SEC)
+      clamp(scaledDeltaPerSec, MIN_RATE_DELTA_PER_SEC, MAX_RATE_DELTA_PER_SEC)
     );
     return this.currentRateDeltaPerSec;
   }
@@ -436,8 +457,11 @@ class ScrollSpeedController {
 
 module.exports = {
   WHEEL_DELTA,
+  DEFAULT_BUCKET_CAP,
+  DEFAULT_WATCHDOG_MS,
   MIN_RATE_DELTA_PER_SEC,
   MAX_RATE_DELTA_PER_SEC,
+  MAX_PIXEL_VEL_PER_SEC,
   WheelTokenBucket,
   ScrollSpeedController
 };

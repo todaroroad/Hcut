@@ -3,6 +3,10 @@
 const assert = require("assert");
 const {
   WHEEL_DELTA,
+  DEFAULT_BUCKET_CAP,
+  DEFAULT_WATCHDOG_MS,
+  MAX_RATE_DELTA_PER_SEC,
+  MAX_PIXEL_VEL_PER_SEC,
   WheelTokenBucket,
   ScrollSpeedController
 } = require("../src/scroll-governor");
@@ -55,7 +59,7 @@ runSuite("2. Fast spin burst obeys ceiling envelope for 120 / 60 / 30 / 15 delta
       b.handleEvent({ delta: -deltaStep, pt: IN_TARGET });
     }
     const tel = b.getTelemetry();
-    const maxAllowed = 210 + (2.0 * rate) + 1e-3;
+    const maxAllowed = DEFAULT_BUCKET_CAP + (2.0 * rate) + 1e-3;
     assert.ok(tel.passedDeltaAbs <= maxAllowed, `deltaStep=${deltaStep}: passed=${tel.passedDeltaAbs} > maxAllowed=${maxAllowed}`);
     assert.ok(tel.passedDeltaAbs >= 0.90 * (2.0 * rate), `deltaStep=${deltaStep}: passed=${tel.passedDeltaAbs} too low (stalled)`);
     assert.ok(tel.droppedCount > 0, `deltaStep=${deltaStep}: expected drops`);
@@ -177,4 +181,62 @@ runSuite("6. Segmented gain calibration immunity (bottom dy=0, coasting tail, as
   assert.ok(c.currentRateDeltaPerSec < beforeBrakeRate, "Rate should drop immediately after >55% step");
 });
 
-console.log(`ALL 6 SCROLL-GOVERNOR TEST SUITES PASSED in ${Date.now() - tStart}ms!`);
+// 7. v1.2.7 Hardening: 135 bucket cap, 1080 max rate, 1650 px/s ceiling, tall-ROI cold start, fastScrollWarning emergency brake
+runSuite("7. v1.2.7 Hardening (135 cap blocks 2-notch burst, 1080/1650 ceilings, tall ROI cold start, fastScrollWarning brake)", () => {
+  assert.strictEqual(DEFAULT_BUCKET_CAP, 135);
+  assert.strictEqual(MAX_RATE_DELTA_PER_SEC, 1080);
+  assert.strictEqual(MAX_PIXEL_VEL_PER_SEC, 1650);
+  assert.strictEqual(DEFAULT_WATCHDOG_MS, 3500);
+
+  // Even after long idle fill to bucketCap=135, a back-to-back 2-notch burst (-120, -120 within 5ms) MUST drop the 2nd notch!
+  let now = 0;
+  const b = new WheelTokenBucket({ rateDeltaPerSec: 1080, nowMs: () => now });
+  b.start({ rateDeltaPerSec: 1080, targetRect: TARGET_RECT, panelRect: PANEL_RECT });
+  now += 500;
+  b.ping();
+  assert.strictEqual(b.handleEvent({ delta: -120, pt: IN_TARGET }).action, "pass");
+  now += 5;
+  assert.strictEqual(b.handleEvent({ delta: -120, pt: IN_TARGET }).action, "drop", "2nd notch in 5ms burst must be dropped to block Chromium wheel-fling");
+
+  // Rate clamping strictly caps at 1080 delta/s (9 notches/sec)
+  b.setRate(2880);
+  assert.strictEqual(b.rateDeltaPerSec, 1080);
+
+  // Tall fullscreen browser ROI (1440px @ 1.5x DPI, 3 lines) -> conservative cold-start gain 3*68*1.5 = 306, safe rate << 1080
+  const tallCtrl = new ScrollSpeedController({ frameHeight: 1440, scaleFactor: 1.5, scrollLines: 3 });
+  assert.strictEqual(tallCtrl.estimatedGainPxPerNotch, 306);
+  assert.ok(tallCtrl.currentRateDeltaPerSec <= 700, `Tall fullscreen ROI rate should start conservative, got ${tallCtrl.currentRateDeltaPerSec}`);
+  const effectiveVelPxPerSec = (tallCtrl.currentRateDeltaPerSec / WHEEL_DELTA) * tallCtrl.estimatedGainPxPerNotch;
+  assert.ok(effectiveVelPxPerSec <= MAX_PIXEL_VEL_PER_SEC + 10, `Expected cold-start px/s <= 1650, got ${effectiveVelPxPerSec}`);
+
+  // Even on a small-gain ROI pinned at 1080 ceiling, fastScrollWarning MUST immediately brake safetyScale & lower rate!
+  const fastCtrl = new ScrollSpeedController({ frameHeight: 900, scaleFactor: 1.0, scrollLines: 1 });
+  const preBrakeRate = fastCtrl.currentRateDeltaPerSec;
+  assert.strictEqual(preBrakeRate, 1080, `Expected pinned ceiling 1080 before brake, got ${preBrakeRate}`);
+
+  const brake1 = fastCtrl.onStitchObservation({
+    accepted: false,
+    dy: 0,
+    lockedDirection: "down",
+    fastScrollWarning: true,
+    reverseScrollWarning: false,
+    inPlaceChange: false
+  });
+  assert.ok(Math.abs(fastCtrl.safetyScale - 0.62) < 1e-6, `Expected safetyScale=0.62 after 1st brake, got ${fastCtrl.safetyScale}`);
+  assert.strictEqual(brake1.rateChanged, true, "Emergency brake MUST report rateChanged=true");
+  assert.ok(brake1.rateDeltaPerSec < preBrakeRate * 0.7, `Expected immediate drop below 70% of ceiling, got ${brake1.rateDeltaPerSec}`);
+
+  // Reverse warning or in-place animation must NOT trigger fast-scroll emergency brake
+  const scaleBeforeRev = fastCtrl.safetyScale;
+  fastCtrl.onStitchObservation({ accepted: false, dy: 0, lockedDirection: "down", fastScrollWarning: true, reverseScrollWarning: true });
+  fastCtrl.onStitchObservation({ accepted: false, dy: 0, lockedDirection: "down", fastScrollWarning: true, inPlaceChange: true });
+  assert.strictEqual(fastCtrl.safetyScale, scaleBeforeRev);
+
+  // Repeated fastScrollWarning clamps safely at floor 0.30
+  for (let i = 0; i < 6; i++) {
+    fastCtrl.onStitchObservation({ accepted: false, dy: 0, lockedDirection: "down", fastScrollWarning: true });
+  }
+  assert.strictEqual(fastCtrl.safetyScale, 0.30);
+});
+
+console.log(`ALL 7 SCROLL-GOVERNOR TEST SUITES PASSED in ${Date.now() - tStart}ms!`);

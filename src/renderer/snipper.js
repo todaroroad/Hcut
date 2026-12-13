@@ -65,6 +65,7 @@ const scrollThumbWrap = document.getElementById("scroll-thumb-wrap");
 const scrollThumbImg = document.getElementById("scroll-thumb-img");
 const scrollTallHint = document.getElementById("scroll-tall-hint");
 const scrollRecActions = document.getElementById("scroll-rec-actions");
+const btnScrollReanchor = document.getElementById("btn-scroll-reanchor");
 
 const scrollTrimModal = document.getElementById("scroll-trim-modal");
 const trimDimBadge = document.getElementById("trim-dim-badge");
@@ -298,6 +299,7 @@ function resetScrollUiAndTrimState() {
   trimState.lastTallHidden = null;
   trimState.perfVisualUpdateCount = 0;
   if (scrollPanel) scrollPanel.classList.add("hidden");
+  if (btnScrollReanchor) btnScrollReanchor.classList.add("hidden");
   if (scrollTrimModal) scrollTrimModal.classList.add("hidden");
   if (scrollThumbImg) scrollThumbImg.removeAttribute("src");
   if (trimMainImg) trimMainImg.removeAttribute("src");
@@ -4040,13 +4042,20 @@ function applyScrollUiState(st) {
   let pillCls = "scp-status scp-manual";
   let pillTxt = "请单向滚动页面";
   const govClamping = Boolean(st.speedGovernor?.clamping);
-  if (st.reverseScrollWarning) {
+  const isLost = Boolean(st.fastScrollWarning || st.lostOverlap);
+  const isReanchorReady = Boolean(st.reanchorReady);
+  const dirWord = st.lockedDirection === "up" ? "向上" : "向下";
+  const backWord = st.lockedDirection === "up" ? "向下" : "向上";
+
+  if (isReanchorReady) {
+    pillCls = "scp-status scp-end";
+    pillTxt = "已找回衔接位置";
+  } else if (isLost) {
     pillCls = "scp-status scp-warn";
-    const dirWord = st.lockedDirection === "up" ? "向上" : "向下";
+    pillTxt = "滚动过快，衔接中断";
+  } else if (st.reverseScrollWarning) {
+    pillCls = "scp-status scp-warn";
     pillTxt = `禁止回滚 · 请继续${dirWord}滚`;
-  } else if (st.fastScrollWarning) {
-    pillCls = "scp-status scp-warn";
-    pillTxt = "滚动过快，请稍放慢";
   } else if (st.reachedEnd || st.status === "reached-end") {
     pillCls = "scp-status scp-end";
     pillTxt = st.reachedMaxHeight ? "已达 30,000px 上限" : "已到尽头，可点完成";
@@ -4063,8 +4072,16 @@ function applyScrollUiState(st) {
   scrollStatusPill.className = pillCls;
   scrollStatusText.textContent = pillTxt;
 
+  if (btnScrollReanchor) {
+    btnScrollReanchor.classList.toggle("hidden", !(isLost && !isReanchorReady));
+  }
+
   if (scrollDirHint) {
-    if (st.reverseScrollWarning) {
+    if (isReanchorReady) {
+      scrollDirHint.textContent = `已找回衔接位置，继续${dirWord}滚动即可续录`;
+    } else if (isLost) {
+      scrollDirHint.textContent = `可${backWord}回滚找回衔接位，或点「在此处续接」`;
+    } else if (st.reverseScrollWarning) {
       scrollDirHint.textContent = "已忽略反向滚动，多截内容可在完成后上下裁切";
     } else if (govClamping) {
       scrollDirHint.textContent = "已自动锁定安全滚速防断层 · 继续同向滚动即可";
@@ -4126,6 +4143,7 @@ async function startLongScreenshotMode() {
   bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
   annoCtx.clearRect(0, 0, viewCssW + 4, viewCssH + 4);
   if (scrollTrimModal) scrollTrimModal.classList.add("hidden");
+  if (btnScrollReanchor) btnScrollReanchor.classList.add("hidden");
   scrollPanel.classList.remove("hidden");
   if (scrollRecActions) scrollRecActions.classList.remove("hidden");
   renderUi(true);
@@ -4160,6 +4178,20 @@ async function startLongScreenshotMode() {
       return;
     }
     if (res.state) applyScrollUiState(res.state);
+  } finally {
+    scrollBusy = false;
+  }
+}
+
+async function forceReanchorLongScreenshot() {
+  if (scrollBusy || phase !== "scrolling") return;
+  scrollBusy = true;
+  try {
+    const res = await ipcRenderer.invoke("snipper-scroll-force-reanchor");
+    if (res && res.ok && res.state) {
+      applyScrollUiState(res.state);
+      showSnipToast("已从当前位置续接，继续滚动即可", 1300);
+    }
   } finally {
     scrollBusy = false;
   }
@@ -4227,6 +4259,7 @@ scrollPanel?.addEventListener("mouseleave", () => {
   }
 });
 
+document.getElementById("btn-scroll-reanchor")?.addEventListener("click", () => forceReanchorLongScreenshot());
 document.getElementById("btn-scroll-done")?.addEventListener("click", () => completeLongScreenshotRecording());
 document.getElementById("btn-scroll-cancel")?.addEventListener("click", () => cancelLongScreenshot());
 document.getElementById("btn-scroll-copy")?.addEventListener("click", () => deliverLongScreenshot("copy"));

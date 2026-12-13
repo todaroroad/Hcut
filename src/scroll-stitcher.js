@@ -286,7 +286,8 @@ function generateThumbnailRgba(rgbaBuf, srcW, srcH, { maxWidth = 132, maxHeight 
 
 function encodeThumbnailDataUrl(rgbaBuf, srcW, srcH, opts = {}) {
   const thumb = generateThumbnailRgba(rgbaBuf, srcW, srcH, opts);
-  const pngBuffer = encodePngRgba(thumb.rgba, thumb.width, thumb.height, { compressionLevel: 2 });
+  const compressionLevel = typeof opts.compressionLevel === "number" ? opts.compressionLevel : 1;
+  const pngBuffer = encodePngRgba(thumb.rgba, thumb.width, thumb.height, { compressionLevel });
   return {
     width: thumb.width,
     height: thumb.height,
@@ -586,9 +587,25 @@ function estimateDominantBackgroundRgb(buf, width, y0, y1, xStart, xEnd) {
   };
 }
 
+const STRIP_COUNT = 8;
+
+function computeStripBounds(xStart, xEnd, stripCount = STRIP_COUNT) {
+  const innerW = Math.max(stripCount, xEnd - xStart);
+  const bounds = new Array(stripCount);
+  for (let s = 0; s < stripCount; s++) {
+    const sx0 = xStart + Math.floor((s * innerW) / stripCount);
+    const sx1 = Math.max(sx0 + 1, xStart + Math.floor(((s + 1) * innerW) / stripCount));
+    bounds[s] = { x0: sx0, x1: sx1 };
+  }
+  return bounds;
+}
+
 function extractBodyRowFeatures(rgbaBuf, width, bodyTop, bodyH, xStart, xEnd) {
-  const BUCKETS = 8;
+  const BUCKETS = STRIP_COUNT;
   const buckets = new Float32Array(bodyH * BUCKETS);
+  const stripHGrad = new Float32Array(bodyH * BUCKETS);
+  const stripVGrad = new Float32Array(bodyH * BUCKETS);
+  const stripIsAnchor = new Uint8Array(bodyH * BUCKETS);
   const hGrad = new Float32Array(bodyH);
   const vGrad = new Float32Array(bodyH);
   const activity = new Float32Array(bodyH);
@@ -596,6 +613,7 @@ function extractBodyRowFeatures(rgbaBuf, width, bodyTop, bodyH, xStart, xEnd) {
 
   const innerW = Math.max(BUCKETS, xEnd - xStart);
   const stepX = innerW > 640 ? 2 : 1;
+  const stripBounds = computeStripBounds(xStart, xEnd, BUCKETS);
   let anchorCount = 0;
 
   for (let r = 0; r < bodyH; r++) {
@@ -609,10 +627,14 @@ function extractBodyRowFeatures(rgbaBuf, width, bodyTop, bodyH, xStart, xEnd) {
     let vCount = 0;
 
     for (let b = 0; b < BUCKETS; b++) {
-      const bx0 = xStart + Math.floor((b * innerW) / BUCKETS);
-      const bx1 = Math.max(bx0 + 1, xStart + Math.floor(((b + 1) * innerW) / BUCKETS));
+      const bx0 = stripBounds[b].x0;
+      const bx1 = stripBounds[b].x1;
       let bLumaSum = 0;
       let bN = 0;
+      let bHSum = 0;
+      let bHCount = 0;
+      let bVSum = 0;
+      let bVCount = 0;
 
       for (let x = bx0; x < bx1; x += stepX) {
         const p = rowOff + x * 4;
@@ -624,23 +646,37 @@ function extractBodyRowFeatures(rgbaBuf, width, bodyTop, bodyH, xStart, xEnd) {
 
         if (x >= xStart + 2) {
           const pLeft = p - 8;
-          hSum +=
+          const hd =
             Math.abs(R - rgbaBuf[pLeft]) +
             Math.abs(G - rgbaBuf[pLeft + 1]) +
             Math.abs(B - rgbaBuf[pLeft + 2]);
-          hCount += 3;
+          bHSum += hd;
+          bHCount += 3;
         }
 
         if (r > 0) {
           const pUp = prevRowOff + x * 4;
-          vSum +=
+          const vd =
             Math.abs(R - rgbaBuf[pUp]) +
             Math.abs(G - rgbaBuf[pUp + 1]) +
             Math.abs(B - rgbaBuf[pUp + 2]);
-          vCount += 3;
+          bVSum += vd;
+          bVCount += 3;
         }
       }
-      buckets[r * BUCKETS + b] = bN > 0 ? bLumaSum / bN : 0;
+      const idx = r * BUCKETS + b;
+      buckets[idx] = bN > 0 ? bLumaSum / bN : 0;
+      const bHg = bHCount > 0 ? bHSum / bHCount : 0;
+      const bVg = bVCount > 0 ? bVSum / bVCount : 0;
+      stripHGrad[idx] = bHg;
+      stripVGrad[idx] = bVg;
+      if (bHg + bVg * 1.25 >= 2.1) {
+        stripIsAnchor[idx] = 1;
+      }
+      hSum += bHSum;
+      hCount += bHCount;
+      vSum += bVSum;
+      vCount += bVCount;
     }
 
     const hg = hCount > 0 ? hSum / hCount : 0;
@@ -655,7 +691,17 @@ function extractBodyRowFeatures(rgbaBuf, width, bodyTop, bodyH, xStart, xEnd) {
     }
   }
 
-  return { buckets, hGrad, vGrad, activity, isAnchor, anchorCount };
+  return {
+    buckets,
+    stripHGrad,
+    stripVGrad,
+    stripIsAnchor,
+    hGrad,
+    vGrad,
+    activity,
+    isAnchor,
+    anchorCount
+  };
 }
 
 /**
@@ -698,6 +744,8 @@ class ScrollStitcher {
     const { xStart, xEnd } = getTrimBounds(this.width, this.trimLeft, this.trimRight);
     this.xStart = xStart;
     this.xEnd = xEnd;
+    this.stripCount = STRIP_COUNT;
+    this.stripBounds = computeStripBounds(this.xStart, this.xEnd, this.stripCount);
     this.rowBytes = this.width * 4;
 
     const initialCapRows = Math.min(this.maxHeight, Math.max(this.frameHeight * 4, 2048));
@@ -709,11 +757,17 @@ class ScrollStitcher {
     this.acceptedScrollSteps = 0;
     this.firstFrame = null;
     this.lastAcceptedFrame = null;
+    this.lastAcceptedFeat = null;
 
     this.staticTopMask = new Uint8Array(this.frameHeight).fill(1);
     this.staticBottomMask = new Uint8Array(this.frameHeight).fill(1);
+    this.staticStripTopMask = Array.from({ length: STRIP_COUNT }, () => new Uint8Array(this.frameHeight).fill(1));
+    this.staticStripBottomMask = Array.from({ length: STRIP_COUNT }, () => new Uint8Array(this.frameHeight).fill(1));
     this.stickyTop = 0;
     this.stickyBottom = 0;
+    this.stripStickyTop = new Int32Array(STRIP_COUNT);
+    this.stripStickyBottom = new Int32Array(STRIP_COUNT);
+    this.stripFullStatic = new Uint8Array(STRIP_COUNT);
     this.appliedStickyTop = 0;
     this.appliedStickyBottom = 0;
     this.stickyInitialized = false;
@@ -723,6 +777,8 @@ class ScrollStitcher {
     this.reachedMaxHeight = false;
     this.fastScrollWarning = false;
     this.reverseScrollWarning = false;
+    this.lostOverlap = false;
+    this.reanchorState = null; // { frame, feat, offsetBeforeFrontier, bodyTop, bodyBottom }
     this.lockedDirection = null; // null -> locks to "down" or "up" on first accepted scroll step
     this.totalScrolledDy = 0;
     this.lastDy = 0;
@@ -751,6 +807,24 @@ class ScrollStitcher {
       return Math.min(this.maxHeight, this.writeY + this.appliedStickyTop);
     }
     return Math.min(this.maxHeight, this.writeY + this.appliedStickyBottom);
+  }
+
+  _getMaxNonFullStaticStripTop(stripStickyTop = this.stripStickyTop, stripFullStatic = this.stripFullStatic) {
+    let maxTop = this.stickyTop;
+    for (let s = 0; s < this.stripCount; s++) {
+      if (stripFullStatic && stripFullStatic[s]) continue;
+      if (stripStickyTop && stripStickyTop[s] > maxTop) maxTop = stripStickyTop[s];
+    }
+    return maxTop;
+  }
+
+  _getMaxNonFullStaticStripBottom(stripStickyBottom = this.stripStickyBottom, stripFullStatic = this.stripFullStatic) {
+    let maxBot = this.stickyBottom;
+    for (let s = 0; s < this.stripCount; s++) {
+      if (stripFullStatic && stripFullStatic[s]) continue;
+      if (stripStickyBottom && stripStickyBottom[s] > maxBot) maxBot = stripStickyBottom[s];
+    }
+    return maxBot;
   }
 
   _detectStickyCandidate(currFrame) {
@@ -831,77 +905,341 @@ class ScrollStitcher {
       refinedBottom = 0;
     }
 
+    // 2D Strip-Aware Static Overlay Mask (S = 8 vertical strips across [xStart, xEnd]):
+    // Catches partial-width floating search capsules / corner FABs without full-width peeling!
+    const maxStripSticky = Math.floor(H * 0.28);
+    const stripMadThresh = 2.8;
+    const maxFloatGap = Math.min(40, Math.floor(H * 0.12));
+    const nextStripTopMask = new Array(this.stripCount);
+    const nextStripBottomMask = new Array(this.stripCount);
+    const stripStickyTop = new Int32Array(this.stripCount);
+    const stripStickyBottom = new Int32Array(this.stripCount);
+    const stripFullStatic = new Uint8Array(this.stripCount);
+
+    for (let s = 0; s < this.stripCount; s++) {
+      const { x0: sx0, x1: sx1 } = this.stripBounds[s];
+      const sStepX = sx1 - sx0 > 96 ? 2 : 1;
+      const tMask = new Uint8Array(this.staticStripTopMask[s]);
+      const bMask = new Uint8Array(this.staticStripBottomMask[s]);
+
+      for (let y = 0; y < maxStripSticky; y++) {
+        if (tMask[y]) {
+          const m0 = rowRgbMadRgba(this.firstFrame, y, currFrame, y, W, sx0, sx1, sStepX);
+          const mP = rowRgbMadRgba(this.lastAcceptedFrame, y, currFrame, y, W, sx0, sx1, sStepX);
+          if (!(m0 < stripMadThresh && mP < stripMadThresh)) {
+            tMask[y] = 0;
+          }
+        }
+      }
+      for (let k = 0; k < maxStripSticky; k++) {
+        const y = H - 1 - k;
+        if (bMask[y]) {
+          const m0 = rowRgbMadRgba(this.firstFrame, y, currFrame, y, W, sx0, sx1, sStepX);
+          const mP = rowRgbMadRgba(this.lastAcceptedFrame, y, currFrame, y, W, sx0, sx1, sStepX);
+          if (!(m0 < stripMadThresh && mP < stripMadThresh)) {
+            bMask[y] = 0;
+          }
+        }
+      }
+
+      // Identify full-height static sidebars (static through the middle band too) so they don't inflate cut guards
+      let midStaticHits = 0;
+      let midProbes = 0;
+      const midSpan = H - 2 * maxStripSticky;
+      if (midSpan >= 16) {
+        for (let p = 0; p < 8; p++) {
+          const py = maxStripSticky + Math.floor(((p + 0.5) * midSpan) / 8);
+          if (py < 0 || py >= H) continue;
+          midProbes++;
+          const m0 = rowRgbMadRgba(this.firstFrame, py, currFrame, py, W, sx0, sx1, sStepX);
+          const mP = rowRgbMadRgba(this.lastAcceptedFrame, py, currFrame, py, W, sx0, sx1, sStepX);
+          if (m0 < stripMadThresh && mP < stripMadThresh) midStaticHits++;
+        }
+      }
+      if (midProbes >= 6 && midStaticHits >= midProbes - 1) {
+        stripFullStatic[s] = 1;
+      }
+
+      // Contiguous top run anchored at y=0
+      let rawSTop = 0;
+      while (rawSTop < maxStripSticky && tMask[rawSTop] === 1) rawSTop++;
+      let refSTop = rawSTop;
+      while (refSTop > 0) {
+        const u = measureRowUniformityAndMeanRgba(this.firstFrame, refSTop - 1, W, sx0, sx1);
+        const bgDist = (Math.abs(u.r - bodyBg.r) + Math.abs(u.g - bodyBg.g) + Math.abs(u.b - bodyBg.b)) / 3;
+        if (u.spread <= 2.4 && bgDist <= 2.6) refSTop--;
+        else break;
+      }
+      let sTop = refSTop;
+
+      // Also detect detached floating top capsule (e.g. position:fixed; top:12px with cards scrolling behind gap)
+      let scanY = rawSTop;
+      while (scanY < maxStripSticky) {
+        while (scanY < maxStripSticky && tMask[scanY] === 0) scanY++;
+        if (scanY >= maxStripSticky || scanY - rawSTop > maxFloatGap) break;
+        const runStart = scanY;
+        while (scanY < maxStripSticky && tMask[scanY] === 1) scanY++;
+        let runEnd = scanY;
+        while (runEnd > runStart) {
+          const u = measureRowUniformityAndMeanRgba(currFrame, runEnd - 1, W, sx0, sx1);
+          const bgDist = (Math.abs(u.r - bodyBg.r) + Math.abs(u.g - bodyBg.g) + Math.abs(u.b - bodyBg.b)) / 3;
+          if (u.spread <= 2.4 && bgDist <= 2.6) runEnd--;
+          else break;
+        }
+        if (runEnd - runStart >= 10) {
+          let nonBgRows = 0;
+          for (let ry = runStart; ry < runEnd; ry++) {
+            const u = measureRowUniformityAndMeanRgba(currFrame, ry, W, sx0, sx1);
+            const bgDist = (Math.abs(u.r - bodyBg.r) + Math.abs(u.g - bodyBg.g) + Math.abs(u.b - bodyBg.b)) / 3;
+            if (u.spread > 2.4 || bgDist > 2.6) nonBgRows++;
+          }
+          if (nonBgRows >= 4 && runEnd > sTop) {
+            sTop = runEnd;
+          }
+        }
+      }
+
+      // Contiguous bottom run anchored at y=H-1 + detached floating bottom element
+      let rawSBot = 0;
+      while (rawSBot < maxStripSticky && bMask[H - 1 - rawSBot] === 1) rawSBot++;
+      let refSBot = rawSBot;
+      while (refSBot > 0) {
+        const ry = H - refSBot;
+        const u = measureRowUniformityAndMeanRgba(currFrame, ry, W, sx0, sx1);
+        const bgDist = (Math.abs(u.r - bodyBg.r) + Math.abs(u.g - bodyBg.g) + Math.abs(u.b - bodyBg.b)) / 3;
+        if (u.spread <= 2.4 && bgDist <= 2.6) refSBot--;
+        else break;
+      }
+      let sBot = refSBot;
+
+      let scanK = rawSBot;
+      while (scanK < maxStripSticky) {
+        while (scanK < maxStripSticky && bMask[H - 1 - scanK] === 0) scanK++;
+        if (scanK >= maxStripSticky || scanK - rawSBot > maxFloatGap) break;
+        const runStart = scanK;
+        while (scanK < maxStripSticky && bMask[H - 1 - scanK] === 1) scanK++;
+        let runEnd = scanK;
+        while (runEnd > runStart) {
+          const ry = H - runEnd;
+          const u = measureRowUniformityAndMeanRgba(currFrame, ry, W, sx0, sx1);
+          const bgDist = (Math.abs(u.r - bodyBg.r) + Math.abs(u.g - bodyBg.g) + Math.abs(u.b - bodyBg.b)) / 3;
+          if (u.spread <= 2.4 && bgDist <= 2.6) runEnd--;
+          else break;
+        }
+        if (runEnd - runStart >= 10) {
+          let nonBgRows = 0;
+          for (let rk = runStart; rk < runEnd; rk++) {
+            const u = measureRowUniformityAndMeanRgba(currFrame, H - 1 - rk, W, sx0, sx1);
+            const bgDist = (Math.abs(u.r - bodyBg.r) + Math.abs(u.g - bodyBg.g) + Math.abs(u.b - bodyBg.b)) / 3;
+            if (u.spread > 2.4 || bgDist > 2.6) nonBgRows++;
+          }
+          if (nonBgRows >= 4 && runEnd > sBot) {
+            sBot = runEnd;
+          }
+        }
+      }
+
+      if (refinedTop === 0 && sTop < 8) sTop = 0;
+      if (refinedBottom === 0 && sBot < 8) sBot = 0;
+
+      if (this.stickyInitialized) {
+        sTop = Math.min(this.stripStickyTop[s], sTop);
+        sBot = Math.min(this.stripStickyBottom[s], sBot);
+      }
+
+      sTop = Math.max(refinedTop, sTop);
+      sBot = Math.max(refinedBottom, sBot);
+      if (H - sTop - sBot < Math.max(32, Math.floor(H * 0.25))) {
+        sTop = refinedTop;
+        sBot = refinedBottom;
+      }
+
+      nextStripTopMask[s] = tMask;
+      nextStripBottomMask[s] = bMask;
+      stripStickyTop[s] = sTop;
+      stripStickyBottom[s] = sBot;
+    }
+
     return {
       stickyTop: refinedTop,
       stickyBottom: refinedBottom,
       nextTopMask,
-      nextBottomMask
+      nextBottomMask,
+      stripStickyTop,
+      stripStickyBottom,
+      stripFullStatic,
+      nextStripTopMask,
+      nextStripBottomMask
     };
   }
 
-  _findDisplacement(prevFrame, currFrame, bodyTop, bodyBottom, prevFeatOpt = null, currFeatOpt = null) {
+  _findDisplacement(
+    prevFrame,
+    currFrame,
+    bodyTop,
+    bodyBottom,
+    prevFeatOpt = null,
+    currFeatOpt = null,
+    {
+      prevBodyTop = bodyTop,
+      currBodyTop = bodyTop,
+      stripStickyTop = this.stripStickyTop,
+      stripStickyBottom = this.stripStickyBottom
+    } = {}
+  ) {
     const bodyH = bodyBottom - bodyTop;
     if (bodyH < 24) return null;
 
-    const prevFeat = prevFeatOpt || extractBodyRowFeatures(prevFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
-    const currFeat = currFeatOpt || extractBodyRowFeatures(currFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+    const prevFeat =
+      prevFeatOpt || extractBodyRowFeatures(prevFrame, this.width, prevBodyTop, bodyH, this.xStart, this.xEnd);
+    const currFeat =
+      currFeatOpt || extractBodyRowFeatures(currFrame, this.width, currBodyTop, bodyH, this.xStart, this.xEnd);
+
+    const H = this.frameHeight;
+    const stickyBottom = Math.max(0, H - bodyBottom);
+    const S = this.stripCount;
+
+    // Per-strip valid row range inside [0, bodyH), masking partial-width floating capsules/FABs
+    const sTop = new Int32Array(S);
+    const sBot = new Int32Array(S);
+    for (let s = 0; s < S; s++) {
+      const stTop = stripStickyTop ? stripStickyTop[s] : bodyTop;
+      const stBot = stripStickyBottom ? stripStickyBottom[s] : stickyBottom;
+      let t = Math.max(0, stTop - bodyTop);
+      let b = Math.min(bodyH, bodyH - Math.max(0, stBot - stickyBottom));
+      if (b - t < Math.max(16, Math.floor(bodyH * 0.25))) {
+        t = 0;
+        b = bodyH;
+      }
+      sTop[s] = t;
+      sBot[s] = b;
+    }
+
+    let globalContentStrips = 0;
+    for (let s = 0; s < S; s++) {
+      let pa = 0;
+      let ca = 0;
+      for (let r = sTop[s]; r < sBot[s]; r++) {
+        const idx = r * S + s;
+        if (prevFeat.stripIsAnchor[idx]) pa++;
+        if (currFeat.stripIsAnchor[idx]) ca++;
+      }
+      if (pa >= 2 || ca >= 2) globalContentStrips++;
+    }
 
     const maxDy = Math.max(1, Math.floor(bodyH * this.maxScrollRatio));
     const minOvH = Math.max(14, Math.floor(bodyH * 0.13));
-    const BUCKETS = 8;
+    const hasRichAnchors = prevFeat.anchorCount >= 10 || currFeat.anchorCount >= 10;
+    const minRequiredAnchors = hasRichAnchors
+      ? 4
+      : Math.min(2, Math.min(prevFeat.anchorCount, currFeat.anchorCount));
+    const minStripAnchors = hasRichAnchors ? 2 : 1;
+    const coarseRowStep = bodyH > 640 ? 2 : 1;
 
-    const minRequiredAnchors =
-      prevFeat.anchorCount >= 10 || currFeat.anchorCount >= 10
-        ? 4
-        : Math.min(2, Math.min(prevFeat.anchorCount, currFeat.anchorCount));
-
+    // Stage 1: Coarse search with 8-strip trimmed consensus (immune to 1-2 mutated columns + partial floating bars)
     const coarseList = [];
+    const stripCoarseScores = new Float64Array(S);
+    const stripCoarseAnchored = new Uint8Array(S);
+    const stripCoarseUnion = new Int32Array(S);
+    const stripCoarseBg = new Float64Array(S);
+    const stripCoarseActive = new Uint8Array(S);
+
     for (let dy = 1; dy <= maxDy; dy++) {
       const ovH = bodyH - dy;
       if (ovH < minOvH) break;
+      const minStripOv = Math.max(8, Math.floor(Math.min(ovH, minOvH) * 0.5));
 
-      let anchorDiffSum = 0;
-      let bgDiffSum = 0;
-      let anchorUnion = 0;
-      let anchorBoth = 0;
+      let anchoredCount = 0;
+      let activeCount = 0;
 
-      for (let i = 0; i < ovH; i++) {
-        const pr = dy + i;
-        const cr = i;
-        const pAnc = prevFeat.isAnchor[pr];
-        const cAnc = currFeat.isAnchor[cr];
+      for (let s = 0; s < S; s++) {
+        stripCoarseActive[s] = 0;
+        stripCoarseAnchored[s] = 0;
+        const iStart = sTop[s];
+        const iEnd = Math.min(ovH, sBot[s] - dy);
+        if (iEnd - iStart < minStripOv) continue;
 
-        const pBase = pr * BUCKETS;
-        const cBase = cr * BUCKETS;
-        let bDiff = 0;
-        for (let b = 0; b < BUCKETS; b++) {
-          bDiff += Math.abs(prevFeat.buckets[pBase + b] - currFeat.buckets[cBase + b]);
+        let ancDiffSum = 0;
+        let bgDiffSum = 0;
+        let ancUnion = 0;
+        let ancBoth = 0;
+        let sampled = 0;
+
+        for (let i = iStart; i < iEnd; i += coarseRowStep) {
+          const pIdx = (dy + i) * S + s;
+          const cIdx = i * S + s;
+          const pAnc = prevFeat.stripIsAnchor[pIdx];
+          const cAnc = currFeat.stripIsAnchor[cIdx];
+          const bDiff = Math.abs(prevFeat.buckets[pIdx] - currFeat.buckets[cIdx]);
+          sampled++;
+
+          if (pAnc || cAnc) {
+            ancUnion++;
+            if (pAnc && cAnc) ancBoth++;
+            const gDiff =
+              Math.abs(prevFeat.stripHGrad[pIdx] - currFeat.stripHGrad[cIdx]) * 1.45 +
+              Math.abs(prevFeat.stripVGrad[pIdx] - currFeat.stripVGrad[cIdx]) * 1.05;
+            ancDiffSum += bDiff + gDiff;
+          } else {
+            bgDiffSum += bDiff * 0.35;
+          }
         }
-        bDiff *= 0.125;
+        if (sampled === 0) continue;
 
-        if (pAnc || cAnc) {
-          anchorUnion++;
-          if (pAnc && cAnc) anchorBoth++;
-          const gDiff =
-            Math.abs(prevFeat.hGrad[pr] - currFeat.hGrad[cr]) * 1.45 +
-            Math.abs(prevFeat.vGrad[pr] - currFeat.vGrad[cr]) * 1.05;
-          anchorDiffSum += bDiff + gDiff;
-        } else {
-          bgDiffSum += bDiff * 0.35;
+        const bgScore = bgDiffSum / sampled;
+        stripCoarseBg[s] = bgScore;
+        stripCoarseUnion[s] = ancUnion;
+
+        if (ancUnion >= minStripAnchors) {
+          const ancScore = ancDiffSum / ancUnion;
+          const mismatchPenalty = (1 - ancBoth / ancUnion) * 16.0;
+          stripCoarseScores[s] = ancScore + bgScore + mismatchPenalty;
+          stripCoarseAnchored[s] = 1;
+          stripCoarseActive[s] = 1;
+          anchoredCount++;
+          activeCount++;
+        } else if (bgScore > 2.5) {
+          // Solid-color mismatch strip (e.g. uniform white -> dark jump)
+          stripCoarseScores[s] = bgScore + 12.0;
+          stripCoarseActive[s] = 1;
+          activeCount++;
         }
       }
 
-      // Guard against white-on-white / blank-margin false alignment when the document actually contains text!
-      if (minRequiredAnchors > 0 && anchorUnion < minRequiredAnchors) {
-        continue;
+      if (minRequiredAnchors > 0) {
+        if (anchoredCount === 0) continue;
+        if (hasRichAnchors && globalContentStrips >= 5 && anchoredCount < 4) continue;
       }
+      if (activeCount === 0) continue;
 
-      const anchorScore = anchorUnion > 0 ? anchorDiffSum / anchorUnion : bgDiffSum / ovH + 12.0;
-      const bgScore = bgDiffSum / ovH;
-      const mismatchPenalty = anchorUnion > 0 ? (1 - anchorBoth / anchorUnion) * 16.0 : 8.0;
-      const coarseScore = anchorScore + bgScore + mismatchPenalty;
+      const activeScores = [];
+      for (let s = 0; s < S; s++) {
+        if (stripCoarseActive[s]) {
+          activeScores.push({
+            score: stripCoarseScores[s],
+            anchored: stripCoarseAnchored[s],
+            union: stripCoarseUnion[s]
+          });
+        }
+      }
+      activeScores.sort((a, b) => a.score - b.score);
 
-      coarseList.push({ dy, coarseScore, anchorUnion, anchorBoth });
+      const inlierK =
+        activeScores.length >= 5
+          ? Math.max(4, Math.floor(activeScores.length * 0.625))
+          : Math.max(1, Math.ceil(activeScores.length * 0.625));
+      let sumScore = 0;
+      let inlierAncUnion = 0;
+      for (let k = 0; k < inlierK; k++) {
+        sumScore += activeScores[k].score;
+        inlierAncUnion += activeScores[k].union;
+      }
+      if (minRequiredAnchors > 0 && inlierAncUnion < Math.min(minRequiredAnchors, 4)) continue;
+
+      const trimmedMean = sumScore / inlierK;
+      const maxOutlier = activeScores[activeScores.length - 1].score;
+      const coarseScore = trimmedMean + Math.min(maxOutlier, 30.0) * 0.08;
+      coarseList.push({ dy, coarseScore });
     }
 
     if (coarseList.length === 0) {
@@ -911,7 +1249,7 @@ class ScrollStitcher {
     coarseList.sort((a, b) => a.coarseScore - b.coarseScore);
 
     const fineDySet = new Set();
-    const topK = Math.min(12, coarseList.length);
+    const topK = Math.min(14, coarseList.length);
     for (let k = 0; k < topK; k++) {
       const cDy = coarseList[k].dy;
       for (let d = cDy - 1; d <= cDy + 1; d++) {
@@ -921,61 +1259,144 @@ class ScrollStitcher {
       }
     }
 
-    const stepX = (this.xEnd - this.xStart) > 520 ? 2 : 1;
-    let best = null;
-
-    for (const dy of fineDySet) {
+    // Stage 2: Fine 8-strip RGB MAD trimmed-consensus evaluator (lowest 5-of-8 active strips)
+    const evaluateFineAtDy = (dy) => {
       const ovH = bodyH - dy;
-      let anchorMadSum = 0;
-      let anchorRows = 0;
-      let anchorBoth = 0;
-      let allMadSum = 0;
-      let allRows = 0;
+      const bgRowStride = ovH > 180 ? 2 : 1;
+      const anchorRowStride = ovH > 600 ? 2 : 1;
+      const minStripOv = Math.max(8, Math.floor(Math.min(ovH, minOvH) * 0.5));
+      const stripEntries = [];
 
-      const rowStride = ovH > 180 ? 2 : 1;
-      for (let i = 0; i < ovH; i++) {
-        const pr = dy + i;
-        const cr = i;
-        const isAnc = prevFeat.isAnchor[pr] || currFeat.isAnchor[cr];
-        if (prevFeat.isAnchor[pr] && currFeat.isAnchor[cr]) anchorBoth++;
+      for (let s = 0; s < S; s++) {
+        const iStart = sTop[s];
+        const iEnd = Math.min(ovH, sBot[s] - dy);
+        if (iEnd - iStart < minStripOv) continue;
 
-        if (!isAnc && (i % rowStride !== 0)) continue;
+        const { x0: sx0, x1: sx1 } = this.stripBounds[s];
+        const stripW = sx1 - sx0;
+        const sStepX = stripW > 180 ? 3 : stripW > 72 ? 2 : 1;
 
-        const rMad = rowRgbMadRgba(
-          prevFrame,
-          bodyTop + pr,
-          currFrame,
-          bodyTop + cr,
-          this.width,
-          this.xStart,
-          this.xEnd,
-          stepX
-        );
-        allMadSum += rMad;
-        allRows++;
-        if (isAnc) {
-          anchorMadSum += rMad;
-          anchorRows++;
+        let sAnchorMadSum = 0;
+        let sAnchorRows = 0;
+        let sAnchorBoth = 0;
+        let sAllMadSum = 0;
+        let sAllRows = 0;
+
+        for (let i = iStart; i < iEnd; i++) {
+          const pr = dy + i;
+          const cr = i;
+          const pAnc = prevFeat.stripIsAnchor[pr * S + s];
+          const cAnc = currFeat.stripIsAnchor[cr * S + s];
+          const isAnc = pAnc || cAnc;
+          const relI = i - iStart;
+
+          if (isAnc) {
+            if (anchorRowStride > 1 && (relI % anchorRowStride !== 0)) continue;
+            if (pAnc && cAnc) sAnchorBoth++;
+          } else if (relI % bgRowStride !== 0) {
+            continue;
+          }
+
+          const rMad = rowRgbMadRgba(
+            prevFrame,
+            prevBodyTop + pr,
+            currFrame,
+            currBodyTop + cr,
+            this.width,
+            sx0,
+            sx1,
+            sStepX
+          );
+          sAllMadSum += rMad;
+          sAllRows++;
+          if (isAnc) {
+            sAnchorMadSum += rMad;
+            sAnchorRows++;
+          }
         }
+
+        if (sAllRows === 0) continue;
+        const sOverallMad = sAllMadSum / sAllRows;
+        const sAnchorMad = sAnchorRows > 0 ? sAnchorMadSum / sAnchorRows : sOverallMad;
+        const sOverlapPenalty =
+          dy > 0 && sAnchorRows > 0 ? Math.max(0, 0.45 - sAnchorBoth / sAnchorRows) * 20 : 0;
+        const sVerifyScore =
+          (sAnchorRows > 0 ? sAnchorMad * 0.74 + sOverallMad * 0.26 : sOverallMad) + sOverlapPenalty;
+
+        stripEntries.push({
+          s,
+          sVerifyScore,
+          sAnchorMad,
+          sOverallMad,
+          sAnchorRows,
+          sAnchorBoth
+        });
       }
 
-      if (minRequiredAnchors > 0 && anchorRows < minRequiredAnchors) continue;
+      if (stripEntries.length === 0) return null;
 
-      const overallMad = allRows > 0 ? allMadSum / allRows : 999;
-      const anchorMad = anchorRows > 0 ? anchorMadSum / anchorRows : overallMad;
-      const overlapRatioPenalty = anchorRows > 0 ? Math.max(0, 0.45 - anchorBoth / anchorRows) * 20 : 0;
-      const verifyScore = (anchorRows > 0 ? anchorMad * 0.74 + overallMad * 0.26 : overallMad) + overlapRatioPenalty;
+      const anchored = stripEntries.filter((st) => st.sAnchorRows >= minStripAnchors);
+      const solidMismatch = stripEntries.filter(
+        (st) => st.sAnchorRows < minStripAnchors && st.sOverallMad > 4.0
+      );
+      const active = anchored.length > 0 ? anchored.concat(solidMismatch) : stripEntries;
 
-      if (!best || verifyScore < best.verifyScore) {
-        best = {
-          dy,
-          ovH,
-          verifyScore,
-          anchorMad,
-          overallMad,
-          anchorRows,
-          anchorBoth
-        };
+      if (dy > 0 && minRequiredAnchors > 0) {
+        if (anchored.length === 0) return null;
+        if (hasRichAnchors && globalContentStrips >= 5 && anchored.length < 4) return null;
+      }
+
+      active.sort((a, b) => a.sVerifyScore - b.sVerifyScore);
+      const inlierK =
+        active.length >= 5
+          ? Math.max(4, Math.floor(active.length * 0.625))
+          : Math.max(1, Math.ceil(active.length * 0.625));
+
+      let sumVerify = 0;
+      let sumAncMad = 0;
+      let sumAllMad = 0;
+      let inlierAncRows = 0;
+      let inlierAncBoth = 0;
+      let inlierAnchoredStrips = 0;
+
+      for (let k = 0; k < inlierK; k++) {
+        const st = active[k];
+        sumVerify += st.sVerifyScore;
+        sumAncMad += st.sAnchorMad;
+        sumAllMad += st.sOverallMad;
+        inlierAncRows += st.sAnchorRows;
+        inlierAncBoth += st.sAnchorBoth;
+        if (st.sAnchorRows >= minStripAnchors) inlierAnchoredStrips++;
+      }
+
+      if (dy > 0 && minRequiredAnchors > 0) {
+        if (inlierAncRows < minRequiredAnchors) return null;
+        if (hasRichAnchors && globalContentStrips >= 5 && inlierAnchoredStrips < 4) return null;
+      }
+
+      const trimmedVerify = sumVerify / inlierK;
+      const maxOutlierScore = active[active.length - 1].sVerifyScore;
+      const tieBreaker = Math.min(maxOutlierScore, 25.0) * 0.08;
+      const verifyScore = trimmedVerify + tieBreaker;
+
+      return {
+        dy,
+        ovH,
+        verifyScore,
+        anchorMad: sumAncMad / inlierK,
+        overallMad: sumAllMad / inlierK,
+        anchorRows: inlierAncRows,
+        anchorBoth: inlierAncBoth,
+        inlierCount: inlierK,
+        activeStripCount: active.length
+      };
+    };
+
+    let best = null;
+    for (const dy of fineDySet) {
+      const cand = evaluateFineAtDy(dy);
+      if (cand && (!best || cand.verifyScore < best.verifyScore)) {
+        best = cand;
       }
     }
 
@@ -983,39 +1404,16 @@ class ScrollStitcher {
       return { valid: false, reason: "no-fine-match", prevFeat, currFeat };
     }
 
-    // Measure dy = 0 (stationary / in-place animation like blinking cursor or spinner) on the exact same body band.
-    // A genuine scroll MUST fit significantly better at best.dy than at dy = 0!
-    let zeroAnchorMadSum = 0;
-    let zeroAnchorRows = 0;
-    let zeroAllMadSum = 0;
-    let zeroAllRows = 0;
-    const zeroStride = bodyH > 180 ? 2 : 1;
-    for (let r = 0; r < bodyH; r++) {
-      const isAnc = prevFeat.isAnchor[r] || currFeat.isAnchor[r];
-      if (!isAnc && (r % zeroStride !== 0)) continue;
-      const rMad = rowRgbMadRgba(
-        prevFrame,
-        bodyTop + r,
-        currFrame,
-        bodyTop + r,
-        this.width,
-        this.xStart,
-        this.xEnd,
-        stepX
-      );
-      zeroAllMadSum += rMad;
-      zeroAllRows++;
-      if (isAnc) {
-        zeroAnchorMadSum += rMad;
-        zeroAnchorRows++;
-      }
-    }
-    const zeroOverallMad = zeroAllRows > 0 ? zeroAllMadSum / zeroAllRows : 999;
-    const zeroAnchorMad = zeroAnchorRows > 0 ? zeroAnchorMadSum / zeroAnchorRows : zeroOverallMad;
-    const zeroVerifyScore = zeroAnchorRows > 0 ? zeroAnchorMad * 0.74 + zeroOverallMad * 0.26 : zeroOverallMad;
+    // Measure dy = 0 using the EXACT same 8-strip trimmed consensus (handles stationary hover / video autoplay cleanly!)
+    const zeroEval = evaluateFineAtDy(0);
+    const zeroVerifyScore = zeroEval ? zeroEval.verifyScore : 999;
 
-    // If dy=0 already matches better (or nearly as well) as best.dy, the page did NOT scroll (in-place UI animation!)
-    if (zeroVerifyScore <= best.verifyScore + 2.2 || best.verifyScore > zeroVerifyScore * 0.62) {
+    // Only classify as stationary in-place animation when dy=0 genuinely matches on the consensus strips
+    // AND beats (or rivals) best.dy; never misclassify completely disjoint frames (high zeroVerifyScore) as in-place!
+    if (
+      zeroVerifyScore <= Math.min(this.rejectMadThreshold, 13.5) &&
+      (zeroVerifyScore <= best.verifyScore + 2.2 || best.verifyScore > zeroVerifyScore * 0.62)
+    ) {
       return {
         valid: false,
         inPlaceChange: true,
@@ -1037,37 +1435,105 @@ class ScrollStitcher {
 
     return {
       valid: !rejected,
+      zeroVerifyScore,
       ...best,
       prevFeat,
       currFeat
     };
   }
 
-  _selectMinimumEnergyCutRow(prevFrame, currFrame, bodyTop, dy, ovH, prevFeat, currFeat) {
+  _selectMinimumEnergyCutRow(
+    prevFrame,
+    currFrame,
+    bodyTop,
+    dy,
+    ovH,
+    prevFeat,
+    currFeat,
+    {
+      prevBodyTop = bodyTop,
+      currBodyTop = bodyTop,
+      stripStickyTop = this.stripStickyTop,
+      stripStickyBottom = this.stripStickyBottom,
+      stripFullStatic = this.stripFullStatic,
+      stickyBottom = this.stickyBottom
+    } = {}
+  ) {
+    const H = this.frameHeight;
+    const S = this.stripCount;
     const margin = ovH >= 12 ? Math.min(4, ovH >> 3) : 0;
-    const kStart = margin;
-    const kEnd = Math.max(kStart + 1, ovH - margin);
-    const mid = ovH * 0.5;
 
+    // Keep stitch cut strictly below partial-width floating top capsules and above floating bottom widgets when ovH permits!
+    const maxNonFullTop = this._getMaxNonFullStaticStripTop(stripStickyTop, stripFullStatic);
+    const maxNonFullBot = this._getMaxNonFullStaticStripBottom(stripStickyBottom, stripFullStatic);
+    const topGuard = Math.max(0, maxNonFullTop - bodyTop);
+    const botGuard = Math.max(0, maxNonFullBot - stickyBottom);
+
+    let kStart = Math.max(margin, topGuard);
+    let kEnd = Math.min(ovH - margin, ovH - botGuard);
+    if (kEnd <= kStart) {
+      if (ovH - margin > Math.max(margin, topGuard)) {
+        kStart = Math.max(margin, topGuard);
+        kEnd = ovH - margin;
+      } else {
+        kStart = margin;
+        kEnd = Math.max(kStart + 1, ovH - margin);
+      }
+    }
+
+    const mid = (kStart + kEnd) * 0.5;
     let bestK = Math.floor(mid);
     let bestEnergy = Infinity;
 
     for (let k = kStart; k < kEnd; k++) {
       const pr = dy + k;
       const cr = k;
-      const seamMad = rowRgbMadRgba(
-        prevFrame,
-        bodyTop + pr,
-        currFrame,
-        bodyTop + cr,
-        this.width,
-        this.xStart,
-        this.xEnd,
-        2
-      );
-      const gradEnergy =
-        (prevFeat.hGrad[pr] + currFeat.hGrad[cr]) +
-        (prevFeat.vGrad[pr] + currFeat.vGrad[cr]) * 1.65;
+      const pyAbs = bodyTop + pr;
+      const cyAbs = bodyTop + cr;
+
+      let seamMadSum = 0;
+      let gradSum = 0;
+      let activeStrips = 0;
+
+      for (let s = 0; s < S; s++) {
+        const stTop = stripStickyTop ? stripStickyTop[s] : bodyTop;
+        const stBot = stripStickyBottom ? stripStickyBottom[s] : stickyBottom;
+        if (pyAbs < stTop || cyAbs < stTop || pyAbs >= H - stBot || cyAbs >= H - stBot) {
+          continue;
+        }
+        const { x0: sx0, x1: sx1 } = this.stripBounds[s];
+        const sMad = rowRgbMadRgba(prevFrame, prevBodyTop + pr, currFrame, currBodyTop + cr, this.width, sx0, sx1, 2);
+        const pIdx = pr * S + s;
+        const cIdx = cr * S + s;
+        const gE =
+          (prevFeat.stripHGrad[pIdx] + currFeat.stripHGrad[cIdx]) +
+          (prevFeat.stripVGrad[pIdx] + currFeat.stripVGrad[cIdx]) * 1.65;
+        seamMadSum += sMad;
+        gradSum += gE;
+        activeStrips++;
+      }
+
+      let seamMad;
+      let gradEnergy;
+      if (activeStrips > 0) {
+        seamMad = seamMadSum / activeStrips;
+        gradEnergy = gradSum / activeStrips;
+      } else {
+        seamMad = rowRgbMadRgba(
+          prevFrame,
+          prevBodyTop + pr,
+          currFrame,
+          currBodyTop + cr,
+          this.width,
+          this.xStart,
+          this.xEnd,
+          2
+        );
+        gradEnergy =
+          (prevFeat.hGrad[pr] + currFeat.hGrad[cr]) +
+          (prevFeat.vGrad[pr] + currFeat.vGrad[cr]) * 1.65;
+      }
+
       const centerBias = Math.abs(k - mid) * 0.0018;
       const energy = gradEnergy + seamMad * 8.5 + centerBias;
 
@@ -1080,11 +1546,380 @@ class ScrollStitcher {
     return { kBest: bestK, cutEnergy: bestEnergy };
   }
 
+  _tryMatchAgainstCanvasTail(curr, currFeat, bodyTop, bodyBottom, stickyCand, direction, wantReverse = false) {
+    const bodyH = bodyBottom - bodyTop;
+    if (this.acceptedScrollSteps <= 0 || this.writeY < bodyH) return null;
+
+    const optsBase = {
+      stripStickyTop: stickyCand.stripStickyTop,
+      stripStickyBottom: stickyCand.stripStickyBottom
+    };
+
+    if (direction === "down") {
+      if (stickyCand.stickyBottom !== this.appliedStickyBottom) return null;
+      const tailBodyTop = this.writeY - bodyH;
+      if (!wantReverse) {
+        return this._findDisplacement(this.canvasBuf, curr, bodyTop, bodyBottom, null, currFeat, {
+          ...optsBase,
+          prevBodyTop: tailBodyTop,
+          currBodyTop: bodyTop
+        });
+      }
+      return this._findDisplacement(curr, this.canvasBuf, bodyTop, bodyBottom, currFeat, null, {
+        ...optsBase,
+        prevBodyTop: bodyTop,
+        currBodyTop: tailBodyTop
+      });
+    }
+
+    if (direction === "up") {
+      if (stickyCand.stickyTop !== this.appliedStickyTop) return null;
+      if (!wantReverse) {
+        return this._findDisplacement(curr, this.canvasBuf, bodyTop, bodyBottom, currFeat, null, {
+          ...optsBase,
+          prevBodyTop: bodyTop,
+          currBodyTop: 0
+        });
+      }
+      return this._findDisplacement(this.canvasBuf, curr, bodyTop, bodyBottom, null, currFeat, {
+        ...optsBase,
+        prevBodyTop: 0,
+        currBodyTop: bodyTop
+      });
+    }
+
+    return null;
+  }
+
+  _commitStickyCandidate(stickyCand) {
+    if (!stickyCand) return;
+    this.staticTopMask = stickyCand.nextTopMask;
+    this.staticBottomMask = stickyCand.nextBottomMask;
+    this.stickyTop = stickyCand.stickyTop;
+    this.stickyBottom = stickyCand.stickyBottom;
+    this.staticStripTopMask = stickyCand.nextStripTopMask;
+    this.staticStripBottomMask = stickyCand.nextStripBottomMask;
+    this.stripStickyTop = stickyCand.stripStickyTop;
+    this.stripStickyBottom = stickyCand.stripStickyBottom;
+    this.stripFullStatic = stickyCand.stripFullStatic;
+    this.stickyInitialized = true;
+  }
+
+  _stitchReanchorCrossing(curr, netNewDy, verifyScore, bodyTop, bodyBottom, stickyCand) {
+    const H = this.frameHeight;
+    const bodyH = bodyBottom - bodyTop;
+    const clampedNewDy = Math.max(1, Math.min(bodyH, Math.round(netNewDy)));
+    const ovH = Math.max(0, bodyH - clampedNewDy);
+
+    this.unchangedCount = 0;
+    this.reachedEnd = false;
+    this.fastScrollWarning = false;
+    this.reverseScrollWarning = false;
+    this.lostOverlap = false;
+    this.reanchorState = null;
+
+    let stitchCutY = this.writeY;
+    let kBest = ovH;
+
+    if (this.lockedDirection === "down") {
+      if (this.acceptedScrollSteps === 0) {
+        this.writeY = H - this.stickyBottom;
+        this.appliedStickyBottom = this.stickyBottom;
+      }
+      // Clean any bottom floating widget from the tail if overlap permits without stamping a top floating capsule
+      const maxNonFullTop = this._getMaxNonFullStaticStripTop(this.stripStickyTop, this.stripFullStatic);
+      const maxNonFullBot = this._getMaxNonFullStaticStripBottom(this.stripStickyBottom, this.stripFullStatic);
+      const topGuard = Math.max(0, maxNonFullTop - bodyTop);
+      const botGuard = Math.max(0, maxNonFullBot - this.stickyBottom);
+      const maxCleanBack = Math.min(ovH, botGuard);
+      let backRows = 0;
+      if (maxCleanBack > 0 && bodyBottom - clampedNewDy - maxCleanBack >= bodyTop + topGuard) {
+        backRows = maxCleanBack;
+      }
+
+      stitchCutY = Math.max(0, this.writeY - backRows);
+      const currStartRow = bodyBottom - clampedNewDy - backRows;
+      kBest = currStartRow - bodyTop;
+      let rowsToCopy = bodyBottom - currStartRow;
+      const maxBodyWriteY = Math.max(bodyTop + 1, this.maxHeight - this.appliedStickyBottom);
+
+      if (stitchCutY + rowsToCopy >= maxBodyWriteY) {
+        rowsToCopy = Math.max(0, maxBodyWriteY - stitchCutY);
+        this.reachedMaxHeight = true;
+        this.reachedEnd = true;
+      }
+
+      if (rowsToCopy > 0) {
+        this._ensureRowCapacity(stitchCutY + rowsToCopy + this.appliedStickyBottom);
+        curr.copy(
+          this.canvasBuf,
+          stitchCutY * this.rowBytes,
+          currStartRow * this.rowBytes,
+          (currStartRow + rowsToCopy) * this.rowBytes
+        );
+        this.writeY = stitchCutY + rowsToCopy;
+      }
+    } else {
+      // lockedDirection === "up": prepend ONLY the newly uncovered top rows [bodyTop .. bodyTop + clampedNewDy)
+      if (this.acceptedScrollSteps === 0) {
+        this.appliedStickyTop = this.stickyTop;
+        if (this.stickyTop > 0) {
+          this.canvasBuf.copy(this.canvasBuf, 0, this.stickyTop * this.rowBytes, H * this.rowBytes);
+          this.writeY = H - this.stickyTop;
+        }
+      }
+
+      let newTopRows = clampedNewDy;
+      const keptExistingRows = this.writeY;
+      const maxBodyRows = Math.max(1, this.maxHeight - this.appliedStickyTop);
+
+      if (newTopRows + keptExistingRows >= maxBodyRows) {
+        const excess = newTopRows + keptExistingRows - maxBodyRows;
+        const currStartTrim = Math.min(newTopRows, excess);
+        newTopRows -= currStartTrim;
+        this.reachedMaxHeight = true;
+        this.reachedEnd = true;
+        if (newTopRows > 0) {
+          this._ensureRowCapacity(newTopRows + keptExistingRows + this.appliedStickyTop);
+          this.canvasBuf.copy(
+            this.canvasBuf,
+            newTopRows * this.rowBytes,
+            0,
+            keptExistingRows * this.rowBytes
+          );
+          const srcRow0 = bodyTop + currStartTrim;
+          curr.copy(
+            this.canvasBuf,
+            0,
+            srcRow0 * this.rowBytes,
+            (srcRow0 + newTopRows) * this.rowBytes
+          );
+          this.writeY = newTopRows + keptExistingRows;
+        }
+      } else if (newTopRows > 0) {
+        this._ensureRowCapacity(newTopRows + keptExistingRows + this.appliedStickyTop);
+        this.canvasBuf.copy(
+          this.canvasBuf,
+          newTopRows * this.rowBytes,
+          0,
+          keptExistingRows * this.rowBytes
+        );
+        curr.copy(
+          this.canvasBuf,
+          0,
+          bodyTop * this.rowBytes,
+          (bodyTop + newTopRows) * this.rowBytes
+        );
+        this.writeY = newTopRows + keptExistingRows;
+      }
+      stitchCutY = newTopRows;
+      kBest = 0;
+    }
+
+    this.lastAcceptedFrame = curr;
+    this.lastAcceptedFeat = null;
+    this.frameCount++;
+    this.acceptedScrollSteps++;
+    this.totalScrolledDy += clampedNewDy;
+    this.lastDy = this.lockedDirection === "up" ? -clampedNewDy : clampedNewDy;
+    this.lastConfidence = Math.max(0, Math.min(1, 1 - (verifyScore || 0) / 28));
+
+    return {
+      accepted: true,
+      reconnected: true,
+      frameIndex: this.frameCount - 1,
+      dy: clampedNewDy,
+      signedDy: this.lastDy,
+      lockedDirection: this.lockedDirection,
+      cutOffsetInOverlap: kBest,
+      cutRowAbsoluteY: stitchCutY,
+      cutEnergy: 0,
+      stickyTop: this.stickyTop,
+      stickyBottom: this.stickyBottom,
+      reachedEnd: this.reachedEnd,
+      reachedMaxHeight: this.reachedMaxHeight,
+      fastScrollWarning: false,
+      reverseScrollWarning: false,
+      lostOverlap: false,
+      reanchorReady: false,
+      reanchorOffsetPx: 0,
+      confidence: this.lastConfidence,
+      mad: verifyScore || 0,
+      totalHeight: this.getPreviewHeight()
+    };
+  }
+
+  /**
+   * Manual 1-click continuation fallback when a virtualized DOM destroys upper nodes
+   * and scrolling back cannot re-match the previous frontier.
+   */
+  forceReanchorHere(rawFrameBuf, { pixelFormat = this.pixelFormat, byteOffset = 0, divider = true } = {}) {
+    if (this.finalizedResult) {
+      throw new Error("ScrollStitcher has already been finalized");
+    }
+    if (this.frameCount === 0) {
+      return this.pushFrame(rawFrameBuf, { pixelFormat, byteOffset });
+    }
+    if (this.reachedMaxHeight) {
+      this.reachedEnd = true;
+      return {
+        accepted: false,
+        forcedReanchor: false,
+        dy: 0,
+        lockedDirection: this.lockedDirection || "down",
+        stickyTop: this.stickyTop,
+        stickyBottom: this.stickyBottom,
+        reachedEnd: true,
+        reachedMaxHeight: true,
+        fastScrollWarning: false,
+        reverseScrollWarning: false,
+        lostOverlap: false,
+        reanchorReady: false,
+        reanchorOffsetPx: 0,
+        confidence: 1,
+        mad: 0,
+        totalHeight: this.getPreviewHeight()
+      };
+    }
+
+    const curr = normalizeFrameToRgba(rawFrameBuf, this.width, this.frameHeight, { pixelFormat, byteOffset });
+    const H = this.frameHeight;
+    const dir = this.lockedDirection || "down";
+    this.lockedDirection = dir;
+
+    const bodyTop = this.stickyTop;
+    const bodyBottom = H - this.stickyBottom;
+    const maxNonFullTop = this._getMaxNonFullStaticStripTop();
+    const maxNonFullBot = this._getMaxNonFullStaticStripBottom();
+    const divRows = divider ? 2 : 0;
+
+    let rowsCopied = 0;
+    let stitchCutY = this.writeY;
+
+    const fillDividerAt = (rowY, count) => {
+      for (let d = 0; d < count; d++) {
+        const off = (rowY + d) * this.rowBytes;
+        const v = d === 0 ? 216 : 240;
+        for (let x = 0; x < this.width; x++) {
+          const p = off + x * 4;
+          this.canvasBuf[p] = v;
+          this.canvasBuf[p + 1] = v + 2;
+          this.canvasBuf[p + 2] = v + 6;
+          this.canvasBuf[p + 3] = 255;
+        }
+      }
+    };
+
+    if (dir === "down") {
+      if (this.acceptedScrollSteps === 0) {
+        this.writeY = H - this.stickyBottom;
+        this.appliedStickyBottom = this.stickyBottom;
+      }
+      const srcStart = maxNonFullTop > bodyTop && bodyBottom - maxNonFullTop >= 48 ? maxNonFullTop : bodyTop;
+      const wantRows = Math.max(0, bodyBottom - srcStart);
+      const maxBodyWriteY = Math.max(bodyTop + 1, this.maxHeight - this.appliedStickyBottom);
+      const avail = Math.max(0, maxBodyWriteY - this.writeY);
+      const actualDiv = avail > divRows + 16 ? divRows : 0;
+      rowsCopied = Math.min(wantRows, Math.max(0, avail - actualDiv));
+      if (this.writeY + actualDiv + rowsCopied >= maxBodyWriteY) {
+        this.reachedMaxHeight = true;
+        this.reachedEnd = true;
+      }
+      if (actualDiv + rowsCopied > 0) {
+        this._ensureRowCapacity(this.writeY + actualDiv + rowsCopied + this.appliedStickyBottom);
+        stitchCutY = this.writeY;
+        if (actualDiv > 0) {
+          fillDividerAt(this.writeY, actualDiv);
+        }
+        if (rowsCopied > 0) {
+          curr.copy(
+            this.canvasBuf,
+            (this.writeY + actualDiv) * this.rowBytes,
+            srcStart * this.rowBytes,
+            (srcStart + rowsCopied) * this.rowBytes
+          );
+        }
+        this.writeY += actualDiv + rowsCopied;
+      }
+    } else {
+      if (this.acceptedScrollSteps === 0) {
+        this.appliedStickyTop = this.stickyTop;
+        if (this.stickyTop > 0) {
+          this.canvasBuf.copy(this.canvasBuf, 0, this.stickyTop * this.rowBytes, H * this.rowBytes);
+          this.writeY = H - this.stickyTop;
+        }
+      }
+      const srcEnd = maxNonFullBot > this.stickyBottom && H - maxNonFullBot - bodyTop >= 48 ? H - maxNonFullBot : bodyBottom;
+      const wantRows = Math.max(0, srcEnd - bodyTop);
+      const maxBodyRows = Math.max(1, this.maxHeight - this.appliedStickyTop);
+      const avail = Math.max(0, maxBodyRows - this.writeY);
+      const actualDiv = avail > divRows + 16 ? divRows : 0;
+      rowsCopied = Math.min(wantRows, Math.max(0, avail - actualDiv));
+      if (this.writeY + actualDiv + rowsCopied >= maxBodyRows) {
+        this.reachedMaxHeight = true;
+        this.reachedEnd = true;
+      }
+      const totalAdd = actualDiv + rowsCopied;
+      if (totalAdd > 0) {
+        this._ensureRowCapacity(this.writeY + totalAdd + this.appliedStickyTop);
+        this.canvasBuf.copy(this.canvasBuf, totalAdd * this.rowBytes, 0, this.writeY * this.rowBytes);
+        if (rowsCopied > 0) {
+          const srcRow0 = srcEnd - rowsCopied;
+          curr.copy(this.canvasBuf, 0, srcRow0 * this.rowBytes, srcEnd * this.rowBytes);
+        }
+        if (actualDiv > 0) {
+          fillDividerAt(rowsCopied, actualDiv);
+        }
+        this.writeY += totalAdd;
+        stitchCutY = rowsCopied;
+      }
+    }
+
+    this.lastAcceptedFrame = curr;
+    this.lastAcceptedFeat = null;
+    this.lostOverlap = false;
+    this.reanchorState = null;
+    this.fastScrollWarning = false;
+    this.reverseScrollWarning = false;
+    this.unchangedCount = 0;
+    this.reachedEnd = this.reachedMaxHeight;
+    this.frameCount++;
+    this.acceptedScrollSteps++;
+    this.totalScrolledDy += rowsCopied;
+    this.lastDy = dir === "up" ? -rowsCopied : rowsCopied;
+    this.lastConfidence = 1;
+
+    return {
+      accepted: true,
+      forcedReanchor: true,
+      frameIndex: this.frameCount - 1,
+      dy: rowsCopied,
+      signedDy: this.lastDy,
+      lockedDirection: dir,
+      cutOffsetInOverlap: 0,
+      cutRowAbsoluteY: stitchCutY,
+      cutEnergy: 0,
+      stickyTop: this.stickyTop,
+      stickyBottom: this.stickyBottom,
+      reachedEnd: this.reachedEnd,
+      reachedMaxHeight: this.reachedMaxHeight,
+      fastScrollWarning: false,
+      reverseScrollWarning: false,
+      lostOverlap: false,
+      reanchorReady: false,
+      reanchorOffsetPx: 0,
+      confidence: 1,
+      mad: 0,
+      totalHeight: this.getPreviewHeight()
+    };
+  }
+
   /**
    * Pushes one raw frame buffer (BGRA or RGBA) into the stitcher.
-   * Enforces strict single-direction scrolling (one-way ratchet):
-   * - Locks direction ("down" or "up") on first accepted scroll step (or explicit initialDirection).
-   * - Strictly rejects reverse-direction frames while preserving the high-water mark frontier.
+   * Enforces single-direction scrolling (one-way ratchet) with two-way self-healing re-anchor:
+   * - Locks direction ("down" or "up") on first accepted scroll step.
+   * - On lost overlap (fastScrollWarning), allows scrolling back into or slightly above the frontier
+   *   to automatically re-anchor with live refreshed DOM pixels and seamlessly resume stitching.
    */
   pushFrame(
     rawFrameBuf,
@@ -1103,6 +1938,7 @@ class ScrollStitcher {
       this.writeY = H;
       this.firstFrame = curr;
       this.lastAcceptedFrame = curr;
+      this.lastAcceptedFeat = null;
       this.frameCount = 1;
       return {
         accepted: true,
@@ -1115,6 +1951,9 @@ class ScrollStitcher {
         reachedMaxHeight: false,
         fastScrollWarning: false,
         reverseScrollWarning: false,
+        lostOverlap: false,
+        reanchorReady: false,
+        reanchorOffsetPx: 0,
         confidence: 1,
         mad: 0,
         totalHeight: this.getPreviewHeight()
@@ -1133,6 +1972,9 @@ class ScrollStitcher {
         reachedMaxHeight: true,
         fastScrollWarning: false,
         reverseScrollWarning: false,
+        lostOverlap: false,
+        reanchorReady: false,
+        reanchorOffsetPx: 0,
         confidence: 1,
         mad: 0,
         totalHeight: this.getPreviewHeight()
@@ -1153,6 +1995,40 @@ class ScrollStitcher {
     });
 
     if (directMad < this.unchangedMadThreshold) {
+      if (this.lostOverlap && this.lockedDirection) {
+        // User scrolled back right onto Y_frontier! Refresh anchor with live pixels & signal reanchorReady!
+        const bTop = this.stickyTop;
+        const bBot = H - this.stickyBottom;
+        this.reanchorState = {
+          frame: curr,
+          feat: null,
+          offsetBeforeFrontier: 0,
+          bodyTop: bTop,
+          bodyBottom: bBot
+        };
+        this.fastScrollWarning = false;
+        this.reverseScrollWarning = false;
+        this.lastDy = 0;
+        return {
+          accepted: false,
+          dy: 0,
+          lockedDirection: this.lockedDirection,
+          stickyTop: this.stickyTop,
+          stickyBottom: this.stickyBottom,
+          reachedEnd: false,
+          reachedMaxHeight: this.reachedMaxHeight,
+          fastScrollWarning: false,
+          reverseScrollWarning: false,
+          lostOverlap: true,
+          reanchorReady: true,
+          reanchorOffsetPx: 0,
+          confidence: 1,
+          mad: directMad,
+          reason: "reanchor-ready",
+          totalHeight: this.getPreviewHeight()
+        };
+      }
+
       const isOppositeWheel =
         this.lockedDirection &&
         hwWheelDirection &&
@@ -1176,13 +2052,16 @@ class ScrollStitcher {
         reachedMaxHeight: this.reachedMaxHeight,
         fastScrollWarning: false,
         reverseScrollWarning: Boolean(isOppositeWheel || this.reverseScrollWarning),
+        lostOverlap: this.lostOverlap,
+        reanchorReady: Boolean(this.lostOverlap && this.reanchorState),
+        reanchorOffsetPx: this.reanchorState ? this.reanchorState.offsetBeforeFrontier : 0,
         confidence: 1,
         mad: directMad,
         totalHeight: this.getPreviewHeight()
       };
     }
 
-    // 2. Sticky Header / Footer candidate peel
+    // 2. Sticky Header / Footer + 2D Strip-Aware Floating Capsule candidate peel
     const stickyCand = this._detectStickyCandidate(curr);
     const bodyTop = stickyCand.stickyTop;
     const bodyBottom = H - stickyCand.stickyBottom;
@@ -1198,6 +2077,9 @@ class ScrollStitcher {
         reachedMaxHeight: this.reachedMaxHeight,
         fastScrollWarning: true,
         reverseScrollWarning: false,
+        lostOverlap: true,
+        reanchorReady: false,
+        reanchorOffsetPx: 0,
         confidence: 0,
         mad: 999,
         reason: "invalid-body",
@@ -1205,18 +2087,29 @@ class ScrollStitcher {
       };
     }
 
-    const lastFeat = extractBodyRowFeatures(this.lastAcceptedFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+    const lastFeat =
+      this.lastAcceptedFeat &&
+      this.lastAcceptedFeat.bodyTop === bodyTop &&
+      this.lastAcceptedFeat.bodyBottom === bodyBottom
+        ? this.lastAcceptedFeat.feat
+        : extractBodyRowFeatures(this.lastAcceptedFrame, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+    this.lastAcceptedFeat = { feat: lastFeat, bodyTop, bodyBottom };
     const currFeat = extractBodyRowFeatures(curr, this.width, bodyTop, bodyH, this.xStart, this.xEnd);
+    const matchOpts = {
+      stripStickyTop: stickyCand.stripStickyTop,
+      stripStickyBottom: stickyCand.stripStickyBottom
+    };
 
     // matchDown: user scrolled page DOWN (content moved UP on screen)
     // matchUp:   user scrolled page UP   (content moved DOWN on screen)
     let activeDir = this.lockedDirection;
     let forwardMatch = null;
     let reverseMatch = null;
+    let matchedViaCanvasTail = false;
 
     if (!activeDir) {
-      const matchDown = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat);
-      const matchUp = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat);
+      const matchDown = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat, matchOpts);
+      const matchUp = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat, matchOpts);
       const downOk = Boolean(matchDown && matchDown.valid);
       const upOk = Boolean(matchUp && matchUp.valid);
 
@@ -1242,32 +2135,216 @@ class ScrollStitcher {
         }
       }
     } else if (activeDir === "down") {
-      forwardMatch = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat);
+      // Case A: ALWAYS evaluate forwardMatch first (even if hwWheelDirection === "up" while returning into overlap!)
+      forwardMatch = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat, matchOpts);
       if (!forwardMatch || !forwardMatch.valid) {
-        reverseMatch = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat);
+        const tailFwd = this._tryMatchAgainstCanvasTail(curr, currFeat, bodyTop, bodyBottom, stickyCand, "down", false);
+        if (tailFwd && tailFwd.valid) {
+          forwardMatch = tailFwd;
+          matchedViaCanvasTail = true;
+        }
+      }
+      if (!forwardMatch || !forwardMatch.valid) {
+        reverseMatch = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat, matchOpts);
+        if (!reverseMatch || !reverseMatch.valid) {
+          const tailRev = this._tryMatchAgainstCanvasTail(curr, currFeat, bodyTop, bodyBottom, stickyCand, "down", true);
+          if (tailRev && tailRev.valid) {
+            reverseMatch = tailRev;
+          }
+        }
       }
     } else {
-      forwardMatch = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat);
+      forwardMatch = this._findDisplacement(curr, this.lastAcceptedFrame, bodyTop, bodyBottom, currFeat, lastFeat, matchOpts);
       if (!forwardMatch || !forwardMatch.valid) {
-        reverseMatch = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat);
+        const tailFwd = this._tryMatchAgainstCanvasTail(curr, currFeat, bodyTop, bodyBottom, stickyCand, "up", false);
+        if (tailFwd && tailFwd.valid) {
+          forwardMatch = tailFwd;
+          matchedViaCanvasTail = true;
+        }
+      }
+      if (!forwardMatch || !forwardMatch.valid) {
+        reverseMatch = this._findDisplacement(this.lastAcceptedFrame, curr, bodyTop, bodyBottom, lastFeat, currFeat, matchOpts);
+        if (!reverseMatch || !reverseMatch.valid) {
+          const tailRev = this._tryMatchAgainstCanvasTail(curr, currFeat, bodyTop, bodyBottom, stickyCand, "up", true);
+          if (tailRev && tailRev.valid) {
+            reverseMatch = tailRev;
+          }
+        }
       }
     }
 
-    // 3. Enforce strict single-direction ratchet & handle reverse, stationary animation, or unmatchable scroll
+    // 3. If direct forwardMatch against frontier failed, handle Re-Anchor tracking, Reverse, In-Place, or Lost-Overlap!
     if (!forwardMatch || !forwardMatch.valid) {
-      // Stationary in-place animation (blinking cursor, terminal spinner, hover glow) -> silently ignore without warning!
-      const isInPlace =
-        (forwardMatch && forwardMatch.inPlaceChange) ||
-        (reverseMatch && reverseMatch.inPlaceChange);
-      const oppositeHw = Boolean(this.lockedDirection && hwWheelDirection && hwWheelDirection !== this.lockedDirection);
-      const isReverse = Boolean(this.lockedDirection && ((reverseMatch && reverseMatch.valid) || oppositeHw));
-      if (isReverse) {
+      // 3a. Active Re-Anchor tracking (user previously re-anchored at/above frontier and is now scrolling back across!)
+      if (this.lockedDirection && this.reanchorState && this.reanchorState.frame) {
+        const aTop = this.reanchorState.bodyTop;
+        const aBot = this.reanchorState.bodyBottom;
+        const aBodyH = aBot - aTop;
+        const anchorFrame = this.reanchorState.frame;
+        const anchorFeat =
+          this.reanchorState.feat ||
+          extractBodyRowFeatures(anchorFrame, this.width, aTop, aBodyH, this.xStart, this.xEnd);
+        this.reanchorState.feat = anchorFeat;
+        const currForAnchorFeat =
+          aTop === bodyTop && aBot === bodyBottom
+            ? currFeat
+            : extractBodyRowFeatures(curr, this.width, aTop, aBodyH, this.xStart, this.xEnd);
+        const aOpts = {
+          stripStickyTop: this.stripStickyTop,
+          stripStickyBottom: this.stripStickyBottom
+        };
+
+        const aFwd =
+          this.lockedDirection === "down"
+            ? this._findDisplacement(anchorFrame, curr, aTop, aBot, anchorFeat, currForAnchorFeat, aOpts)
+            : this._findDisplacement(curr, anchorFrame, aTop, aBot, currForAnchorFeat, anchorFeat, aOpts);
+
+        if (aFwd && aFwd.valid) {
+          const R = this.reanchorState.offsetBeforeFrontier;
+          if (aFwd.dy > R) {
+            // Crossed past Y_frontier! Seamlessly stitch ONLY the netNewDy newly uncovered pixels!
+            const netNewDy = aFwd.dy - R;
+            return this._stitchReanchorCrossing(curr, netNewDy, aFwd.verifyScore, aTop, aBot, stickyCand);
+          }
+          // Still approaching Y_frontier -> slide live anchor smoothly forward with fresh DOM pixels
+          const remaining = R - aFwd.dy;
+          this.reanchorState = {
+            frame: curr,
+            feat: currForAnchorFeat,
+            offsetBeforeFrontier: remaining,
+            bodyTop: aTop,
+            bodyBottom: aBot
+          };
+          this.fastScrollWarning = false;
+          this.reverseScrollWarning = !this.lostOverlap && remaining > 0;
+          this.lastDy = 0;
+          return {
+            accepted: false,
+            dy: 0,
+            lockedDirection: this.lockedDirection,
+            stickyTop: this.stickyTop,
+            stickyBottom: this.stickyBottom,
+            reachedEnd: false,
+            reachedMaxHeight: this.reachedMaxHeight,
+            fastScrollWarning: false,
+            reverseScrollWarning: this.reverseScrollWarning,
+            lostOverlap: this.lostOverlap,
+            reanchorReady: this.lostOverlap,
+            reanchorOffsetPx: remaining,
+            confidence: Math.max(0, Math.min(1, 1 - aFwd.verifyScore / 28)),
+            mad: aFwd.verifyScore,
+            reason: this.lostOverlap ? "reanchor-tracking" : "reverse-catchup",
+            totalHeight: this.getPreviewHeight()
+          };
+        }
+
+        // Check if user paused / hovered at reanchor position
+        if (aFwd && aFwd.inPlaceChange && typeof aFwd.zeroVerifyScore === "number" && aFwd.zeroVerifyScore <= Math.min(10.0, this.rejectMadThreshold * 0.72)) {
+          this.reanchorState.frame = curr;
+          this.reanchorState.feat = currForAnchorFeat;
+          this.fastScrollWarning = false;
+          this.lastDy = 0;
+          return {
+            accepted: false,
+            inPlaceChange: true,
+            dy: 0,
+            lockedDirection: this.lockedDirection,
+            stickyTop: this.stickyTop,
+            stickyBottom: this.stickyBottom,
+            reachedEnd: false,
+            reachedMaxHeight: this.reachedMaxHeight,
+            fastScrollWarning: false,
+            reverseScrollWarning: !this.lostOverlap && this.reverseScrollWarning,
+            lostOverlap: this.lostOverlap,
+            reanchorReady: this.lostOverlap,
+            reanchorOffsetPx: this.reanchorState.offsetBeforeFrontier,
+            confidence: 1,
+            mad: aFwd.zeroVerifyScore,
+            reason: this.lostOverlap ? "reanchor-ready" : "stationary-in-place-animation",
+            totalHeight: this.getPreviewHeight()
+          };
+        }
+
+        // Check if user scrolled even further backwards beyond the frontier (breadcrumb chain!)
+        if (!reverseMatch || !reverseMatch.valid) {
+          const aRev =
+            this.lockedDirection === "down"
+              ? this._findDisplacement(curr, anchorFrame, aTop, aBot, currForAnchorFeat, anchorFeat, aOpts)
+              : this._findDisplacement(anchorFrame, curr, aTop, aBot, anchorFeat, currForAnchorFeat, aOpts);
+          if (aRev && aRev.valid) {
+            const maxTrack = Math.max(this.frameHeight * 2, this.totalScrolledDy + this.frameHeight);
+            const nextOffset = Math.min(maxTrack, this.reanchorState.offsetBeforeFrontier + aRev.dy);
+            this.reanchorState = {
+              frame: curr,
+              feat: currForAnchorFeat,
+              offsetBeforeFrontier: nextOffset,
+              bodyTop: aTop,
+              bodyBottom: aBot
+            };
+            this.fastScrollWarning = false;
+            this.reverseScrollWarning = !this.lostOverlap;
+            this.lastDy = 0;
+            return {
+              accepted: false,
+              dy: -aRev.dy,
+              lockedDirection: this.lockedDirection,
+              stickyTop: this.stickyTop,
+              stickyBottom: this.stickyBottom,
+              reachedEnd: false,
+              reachedMaxHeight: this.reachedMaxHeight,
+              fastScrollWarning: false,
+              reverseScrollWarning: this.reverseScrollWarning,
+              lostOverlap: this.lostOverlap,
+              reanchorReady: this.lostOverlap,
+              reanchorOffsetPx: nextOffset,
+              confidence: Math.max(0, Math.min(1, 1 - aRev.verifyScore / 28)),
+              mad: aRev.verifyScore,
+              reason: this.lostOverlap ? "reanchor-ready" : "reverse-scroll-blocked",
+              totalHeight: this.getPreviewHeight()
+            };
+          }
+        }
+      }
+
+      // 3b. Case B: Matched directly ABOVE frontier (reverseMatch.valid) -> store refreshed reanchorState!
+      if (this.lockedDirection && reverseMatch && reverseMatch.valid) {
+        this.reanchorState = {
+          frame: curr,
+          feat: currFeat,
+          offsetBeforeFrontier: reverseMatch.dy,
+          bodyTop,
+          bodyBottom
+        };
+        if (this.lostOverlap) {
+          // Self-healing recovery: show reassuring reanchorReady hint instead of scary reverse-scroll error!
+          this.fastScrollWarning = false;
+          this.reverseScrollWarning = false;
+          this.lastDy = 0;
+          return {
+            accepted: false,
+            dy: -reverseMatch.dy,
+            lockedDirection: this.lockedDirection,
+            stickyTop: this.stickyTop,
+            stickyBottom: this.stickyBottom,
+            reachedEnd: false,
+            reachedMaxHeight: this.reachedMaxHeight,
+            fastScrollWarning: false,
+            reverseScrollWarning: false,
+            lostOverlap: true,
+            reanchorReady: true,
+            reanchorOffsetPx: reverseMatch.dy,
+            confidence: Math.max(0, Math.min(1, 1 - reverseMatch.verifyScore / 28)),
+            mad: reverseMatch.verifyScore,
+            reason: "reanchor-ready",
+            totalHeight: this.getPreviewHeight()
+          };
+        }
         this.reverseScrollWarning = true;
         this.fastScrollWarning = false;
         this.lastDy = 0;
         return {
           accepted: false,
-          dy: reverseMatch && reverseMatch.valid ? -reverseMatch.dy : 0,
+          dy: -reverseMatch.dy,
           lockedDirection: this.lockedDirection,
           stickyTop: this.stickyTop,
           stickyBottom: this.stickyBottom,
@@ -1275,14 +2352,60 @@ class ScrollStitcher {
           reachedMaxHeight: this.reachedMaxHeight,
           fastScrollWarning: false,
           reverseScrollWarning: true,
+          lostOverlap: false,
+          reanchorReady: false,
+          reanchorOffsetPx: reverseMatch.dy,
           confidence: 0,
-          mad: reverseMatch && typeof reverseMatch.verifyScore === "number" ? reverseMatch.verifyScore : directMad,
+          mad: reverseMatch.verifyScore,
           reason: "reverse-scroll-blocked",
           totalHeight: this.getPreviewHeight()
         };
       }
 
-      if (isInPlace) {
+      // 3c. Stationary in-place animation at Y_frontier (blinking cursor, hover glow, video autoplay)
+      const isInPlace =
+        (forwardMatch && forwardMatch.inPlaceChange) ||
+        (reverseMatch && reverseMatch.inPlaceChange);
+      const zeroScore =
+        forwardMatch && typeof forwardMatch.zeroVerifyScore === "number"
+          ? forwardMatch.zeroVerifyScore
+          : reverseMatch && typeof reverseMatch.zeroVerifyScore === "number"
+          ? reverseMatch.zeroVerifyScore
+          : directMad;
+
+      if (isInPlace && zeroScore <= Math.min(10.5, this.rejectMadThreshold * 0.72)) {
+        if (this.lostOverlap && this.lockedDirection) {
+          // User returned right to Y_frontier even though 1-2 columns mutated since lastAcceptedFrame!
+          this.reanchorState = {
+            frame: curr,
+            feat: currFeat,
+            offsetBeforeFrontier: 0,
+            bodyTop,
+            bodyBottom
+          };
+          this.fastScrollWarning = false;
+          this.reverseScrollWarning = false;
+          this.lastDy = 0;
+          return {
+            accepted: false,
+            inPlaceChange: true,
+            dy: 0,
+            lockedDirection: this.lockedDirection,
+            stickyTop: this.stickyTop,
+            stickyBottom: this.stickyBottom,
+            reachedEnd: false,
+            reachedMaxHeight: this.reachedMaxHeight,
+            fastScrollWarning: false,
+            reverseScrollWarning: false,
+            lostOverlap: true,
+            reanchorReady: true,
+            reanchorOffsetPx: 0,
+            confidence: 1,
+            mad: zeroScore,
+            reason: "reanchor-ready",
+            totalHeight: this.getPreviewHeight()
+          };
+        }
         this.lastDy = 0;
         return {
           accepted: false,
@@ -1295,6 +2418,58 @@ class ScrollStitcher {
           reachedMaxHeight: this.reachedMaxHeight,
           fastScrollWarning: false,
           reverseScrollWarning: this.reverseScrollWarning,
+          lostOverlap: this.lostOverlap,
+          reanchorReady: false,
+          reanchorOffsetPx: 0,
+          confidence: 1,
+          mad: zeroScore,
+          reason: "stationary-in-place-animation",
+          totalHeight: this.getPreviewHeight()
+        };
+      }
+
+      const oppositeHw = Boolean(this.lockedDirection && hwWheelDirection && hwWheelDirection !== this.lockedDirection);
+      // Do NOT blame user for reverse scrolling when they are rolling back to recover from lostOverlap!
+      if (oppositeHw && !this.lostOverlap) {
+        this.reverseScrollWarning = true;
+        this.fastScrollWarning = false;
+        this.lastDy = 0;
+        return {
+          accepted: false,
+          dy: 0,
+          lockedDirection: this.lockedDirection,
+          stickyTop: this.stickyTop,
+          stickyBottom: this.stickyBottom,
+          reachedEnd: false,
+          reachedMaxHeight: this.reachedMaxHeight,
+          fastScrollWarning: false,
+          reverseScrollWarning: true,
+          lostOverlap: false,
+          reanchorReady: false,
+          reanchorOffsetPx: 0,
+          confidence: 0,
+          mad: directMad,
+          reason: "reverse-scroll-blocked",
+          totalHeight: this.getPreviewHeight()
+        };
+      }
+
+      if (isInPlace && !this.lostOverlap) {
+        this.lastDy = 0;
+        return {
+          accepted: false,
+          inPlaceChange: true,
+          dy: 0,
+          lockedDirection: this.lockedDirection,
+          stickyTop: this.stickyTop,
+          stickyBottom: this.stickyBottom,
+          reachedEnd: false,
+          reachedMaxHeight: this.reachedMaxHeight,
+          fastScrollWarning: false,
+          reverseScrollWarning: this.reverseScrollWarning,
+          lostOverlap: false,
+          reanchorReady: false,
+          reanchorOffsetPx: 0,
           confidence: 1,
           mad: directMad,
           reason: "stationary-in-place-animation",
@@ -1302,7 +2477,11 @@ class ScrollStitcher {
         };
       }
 
+      // Overlap lost (fast scroll jump or mutated virtualized jump)
+      this.lostOverlap = true;
+      this.reanchorState = null;
       this.fastScrollWarning = true;
+      this.reverseScrollWarning = false;
       this.lastDy = 0;
       this.lastConfidence = 0;
       return {
@@ -1314,7 +2493,10 @@ class ScrollStitcher {
         reachedEnd: false,
         reachedMaxHeight: this.reachedMaxHeight,
         fastScrollWarning: true,
-        reverseScrollWarning: this.reverseScrollWarning,
+        reverseScrollWarning: false,
+        lostOverlap: true,
+        reanchorReady: false,
+        reanchorOffsetPx: 0,
         confidence: 0,
         mad: forwardMatch && typeof forwardMatch.verifyScore === "number" ? forwardMatch.verifyScore : 999,
         reason: forwardMatch ? forwardMatch.reason || "low-confidence" : "no-match",
@@ -1323,7 +2505,9 @@ class ScrollStitcher {
     }
 
     // Wait for either larger overlap step during fast continuous motion OR settled resting frame
-    if (minStepDy > 1 && forwardMatch.dy < minStepDy) {
+    // (When recovering from lostOverlap, accept immediately so reconnect is instant!)
+    const effectiveMinStepDy = this.lostOverlap ? 1 : minStepDy;
+    if (effectiveMinStepDy > 1 && forwardMatch.dy < effectiveMinStepDy) {
       this.fastScrollWarning = false;
       this.reverseScrollWarning = false;
       return {
@@ -1337,13 +2521,17 @@ class ScrollStitcher {
         reachedMaxHeight: this.reachedMaxHeight,
         fastScrollWarning: false,
         reverseScrollWarning: false,
+        lostOverlap: false,
+        reanchorReady: false,
+        reanchorOffsetPx: 0,
         confidence: Math.max(0, Math.min(1, 1 - forwardMatch.verifyScore / 28)),
         mad: forwardMatch.verifyScore,
         totalHeight: this.getPreviewHeight()
       };
     }
 
-    // 4. Lock direction & commit sticky header/footer mask
+    // 4. Lock direction & commit full-width + 2D strip sticky masks
+    const wasLost = this.lostOverlap;
     if (!this.lockedDirection) {
       this.lockedDirection = activeDir;
     }
@@ -1351,13 +2539,17 @@ class ScrollStitcher {
     this.reachedEnd = false;
     this.fastScrollWarning = false;
     this.reverseScrollWarning = false;
-    this.staticTopMask = stickyCand.nextTopMask;
-    this.staticBottomMask = stickyCand.nextBottomMask;
-    this.stickyTop = stickyCand.stickyTop;
-    this.stickyBottom = stickyCand.stickyBottom;
-    this.stickyInitialized = true;
+    this.lostOverlap = false;
+    this.reanchorState = null;
+    this._commitStickyCandidate(stickyCand);
 
     const { dy, ovH, prevFeat, currFeat: matchedCurrFeat } = forwardMatch;
+    const cutOpts = {
+      stripStickyTop: this.stripStickyTop,
+      stripStickyBottom: this.stripStickyBottom,
+      stripFullStatic: this.stripFullStatic,
+      stickyBottom: this.stickyBottom
+    };
     let stitchCutY = 0;
     let kBest = 0;
     let cutEnergy = 0;
@@ -1381,14 +2573,17 @@ class ScrollStitcher {
         this.appliedStickyBottom = this.stickyBottom;
       }
 
+      const cutPrevBuf = matchedViaCanvasTail ? this.canvasBuf : this.lastAcceptedFrame;
+      const cutPrevBodyTop = matchedViaCanvasTail ? Math.max(0, this.writeY - bodyH) : bodyTop;
       const cut = this._selectMinimumEnergyCutRow(
-        this.lastAcceptedFrame,
+        cutPrevBuf,
         curr,
         bodyTop,
         dy,
         ovH,
         prevFeat,
-        matchedCurrFeat
+        matchedCurrFeat,
+        { ...cutOpts, prevBodyTop: cutPrevBodyTop, currBodyTop: bodyTop }
       );
       kBest = cut.kBest;
       cutEnergy = cut.cutEnergy;
@@ -1436,15 +2631,18 @@ class ScrollStitcher {
         this.appliedStickyTop = this.stickyTop;
       }
 
-      // In upward match, prevFrame=curr (higher in doc) and currFrame=lastAcceptedFrame (lower in doc)
+      // In upward match, prevFrame=curr (higher in doc) and currFrame=lastAcceptedFrame/canvasTail (lower in doc)
+      const cutCurrBuf = matchedViaCanvasTail ? this.canvasBuf : this.lastAcceptedFrame;
+      const cutCurrBodyTop = matchedViaCanvasTail ? 0 : bodyTop;
       const cut = this._selectMinimumEnergyCutRow(
         curr,
-        this.lastAcceptedFrame,
+        cutCurrBuf,
         bodyTop,
         dy,
         ovH,
         prevFeat,
-        matchedCurrFeat
+        matchedCurrFeat,
+        { ...cutOpts, prevBodyTop: bodyTop, currBodyTop: cutCurrBodyTop }
       );
       kBest = cut.kBest;
       cutEnergy = cut.cutEnergy;
@@ -1496,6 +2694,7 @@ class ScrollStitcher {
     }
 
     this.lastAcceptedFrame = curr;
+    this.lastAcceptedFeat = { feat: currFeat, bodyTop, bodyBottom };
     this.frameCount++;
     this.acceptedScrollSteps++;
     this.totalScrolledDy += dy;
@@ -1504,6 +2703,7 @@ class ScrollStitcher {
 
     return {
       accepted: true,
+      reconnected: wasLost,
       frameIndex: this.frameCount - 1,
       dy,
       signedDy: this.lastDy,
@@ -1517,6 +2717,9 @@ class ScrollStitcher {
       reachedMaxHeight: this.reachedMaxHeight,
       fastScrollWarning: false,
       reverseScrollWarning: false,
+      lostOverlap: false,
+      reanchorReady: false,
+      reanchorOffsetPx: 0,
       confidence: this.lastConfidence,
       mad: forwardMatch.verifyScore,
       totalHeight: this.getPreviewHeight()
@@ -1527,12 +2730,13 @@ class ScrollStitcher {
    * Generates a live vertical preview thumbnail (including pending sticky header/footer from latest accepted frame)
    * without mutating ongoing stitch state.
    */
-  getPreviewThumbnail({ maxWidth = 132, maxHeight = 360 } = {}) {
+  getPreviewThumbnail({ maxWidth = 132, maxHeight = 360, compressionLevel = 1 } = {}) {
     if (this.frameCount === 0) return null;
     if (this.finalizedResult) {
       return encodeThumbnailDataUrl(this.finalizedResult.rgba, this.width, this.finalizedResult.height, {
         maxWidth,
-        maxHeight
+        maxHeight,
+        compressionLevel
       });
     }
     if (this.lockedDirection === "up" && this.acceptedScrollSteps > 0) {
@@ -1542,11 +2746,12 @@ class ScrollStitcher {
         const tmp = Buffer.allocUnsafe(totalH * this.rowBytes);
         this.lastAcceptedFrame.copy(tmp, 0, 0, headRows * this.rowBytes);
         this.canvasBuf.copy(tmp, headRows * this.rowBytes, 0, (totalH - headRows) * this.rowBytes);
-        return encodeThumbnailDataUrl(tmp, this.width, totalH, { maxWidth, maxHeight });
+        return encodeThumbnailDataUrl(tmp, this.width, totalH, { maxWidth, maxHeight, compressionLevel });
       }
       return encodeThumbnailDataUrl(this.canvasBuf.subarray(0, totalH * this.rowBytes), this.width, totalH, {
         maxWidth,
-        maxHeight
+        maxHeight,
+        compressionLevel
       });
     }
     const tailRows = this.acceptedScrollSteps > 0 ? this.appliedStickyBottom : 0;
@@ -1563,7 +2768,8 @@ class ScrollStitcher {
     }
     return encodeThumbnailDataUrl(this.canvasBuf.subarray(0, totalH * this.rowBytes), this.width, totalH, {
       maxWidth,
-      maxHeight
+      maxHeight,
+      compressionLevel
     });
   }
 
