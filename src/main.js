@@ -44,6 +44,8 @@ const {
   readPngDimensions
 } = require("./scroll-stitcher");
 
+const { ScrollSpeedController } = require("./scroll-governor");
+
 ensureDirs();
 try {
   app.setName("Hcut");
@@ -1533,11 +1535,29 @@ async function clearAllScrollHoleRegions() {
   }
 }
 
+function stopWheelGovernorForSession(sess) {
+  if (sess && sess.govPingTimer) {
+    clearInterval(sess.govPingTimer);
+    sess.govPingTimer = null;
+  }
+  if (sess) {
+    sess.govActive = false;
+    sess.govClamping = false;
+  }
+  if (!TEST_PORT) {
+    return screenDaemon.stopWheelGovernor().catch(() => {});
+  }
+  return Promise.resolve();
+}
+
 function abortScrollCaptureSyncCleanup() {
   unregisterScrollTempHotkeys();
   if (scrollCaptureSession) {
     scrollCaptureSession.stopRequested = true;
     scrollCaptureSession.holeActive = false;
+    stopWheelGovernorForSession(scrollCaptureSession);
+  } else if (!TEST_PORT) {
+    screenDaemon.stopWheelGovernor().catch(() => {});
   }
   for (const entry of residentSnippers.values()) {
     if (entry && entry.win && !entry.win.isDestroyed()) {
@@ -1548,11 +1568,13 @@ function abortScrollCaptureSyncCleanup() {
 
 async function cleanupScrollNativeResources({ restoreSnipperInteractive = false } = {}) {
   unregisterScrollTempHotkeys();
-  const targetWin = scrollCaptureSession ? scrollCaptureSession.snipperWin : null;
-  if (scrollCaptureSession) {
-    scrollCaptureSession.holeActive = false;
-    scrollCaptureSession.clickThroughActive = false;
+  const sess = scrollCaptureSession;
+  const targetWin = sess ? sess.snipperWin : null;
+  if (sess) {
+    sess.holeActive = false;
+    sess.clickThroughActive = false;
   }
+  await stopWheelGovernorForSession(sess);
   await clearAllScrollHoleRegions();
   if (restoreSnipperInteractive && targetWin && !targetWin.isDestroyed()) {
     try {
@@ -1566,6 +1588,7 @@ async function abortScrollCaptureInternal() {
   scrollCaptureSession = null;
   if (sess) {
     sess.stopRequested = true;
+    await stopWheelGovernorForSession(sess);
     if (sess.loopPromise) {
       await Promise.race([sess.loopPromise.catch(() => {}), new Promise((r) => setTimeout(r, 320))]);
     }
@@ -1576,6 +1599,7 @@ async function abortScrollCaptureInternal() {
 function serializeScrollSessionState(sess, includePreview = false) {
   if (!sess) return null;
   const totalHeight = sess.finalized ? sess.finalized.height : sess.stitcher.getPreviewHeight();
+  const ctrlState = sess.speedController ? sess.speedController.getState() : null;
   const out = {
     sessionId: sess.id,
     snipSessionId: sess.snipSessionId,
@@ -1595,6 +1619,14 @@ function serializeScrollSessionState(sess, includePreview = false) {
     reachedMaxHeight: Boolean(sess.stitcher.reachedMaxHeight),
     fastScrollWarning: Boolean(sess.fastScrollWarning),
     reverseScrollWarning: Boolean(sess.reverseScrollWarning),
+    speedGovernor: {
+      enabled: !TEST_PORT,
+      active: Boolean(sess.govActive),
+      clamping: Boolean(sess.govClamping),
+      rateDeltaPerSec: ctrlState ? ctrlState.rateDeltaPerSec : 0,
+      estimatedGainPxPerNotch: ctrlState ? ctrlState.estimatedGainPxPerNotch : 0,
+      droppedCount: Number(sess.govDroppedCount || 0)
+    },
     holeActive: Boolean(sess.holeActive),
     clickThroughActive: Boolean(sess.clickThroughActive),
     tempShortcutsRegistered: registeredScrollTempKeys.size > 0,
@@ -1646,6 +1678,21 @@ async function captureRectFrameBgra(sess) {
     }
   }
 
+  // Strictly separated governor pass-through / drop counters (never conflated with RawInput hwWheelSeq!)
+  if (typeof res.govActive === "boolean") {
+    sess.govActive = res.govActive;
+    sess.govClamping = Boolean(res.govClamping);
+    const passedAbs = Number(res.govPassedAbs || 0);
+    const passedSigned = Number(res.govPassedSigned || 0);
+    if (passedAbs >= sess.lastGovPassedAbs) {
+      sess.pendingStepPassedAbs += passedAbs - sess.lastGovPassedAbs;
+      sess.pendingStepPassedSigned += passedSigned - sess.lastGovPassedSigned;
+    }
+    sess.lastGovPassedAbs = passedAbs;
+    sess.lastGovPassedSigned = passedSigned;
+    sess.govDroppedCount = Number(res.govDroppedCount || 0);
+  }
+
   const pixelBytes = sess.physRect.w * sess.physRect.h * 4;
   const headerOffset = typeof res.headerOffset === "number" ? res.headerOffset : 64;
   try {
@@ -1677,14 +1724,32 @@ async function runScrollCaptureLoop(sess) {
   let prevProbeBgra = sess.lastAcceptedBgra;
   let lastThumbAt = 0;
   let pendingThumbRefresh = false;
+  let lastIterTs = performance.now();
+  let lastMotionAt = Date.now();
 
   try {
     while (!sess.stopRequested && !sess.finalizeRequested && scrollCaptureSession === sess) {
       await sleep(32);
       if (sess.stopRequested || sess.finalizeRequested) break;
 
+      const iterStartTs = performance.now();
+      const iterPeriodMs = iterStartTs - lastIterTs;
+      lastIterTs = iterStartTs;
+      if (sess.speedController && iterPeriodMs > 10 && iterPeriodMs < 600) {
+        const nextR = sess.speedController.recordLoopDuration(iterPeriodMs);
+        if (sess.govActive && Math.abs(nextR - sess.lastPushedGovRate) / Math.max(1, sess.lastPushedGovRate) >= 0.08) {
+          sess.lastPushedGovRate = nextR;
+          screenDaemon.updateWheelGovernorRate(nextR);
+        }
+      }
+
+      const prevGovClamping = sess.govClamping;
       const probeBuf = await captureRectFrameBgra(sess);
       if (!probeBuf || sess.stopRequested || sess.finalizeRequested) continue;
+
+      if (sess.govClamping !== prevGovClamping) {
+        sendScrollProgressToRenderer(sess, false);
+      }
 
       const activeWheelDir =
         sess.lastHwWheelDir && Date.now() - (sess.lastHwWheelAt || 0) <= 360
@@ -1708,6 +1773,7 @@ async function runScrollCaptureLoop(sess) {
         : 0;
       prevProbeBgra = probeBuf;
       const isMoving = motionMad > 1.35;
+      if (isMoving) lastMotionAt = Date.now();
 
       const refBuf = sess.lastAcceptedBgra;
       const frontierMad = refBuf
@@ -1715,6 +1781,12 @@ async function runScrollCaptureLoop(sess) {
         : 999;
 
       if (frontierMad < 1.22) {
+        // Discard stale bottom-of-page / idle wheel ticks so they never skew a later gain segment
+        if (!isMoving && Date.now() - lastMotionAt > 360 && sess.pendingStepPassedAbs > 0) {
+          sess.pendingStepPassedAbs = 0;
+          sess.pendingStepPassedSigned = 0;
+          if (sess.speedController) sess.speedController.resetSegment();
+        }
         if (!isMoving && pendingThumbRefresh) {
           const thumb = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
           if (thumb) sess.latestPreviewDataUrl = thumb.dataUrl;
@@ -1742,6 +1814,34 @@ async function runScrollCaptureLoop(sess) {
 
       if (pushRes.pendingSmallStep) {
         continue;
+      }
+
+      // Pair accumulated passed wheel deltas with this finalized pushFrame observation
+      const stepPassedAbs = sess.pendingStepPassedAbs;
+      const stepPassedSigned = sess.pendingStepPassedSigned;
+      sess.pendingStepPassedAbs = 0;
+      sess.pendingStepPassedSigned = 0;
+      if (sess.speedController) {
+        const nextBodyH = Math.max(
+          48,
+          sess.physRect.h - (sess.stitcher.stickyTop || 0) - (sess.stitcher.stickyBottom || 0)
+        );
+        const obs = sess.speedController.onStitchObservation({
+          accepted: Boolean(pushRes.accepted),
+          dy: Number(pushRes.dy || 0),
+          bodyHeight: nextBodyH,
+          lockedDirection: sess.stitcher.lockedDirection,
+          passedDeltaSigned: stepPassedSigned,
+          passedDeltaAbs: stepPassedAbs,
+          reachedEnd: Boolean(pushRes.reachedEnd),
+          fastScrollWarning: Boolean(pushRes.fastScrollWarning),
+          reverseScrollWarning: Boolean(pushRes.reverseScrollWarning),
+          inPlaceChange: Boolean(pushRes.inPlaceChange)
+        });
+        if (sess.govActive && Math.abs(obs.rateDeltaPerSec - sess.lastPushedGovRate) / Math.max(1, sess.lastPushedGovRate) >= 0.05) {
+          sess.lastPushedGovRate = obs.rateDeltaPerSec;
+          screenDaemon.updateWheelGovernorRate(obs.rateDeltaPerSec);
+        }
       }
 
       sess.reverseScrollWarning = Boolean(pushRes.reverseScrollWarning);
@@ -1821,6 +1921,20 @@ async function startScrollCaptureSession(payload) {
       frameHeight: Math.round(physRect.h),
       pixelFormat: "bgra"
     }),
+    speedController: new ScrollSpeedController({
+      frameHeight: Math.round(physRect.h),
+      scaleFactor: payload.scaleFactor || 1
+    }),
+    govActive: false,
+    govClamping: false,
+    govDroppedCount: 0,
+    lastGovPassedAbs: 0,
+    lastGovPassedSigned: 0,
+    pendingStepPassedAbs: 0,
+    pendingStepPassedSigned: 0,
+    lastPushedGovRate: 720,
+    govPingTimer: null,
+    panelPhysRect: payload.panelPhysRect || null,
     status: "recording",
     mode: "manual",
     baselineHwWheelSeq: null,
@@ -1890,6 +2004,38 @@ async function startScrollCaptureSession(payload) {
     const thumb0 = sess.stitcher.getPreviewThumbnail({ maxWidth: 140, maxHeight: 340 });
     if (thumb0) sess.latestPreviewDataUrl = thumb0.dataUrl;
 
+    // 2.5 Start scoped WH_MOUSE_LL pure pass-through / drop-excess scroll governor ONLY after Frame 0 succeeds
+    // (explicitly disabled under --test-port so automated E2E never touches the developer's OS mouse hook!)
+    if (!TEST_PORT && sess.speedController) {
+      const initRate = sess.speedController.currentRateDeltaPerSec;
+      sess.lastPushedGovRate = initRate;
+      const govRes = await screenDaemon
+        .startWheelGovernor({
+          targetX: sess.physRect.x + Math.floor(sess.physRect.w * 0.5),
+          targetY: sess.physRect.y + Math.floor(sess.physRect.h * 0.5),
+          ignorePid: process.pid,
+          rateDeltaPerSec: initRate,
+          panelRect: sess.panelPhysRect
+        })
+        .catch(() => null);
+      if (govRes && govRes.ok && govRes.hookInstalled) {
+        sess.govActive = true;
+        if (typeof govRes.scrollLines === "number") {
+          const refinedRate = sess.speedController.applySystemScrollLines(govRes.scrollLines);
+          if (Math.abs(refinedRate - sess.lastPushedGovRate) / Math.max(1, sess.lastPushedGovRate) >= 0.05) {
+            sess.lastPushedGovRate = refinedRate;
+            screenDaemon.updateWheelGovernorRate(refinedRate);
+          }
+        }
+        // Independent 500ms heartbeat keeps native 1500ms fail-open watchdog fed smoothly
+        sess.govPingTimer = setInterval(() => {
+          if (scrollCaptureSession === sess && sess.govActive && !sess.stopRequested && !sess.finalizeRequested) {
+            screenDaemon.pingWheelGovernor();
+          }
+        }, 500);
+      }
+    }
+
     // 3. Register temporary global Enter (Finish) & Escape (Cancel) shortcuts while user scrolls underlying app
     registerScrollTempHotkeys();
 
@@ -1916,6 +2062,8 @@ async function finalizeActiveScrollCapture() {
 
   sess.finalizingPromise = (async () => {
     sess.finalizeRequested = true;
+    // Unhook wheel governor FIRST before tail-probe or cleanup (strict fail-open guarantee)
+    await stopWheelGovernorForSession(sess);
     if (sess.loopPromise) {
       await Promise.race([sess.loopPromise.catch(() => {}), new Promise((r) => setTimeout(r, 420))]);
     }
@@ -3020,6 +3168,14 @@ function setupIpcHandlers() {
       }
     } catch {}
   });
+  ipcMain.on("snipper-scroll-panel-rect", (_e, physPanel) => {
+    const sess = scrollCaptureSession;
+    if (!sess || sess.finalized || !physPanel) return;
+    sess.panelPhysRect = physPanel;
+    if (!TEST_PORT && sess.govActive) {
+      screenDaemon.updateWheelGovernorPanelRect(physPanel);
+    }
+  });
 
   // Pin (Paster) IPC — Zero-Distortion Win32 SWP_NOSIZE Dragging (NEVER calls Electron getBounds/setBounds!)
   ipcMain.on("pin-drag-start", (event) => {
@@ -3586,6 +3742,11 @@ function startTestControlServer(port) {
                   pillGapBotPx: Math.round((pb.top - lb.bottom) * 10) / 10,
                   topClickX: pt.left + pt.width * 0.5,
                   topClickY: pt.top + pt.height * 0.5,
+                  topHitTag: (() => {
+                    const el = document.elementFromPoint(pt.left + pt.width * 0.5, pt.top + pt.height * 0.5);
+                    return el ? (el.id || el.className || el.tagName) : "null";
+                  })(),
+                  hasFocus: document.hasFocus(),
                   modalBackdropFilter: getComputedStyle(modal).backdropFilter
                 };
               })()`);
@@ -3594,6 +3755,8 @@ function startTestControlServer(port) {
                 actionResult = { ok: false, error: "trim-modal-not-visible" };
               } else {
                 // 1. REAL Chromium sendInputEvent: press & hold TOP PILL still for 180ms (~10 frames) after "看顶部"
+                try { targetWin.focus(); } catch {}
+                await sleep(30);
                 sendMouse("mouseMove", prep.topClickX, prep.topClickY);
                 await sleep(20);
                 sendMouse("mouseDown", prep.topClickX, prep.topClickY);
@@ -3601,7 +3764,10 @@ function startTestControlServer(port) {
                 const holdCheck = await wc.executeJavaScript(`({
                   dragging: trimState.dragging,
                   cropTopPhys: trimState.cropTopPhys,
-                  driftWhileHeld: trimState.cropTopPhys - ${prep.initTop}
+                  driftWhileHeld: trimState.cropTopPhys - ${prep.initTop},
+                  hasFocus: document.hasFocus(),
+                  topHitTag: ${JSON.stringify(prep.topHitTag)},
+                  topClick: [${Math.round(prep.topClickX)}, ${Math.round(prep.topClickY)}]
                 })`);
 
                 // 2. REAL Chromium drag downward + release INSIDE #scroll-trim-modal

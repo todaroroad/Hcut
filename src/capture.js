@@ -269,6 +269,36 @@ class NativeScreenDaemon {
     return this.sendCommand("wheelstate", 250);
   }
 
+  startWheelGovernor({ targetX, targetY, ignorePid = process.pid, rateDeltaPerSec = 720, panelRect = null } = {}) {
+    const pL = panelRect ? Math.round(panelRect.left || 0) : 0;
+    const pT = panelRect ? Math.round(panelRect.top || 0) : 0;
+    const pR = panelRect ? Math.round(panelRect.right || 0) : 0;
+    const pB = panelRect ? Math.round(panelRect.bottom || 0) : 0;
+    return this.sendCommand(
+      `wheelgov_start|${Math.round(targetX)}|${Math.round(targetY)}|${Math.round(ignorePid)}|${Math.round(rateDeltaPerSec)}|${pL}|${pT}|${pR}|${pB}`,
+      600
+    );
+  }
+
+  updateWheelGovernorRate(rateDeltaPerSec) {
+    return this.sendNoReply(`wheelgov_rate_nr|${Math.round(rateDeltaPerSec)}`);
+  }
+
+  updateWheelGovernorPanelRect(panelRect) {
+    if (!panelRect) return this.sendNoReply("wheelgov_panel_nr|0|0|0|0");
+    return this.sendNoReply(
+      `wheelgov_panel_nr|${Math.round(panelRect.left || 0)}|${Math.round(panelRect.top || 0)}|${Math.round(panelRect.right || 0)}|${Math.round(panelRect.bottom || 0)}`
+    );
+  }
+
+  pingWheelGovernor() {
+    return this.sendNoReply("wheelgov_ping_nr");
+  }
+
+  stopWheelGovernor() {
+    return this.sendCommand("wheelgov_stop", 500);
+  }
+
   stop() {
     if (this.proc && !this.proc.killed) {
       try {

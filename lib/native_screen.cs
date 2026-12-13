@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
@@ -14,8 +15,8 @@ using Accessibility;
 [assembly: AssemblyDescription("Hcut Native Screen Capture & Window Engine")]
 [assembly: AssemblyProduct("Hcut")]
 [assembly: AssemblyCompany("Hcut")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.3.0")]
+[assembly: AssemblyFileVersion("1.2.3.0")]
 
 class NativeScreen {
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -29,6 +30,7 @@ class NativeScreen {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFOEX lpmi);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder strText, int maxCount);
@@ -68,6 +70,13 @@ class NativeScreen {
     [DllImport("user32.dll")] static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
     [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG lpMsg);
     [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostThreadMessageW(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)] static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookExW(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, out uint pvParam, uint fWinIni);
     [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
     [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, byte[] pData, ref uint pcbSize, uint cbSizeHeader);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string lpModuleName);
@@ -104,6 +113,16 @@ class NativeScreen {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
 
     delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSLLHOOKSTRUCT {
+        public POINT pt;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct MOUSEINPUT {
@@ -262,6 +281,46 @@ class NativeScreen {
     static long s_lastHwWheelDelta = 0;
     static long s_lastHwWheelTicks = 0;
     static WndProcDelegate s_rawWndProcKeepAlive = null;
+
+    // Session-scoped WH_MOUSE_LL pure pass-through / excess-drop scroll governor state
+    const int WH_MOUSE_LL = 14;
+    const uint LLMHF_ANY_INJECTED = 0x00000003;
+    const uint SPI_GETWHEELSCROLLLINES = 0x0068;
+    const uint WM_TIMER = 0x0113;
+    const uint WM_APP_GOV_START = 0x8001;
+    const uint WM_APP_GOV_STOP = 0x8002;
+    const uint WM_APP_GOV_RATE = 0x8003;
+    const double GOV_WHEEL_DELTA = 120.0;
+    const double GOV_BUCKET_CAP = 210.0; // 1.75x notch: blocks 2-notch bursts while avoiding discrete quantization stall
+
+    static readonly long s_govWatchdogTicks = (long)(Stopwatch.Frequency * 1.5);
+    static readonly long s_govClampHysteresisTicks = (long)(Stopwatch.Frequency * 0.35);
+    static uint s_govThreadId = 0;
+    static readonly ManualResetEventSlim s_govThreadReady = new ManualResetEventSlim(false);
+    static readonly AutoResetEvent s_govSyncDone = new AutoResetEvent(false);
+    static LowLevelMouseProc s_mouseHookProcKeepAlive = null;
+    static WndProcDelegate s_govQueueWndProcKeepAlive = null;
+    static IntPtr s_hMouseHook = IntPtr.Zero;
+    static UIntPtr s_govWatchdogTimerId = UIntPtr.Zero;
+
+    // Cross-thread atomic governor state (all 64-bit values accessed strictly via Interlocked for AnyCPU 32/64-bit safety)
+    static int s_govActive = 0;
+    static int s_govHookInstalled = 0;
+    static long s_govRateDeltaPerSec = 720;
+    static long s_govTargetRectPacked = 0;
+    static long s_govPanelRectPacked = 0;
+    static long s_govLastHeartbeatTs = 0;
+    static long s_govPassedDeltaAbs = 0;
+    static long s_govPassedDeltaSigned = 0;
+    static long s_govDroppedDeltaAbs = 0;
+    static long s_govDroppedCount = 0;
+    static long s_govLastDropTs = 0;
+    static IntPtr s_govTargetHwnd = IntPtr.Zero;
+
+    // Hook-thread-exclusive token bucket state (zero locks, zero races!)
+    static double s_govTokens = GOV_WHEEL_DELTA;
+    static long s_govLastRefillTs = 0;
+    static double s_govActiveRate = 720.0;
 
     static bool IsBrowserOrWebSurfaceClass(string cls) {
         if (string.IsNullOrEmpty(cls)) return false;
@@ -1089,7 +1148,8 @@ class NativeScreen {
                                     // Hardware wheel events have non-null hDevice; synthetic SendInput events have hDevice == 0!
                                     if (dwType == 0 && hDevice != 0) {
                                         ushort btnFlags = BitConverter.ToUInt16(rawBuf, (int)hdrSize + 4);
-                                        if ((btnFlags & 0x0400) != 0 || (btnFlags & 0x0800) != 0) {
+                                        // Strictly observe vertical RI_MOUSE_WHEEL (0x0400) ONLY; ignore horizontal 0x0800!
+                                        if ((btnFlags & 0x0400) != 0) {
                                             short wheelDelta = BitConverter.ToInt16(rawBuf, (int)hdrSize + 6);
                                             Interlocked.Increment(ref s_hwWheelSeq);
                                             Interlocked.Exchange(ref s_lastHwWheelDelta, wheelDelta);
@@ -1135,6 +1195,340 @@ class NativeScreen {
             th.Name = "HcutRawWheelWatcher";
             th.Start();
         } catch {}
+    }
+
+    static long PackRectAtomic(int l, int t, int r, int b) {
+        if (r <= l || b <= t) return 0;
+        ushort ul = unchecked((ushort)(short)Math.Max(-32768, Math.Min(32767, l)));
+        ushort ut = unchecked((ushort)(short)Math.Max(-32768, Math.Min(32767, t)));
+        ushort ur = unchecked((ushort)(short)Math.Max(-32768, Math.Min(32767, r)));
+        ushort ub = unchecked((ushort)(short)Math.Max(-32768, Math.Min(32767, b)));
+        return ((long)ul << 48) | ((long)ut << 32) | ((long)ur << 16) | (long)ub;
+    }
+
+    static bool PointInPackedRect(int x, int y, long packed) {
+        if (packed == 0) return false;
+        int l = (short)((packed >> 48) & 0xFFFF);
+        int t = (short)((packed >> 32) & 0xFFFF);
+        int r = (short)((packed >> 16) & 0xFFFF);
+        int b = (short)(packed & 0xFFFF);
+        if (r <= l || b <= t) return false;
+        return x >= l && x < r && y >= t && y < b;
+    }
+
+    static void RefillGovTokensOnHookThread(long nowTs) {
+        long dtTicks = nowTs - s_govLastRefillTs;
+        s_govLastRefillTs = nowTs;
+        if (dtTicks > 0) {
+            double dtSec = (double)dtTicks / (double)Stopwatch.Frequency;
+            s_govTokens = Math.Min(GOV_BUCKET_CAP, s_govTokens + dtSec * s_govActiveRate);
+        }
+    }
+
+    static void UninstallMouseHookOnHookThread() {
+        if (s_govWatchdogTimerId != UIntPtr.Zero) {
+            try { KillTimer(IntPtr.Zero, s_govWatchdogTimerId); } catch {}
+            s_govWatchdogTimerId = UIntPtr.Zero;
+        }
+        if (s_hMouseHook != IntPtr.Zero) {
+            try { UnhookWindowsHookEx(s_hMouseHook); } catch {}
+            s_hMouseHook = IntPtr.Zero;
+        }
+        Interlocked.Exchange(ref s_govHookInstalled, 0);
+        Interlocked.Exchange(ref s_govActive, 0);
+    }
+
+    // Strict O(1) lock-free WH_MOUSE_LL callback: zero locks, zero allocations, zero Win32 window calls, zero SendInput!
+    static IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
+        if (nCode < 0 || (uint)wParam.ToInt64() != WM_MOUSEWHEEL) {
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+        if (Volatile.Read(ref s_govActive) == 0) {
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+
+        long nowTs = Stopwatch.GetTimestamp();
+        if (nowTs - Interlocked.Read(ref s_govLastHeartbeatTs) > s_govWatchdogTicks) {
+            // Watchdog expired: fail-open immediately (timer unhooks cleanly on hook thread)
+            Interlocked.Exchange(ref s_govActive, 0);
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+
+        MSLLHOOKSTRUCT ms = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+        if ((ms.flags & LLMHF_ANY_INJECTED) != 0) {
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+
+        short delta = unchecked((short)((ms.mouseData >> 16) & 0xFFFF));
+        if (delta == 0) {
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+
+        // Always allow native scrolling over Hcut floating #scroll-panel (e.g. #scroll-thumb-wrap)
+        long panelPacked = Interlocked.Read(ref s_govPanelRectPacked);
+        if (PointInPackedRect(ms.pt.X, ms.pt.Y, panelPacked)) {
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+
+        // Fail-open outside the identified target window rect
+        long targetPacked = Interlocked.Read(ref s_govTargetRectPacked);
+        if (!PointInPackedRect(ms.pt.X, ms.pt.Y, targetPacked)) {
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+
+        RefillGovTokensOnHookThread(nowTs);
+        double cost = Math.Abs((double)delta);
+        double effectiveCost = Math.Min(cost, GOV_BUCKET_CAP);
+        if (s_govTokens + 1e-6 >= effectiveCost) {
+            s_govTokens = Math.Max(0.0, s_govTokens - effectiveCost);
+            Interlocked.Add(ref s_govPassedDeltaAbs, (long)Math.Abs((int)delta));
+            Interlocked.Add(ref s_govPassedDeltaSigned, (long)delta);
+            return CallNextHookEx(s_hMouseHook, nCode, wParam, lParam);
+        }
+
+        // Over safe speed ceiling -> drop excess raw wheel event cleanly (zero tail scroll, UIPI-safe)
+        Interlocked.Add(ref s_govDroppedDeltaAbs, (long)Math.Abs((int)delta));
+        Interlocked.Increment(ref s_govDroppedCount);
+        Interlocked.Exchange(ref s_govLastDropTs, nowTs);
+        return new IntPtr(1);
+    }
+
+    static void EnsureWheelGovThreadStarted() {
+        if (s_govThreadReady.IsSet && s_govThreadId != 0) return;
+        s_mouseHookProcKeepAlive = new LowLevelMouseProc(MouseHookCallback);
+        s_govQueueWndProcKeepAlive = (h, m, w, l) => DefWindowProcW(h, m, w, l);
+        var th = new Thread(() => {
+            try {
+                s_govThreadId = GetCurrentThreadId();
+                // Creating a hidden message-only window guarantees a Win32 message queue exists before Set()
+                IntPtr hInst = GetModuleHandleW(null);
+                string cls = "HcutWheelGovQueue_" + Process.GetCurrentProcess().Id;
+                var wc = new WNDCLASSEX {
+                    cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEX)),
+                    lpfnWndProc = s_govQueueWndProcKeepAlive,
+                    hInstance = hInst,
+                    lpszClassName = cls
+                };
+                RegisterClassExW(ref wc);
+                IntPtr qWnd = CreateWindowExW(0, cls, "", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, hInst, IntPtr.Zero);
+                s_govThreadReady.Set();
+
+                MSG msg;
+                while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0) {
+                    if (msg.message == WM_APP_GOV_START) {
+                        if (s_hMouseHook == IntPtr.Zero) {
+                            s_hMouseHook = SetWindowsHookExW(WH_MOUSE_LL, s_mouseHookProcKeepAlive, GetModuleHandleW(null), 0);
+                        }
+                        bool installed = s_hMouseHook != IntPtr.Zero;
+                        Interlocked.Exchange(ref s_govHookInstalled, installed ? 1 : 0);
+                        s_govActiveRate = Math.Max(30.0, Math.Min(2880.0, (double)Interlocked.Read(ref s_govRateDeltaPerSec)));
+                        s_govTokens = GOV_WHEEL_DELTA;
+                        s_govLastRefillTs = Stopwatch.GetTimestamp();
+                        if (installed) {
+                            Interlocked.Exchange(ref s_govActive, 1);
+                            if (s_govWatchdogTimerId == UIntPtr.Zero) {
+                                s_govWatchdogTimerId = SetTimer(IntPtr.Zero, UIntPtr.Zero, 250, IntPtr.Zero);
+                            }
+                        } else {
+                            Interlocked.Exchange(ref s_govActive, 0);
+                        }
+                        s_govSyncDone.Set();
+                        continue;
+                    }
+                    if (msg.message == WM_APP_GOV_STOP) {
+                        UninstallMouseHookOnHookThread();
+                        s_govSyncDone.Set();
+                        continue;
+                    }
+                    if (msg.message == WM_APP_GOV_RATE) {
+                        RefillGovTokensOnHookThread(Stopwatch.GetTimestamp());
+                        s_govActiveRate = Math.Max(30.0, Math.Min(2880.0, (double)Interlocked.Read(ref s_govRateDeltaPerSec)));
+                        continue;
+                    }
+                    if (msg.message == WM_TIMER) {
+                        if (s_hMouseHook != IntPtr.Zero) {
+                            long nowTs = Stopwatch.GetTimestamp();
+                            if (Volatile.Read(ref s_govActive) == 0 ||
+                                (nowTs - Interlocked.Read(ref s_govLastHeartbeatTs)) > s_govWatchdogTicks) {
+                                UninstallMouseHookOnHookThread();
+                            }
+                        }
+                        continue;
+                    }
+                    TranslateMessage(ref msg);
+                    DispatchMessageW(ref msg);
+                }
+            } catch {
+                UninstallMouseHookOnHookThread();
+                try { s_govSyncDone.Set(); } catch {}
+            }
+        });
+        th.IsBackground = true;
+        th.Name = "HcutWheelGovernor";
+        th.Start();
+        s_govThreadReady.Wait(1000);
+    }
+
+    static bool IsHcutOverlayHwnd(IntPtr hwnd, uint ignorePid) {
+        if (hwnd == IntPtr.Zero) return true;
+        uint pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (ignorePid != 0 && pid == ignorePid) return true;
+        var sb = new StringBuilder(64);
+        GetWindowText(hwnd, sb, 64);
+        string t = sb.ToString();
+        return t.Contains("Snipper - Hcut");
+    }
+
+    static IntPtr FindTargetRootHwndAtPoint(int px, int py, uint ignorePid) {
+        IntPtr raw = WindowFromPoint(new POINT { X = px, Y = py });
+        if (raw != IntPtr.Zero) {
+            IntPtr root = GetAncestor(raw, GA_ROOT);
+            if (root == IntPtr.Zero) root = raw;
+            if (!IsHcutOverlayHwnd(root, ignorePid)) return root;
+        }
+        // Fallback: walk top-level Z-order to find topmost visible non-cloaked non-Hcut window containing (px, py)
+        IntPtr found = IntPtr.Zero;
+        try {
+            EnumWindows((hWnd, lp) => {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+                int cloaked = 0;
+                if (DwmGetWindowCloaked(hWnd, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return true;
+                int ex = GetWindowLong(hWnd, GWL_EXSTYLE);
+                if ((ex & WS_EX_TRANSPARENT) != 0) return true;
+                if (IsHcutOverlayHwnd(hWnd, ignorePid)) return true;
+                RECT r;
+                if (DwmGetWindowFrame(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out r, 16) != 0) {
+                    if (!GetWindowRect(hWnd, out r)) return true;
+                }
+                if (px >= r.Left && px < r.Right && py >= r.Top && py < r.Bottom) {
+                    found = hWnd;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+        } catch {}
+        return found;
+    }
+
+    static void RefreshGovTargetBoundsOffHook() {
+        IntPtr h = s_govTargetHwnd;
+        if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) {
+            Interlocked.Exchange(ref s_govTargetRectPacked, 0);
+            return;
+        }
+        RECT r;
+        if (DwmGetWindowFrame(h, DWMWA_EXTENDED_FRAME_BOUNDS, out r, 16) != 0) {
+            if (!GetWindowRect(h, out r)) {
+                Interlocked.Exchange(ref s_govTargetRectPacked, 0);
+                return;
+            }
+        }
+        Interlocked.Exchange(ref s_govTargetRectPacked, PackRectAtomic(r.Left, r.Top, r.Right, r.Bottom));
+    }
+
+    static string StartWheelGovernorJson(int targetX, int targetY, uint ignorePid, int rateDeltaPerSec, int pL, int pT, int pR, int pB) {
+        try {
+            EnsureWheelGovThreadStarted();
+            if (s_govThreadId == 0) {
+                return "{\"ok\":false,\"error\":\"governor thread not ready\"}";
+            }
+            uint scrollLines = 3;
+            try { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, out scrollLines, 0); } catch { scrollLines = 3; }
+
+            IntPtr targetRoot = FindTargetRootHwndAtPoint(targetX, targetY, ignorePid);
+            if (targetRoot == IntPtr.Zero) {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"ok\":false,\"error\":\"target-hwnd-not-found\",\"scrollLines\":{0}}}",
+                    scrollLines
+                );
+            }
+
+            s_govTargetHwnd = targetRoot;
+            RefreshGovTargetBoundsOffHook();
+            long targetPacked = Interlocked.Read(ref s_govTargetRectPacked);
+            if (targetPacked == 0) {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"ok\":false,\"error\":\"target-rect-empty\",\"scrollLines\":{0}}}",
+                    scrollLines
+                );
+            }
+
+            int clampedRate = Math.Max(30, Math.Min(2880, rateDeltaPerSec));
+            Interlocked.Exchange(ref s_govRateDeltaPerSec, clampedRate);
+            Interlocked.Exchange(ref s_govPanelRectPacked, PackRectAtomic(pL, pT, pR, pB));
+            Interlocked.Exchange(ref s_govLastHeartbeatTs, Stopwatch.GetTimestamp());
+            Interlocked.Exchange(ref s_govPassedDeltaAbs, 0);
+            Interlocked.Exchange(ref s_govPassedDeltaSigned, 0);
+            Interlocked.Exchange(ref s_govDroppedDeltaAbs, 0);
+            Interlocked.Exchange(ref s_govDroppedCount, 0);
+            Interlocked.Exchange(ref s_govLastDropTs, 0);
+
+            s_govSyncDone.Reset();
+            PostThreadMessageW(s_govThreadId, WM_APP_GOV_START, IntPtr.Zero, IntPtr.Zero);
+            s_govSyncDone.WaitOne(350);
+
+            bool installed = Volatile.Read(ref s_govHookInstalled) == 1;
+            int tl = (short)((targetPacked >> 48) & 0xFFFF);
+            int tt = (short)((targetPacked >> 32) & 0xFFFF);
+            int tr = (short)((targetPacked >> 16) & 0xFFFF);
+            int tb = (short)(targetPacked & 0xFFFF);
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":{0},\"hookInstalled\":{0},\"targetHwnd\":{1},\"scrollLines\":{2},\"rateDeltaPerSec\":{3},\"targetRect\":[{4},{5},{6},{7}]}}",
+                installed ? "true" : "false", targetRoot.ToInt64(), scrollLines, clampedRate, tl, tt, tr, tb
+            );
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
+    }
+
+    static void UpdateWheelGovRateNoReply(int rateDeltaPerSec) {
+        int clamped = Math.Max(30, Math.Min(2880, rateDeltaPerSec));
+        Interlocked.Exchange(ref s_govRateDeltaPerSec, clamped);
+        Interlocked.Exchange(ref s_govLastHeartbeatTs, Stopwatch.GetTimestamp());
+        if (s_govThreadId != 0 && Volatile.Read(ref s_govHookInstalled) == 1) {
+            PostThreadMessageW(s_govThreadId, WM_APP_GOV_RATE, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
+    static void UpdateWheelGovPanelRectNoReply(int l, int t, int r, int b) {
+        Interlocked.Exchange(ref s_govPanelRectPacked, PackRectAtomic(l, t, r, b));
+    }
+
+    static void PingWheelGovNoReply() {
+        Interlocked.Exchange(ref s_govLastHeartbeatTs, Stopwatch.GetTimestamp());
+        if (Volatile.Read(ref s_govActive) == 1) {
+            RefreshGovTargetBoundsOffHook();
+        }
+    }
+
+    static string StopWheelGovernorJson() {
+        try {
+            Interlocked.Exchange(ref s_govActive, 0);
+            Interlocked.Exchange(ref s_govTargetRectPacked, 0);
+            Interlocked.Exchange(ref s_govPanelRectPacked, 0);
+            s_govTargetHwnd = IntPtr.Zero;
+            if (s_govThreadId != 0 && Volatile.Read(ref s_govHookInstalled) == 1) {
+                s_govSyncDone.Reset();
+                PostThreadMessageW(s_govThreadId, WM_APP_GOV_STOP, IntPtr.Zero, IntPtr.Zero);
+                s_govSyncDone.WaitOne(350);
+            }
+            long passedAbs = Interlocked.Read(ref s_govPassedDeltaAbs);
+            long passedSigned = Interlocked.Read(ref s_govPassedDeltaSigned);
+            long droppedAbs = Interlocked.Read(ref s_govDroppedDeltaAbs);
+            long droppedCnt = Interlocked.Read(ref s_govDroppedCount);
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"hookInstalled\":{0},\"passedDeltaAbs\":{1},\"passedDeltaSigned\":{2},\"droppedDeltaAbs\":{3},\"droppedCount\":{4}}}",
+                Volatile.Read(ref s_govHookInstalled) == 1 ? "true" : "false",
+                passedAbs, passedSigned, droppedAbs, droppedCnt
+            );
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        }
     }
 
     static MonitorCaptureSlot EnsureRectSlot(string outPath, int w, int h, IntPtr hdcScreen) {
@@ -1227,11 +1621,24 @@ class NativeScreen {
             double elapsedMs = (DateTime.UtcNow.Ticks - t0) / 10000.0;
             long wheelSeq = Interlocked.Read(ref s_hwWheelSeq);
             long wheelDelta = Interlocked.Read(ref s_lastHwWheelDelta);
+            bool govActive = Volatile.Read(ref s_govActive) == 1 && Volatile.Read(ref s_govHookInstalled) == 1;
+            if (govActive) {
+                Interlocked.Exchange(ref s_govLastHeartbeatTs, Stopwatch.GetTimestamp());
+                RefreshGovTargetBoundsOffHook();
+            }
+            long govPassedAbs = Interlocked.Read(ref s_govPassedDeltaAbs);
+            long govPassedSigned = Interlocked.Read(ref s_govPassedDeltaSigned);
+            long govDroppedAbs = Interlocked.Read(ref s_govDroppedDeltaAbs);
+            long govDroppedCount = Interlocked.Read(ref s_govDroppedCount);
+            long govLastDrop = Interlocked.Read(ref s_govLastDropTs);
+            bool govClamping = govActive && govLastDrop > 0 && (Stopwatch.GetTimestamp() - govLastDrop) <= s_govClampHysteresisTicks;
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "{{\"ok\":true,\"x\":{0},\"y\":{1},\"w\":{2},\"h\":{3},\"path\":\"{4}\",\"headerOffset\":64,\"pixelBytes\":{5},\"totalBytes\":{6},\"directMap\":{7},\"hwWheelSeq\":{8},\"lastHwWheelDelta\":{9},\"elapsedMs\":{10}}}",
+                "{{\"ok\":true,\"x\":{0},\"y\":{1},\"w\":{2},\"h\":{3},\"path\":\"{4}\",\"headerOffset\":64,\"pixelBytes\":{5},\"totalBytes\":{6},\"directMap\":{7},\"hwWheelSeq\":{8},\"lastHwWheelDelta\":{9},\"govActive\":{10},\"govClamping\":{11},\"govPassedAbs\":{12},\"govPassedSigned\":{13},\"govDroppedAbs\":{14},\"govDroppedCount\":{15},\"elapsedMs\":{16}}}",
                 x, y, w, h, JsonEscape(slot.FilePath), pixelBytes, slot.TotalBytes,
                 slot.DirectMappedSection ? "true" : "false", wheelSeq, wheelDelta,
+                govActive ? "true" : "false", govClamping ? "true" : "false",
+                govPassedAbs, govPassedSigned, govDroppedAbs, govDroppedCount,
                 elapsedMs.ToString("F2", CultureInfo.InvariantCulture)
             );
         } catch (Exception ex) {
@@ -1409,6 +1816,9 @@ class NativeScreen {
             return;
         }
 
+        AppDomain.CurrentDomain.ProcessExit += (s, e) => {
+            try { StopWheelGovernorJson(); } catch {}
+        };
         StartRawWheelWatcher();
 
         string line;
@@ -1545,8 +1955,32 @@ class NativeScreen {
                 long d = Interlocked.Read(ref s_lastHwWheelDelta);
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "{{\"ok\":true,\"hwWheelSeq\":{0},\"lastHwWheelDelta\":{1}}}", seq, d));
                 Console.Out.Flush();
+            } else if (line.StartsWith("wheelgov_start|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 9) {
+                    Console.WriteLine(StartWheelGovernorJson(
+                        int.Parse(parts[1]), int.Parse(parts[2]), uint.Parse(parts[3]), int.Parse(parts[4]),
+                        int.Parse(parts[5]), int.Parse(parts[6]), int.Parse(parts[7]), int.Parse(parts[8])
+                    ));
+                } else {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"wheelgov_start requires 8 args\"}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("wheelgov_rate_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 2) UpdateWheelGovRateNoReply(int.Parse(parts[1]));
+            } else if (line.StartsWith("wheelgov_panel_nr|")) {
+                var parts = line.Split('|');
+                if (parts.Length >= 5) UpdateWheelGovPanelRectNoReply(int.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]), int.Parse(parts[4]));
+            } else if (line == "wheelgov_ping_nr") {
+                PingWheelGovNoReply();
+            } else if (line == "wheelgov_stop") {
+                Console.WriteLine(StopWheelGovernorJson());
+                Console.Out.Flush();
             }
         }
+
+        StopWheelGovernorJson();
 
         ClearAllHoleRegionsSafe();
         foreach (var kv in s_slots) kv.Value.Dispose();

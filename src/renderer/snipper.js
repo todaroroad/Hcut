@@ -150,6 +150,8 @@ let idleMemoryTimer = null;
 let scrollBusy = false;
 let scrollUiState = null;
 let scrollPanelHovering = false;
+let lastSentScrollPanelRectKey = "";
+let lastScrollPanelPhysRect = null;
 let trimFrameRaf = 0;
 const trimState = {
   fullPhysW: 0,
@@ -243,6 +245,8 @@ function resetScrollUiAndTrimState() {
   scrollBusy = false;
   scrollUiState = null;
   scrollPanelHovering = false;
+  lastSentScrollPanelRectKey = "";
+  lastScrollPanelPhysRect = null;
   trimState.fullPhysW = 0;
   trimState.fullPhysH = 0;
   trimState.cropTopPhys = 0;
@@ -3313,6 +3317,22 @@ function positionScrollPanel() {
 
   scrollPanel.style.left = `${left}px`;
   scrollPanel.style.top = `${top}px`;
+
+  // Report live physical exclusion rect to native WH_MOUSE_LL governor so #scroll-thumb-wrap always scrolls natively
+  const dispPhysX = displayInfo?.physBounds?.x ?? Math.round((displayInfo?.bounds?.x || 0) * sf);
+  const dispPhysY = displayInfo?.physBounds?.y ?? Math.round((displayInfo?.bounds?.y || 0) * sf);
+  const physPanel = {
+    left: Math.round(dispPhysX + (left - 6) * sf),
+    top: Math.round(dispPhysY + (top - 6) * sf),
+    right: Math.round(dispPhysX + (left + panelW + 6) * sf),
+    bottom: Math.round(dispPhysY + (top + panelH + 6) * sf)
+  };
+  lastScrollPanelPhysRect = physPanel;
+  const panelKey = `${physPanel.left},${physPanel.top},${physPanel.right},${physPanel.bottom}`;
+  if (panelKey !== lastSentScrollPanelRectKey) {
+    lastSentScrollPanelRectKey = panelKey;
+    ipcRenderer.send("snipper-scroll-panel-rect", physPanel);
+  }
 }
 
 function getMinTrimKeepPhys() {
@@ -3945,6 +3965,7 @@ function applyScrollUiState(st) {
 
   let pillCls = "scp-status scp-manual";
   let pillTxt = "请单向滚动页面";
+  const govClamping = Boolean(st.speedGovernor?.clamping);
   if (st.reverseScrollWarning) {
     pillCls = "scp-status scp-warn";
     const dirWord = st.lockedDirection === "up" ? "向上" : "向下";
@@ -3955,6 +3976,9 @@ function applyScrollUiState(st) {
   } else if (st.reachedEnd || st.status === "reached-end") {
     pillCls = "scp-status scp-end";
     pillTxt = st.reachedMaxHeight ? "已达 30,000px 上限" : "已到尽头，可点完成";
+  } else if (govClamping) {
+    pillCls = "scp-status scp-governor";
+    pillTxt = "已按安全上限匀速采集";
   } else if (st.lockedDirection === "down") {
     pillCls = "scp-status scp-auto";
     pillTxt = "已锁定单向向下采集";
@@ -3968,6 +3992,8 @@ function applyScrollUiState(st) {
   if (scrollDirHint) {
     if (st.reverseScrollWarning) {
       scrollDirHint.textContent = "已忽略反向滚动，多截内容可在完成后上下裁切";
+    } else if (govClamping) {
+      scrollDirHint.textContent = "已自动锁定安全滚速防断层 · 继续同向滚动即可";
     } else if (st.lockedDirection === "down") {
       scrollDirHint.textContent = "继续向下滚动采集 · 点完成进入上下长度裁切";
     } else if (st.lockedDirection === "up") {
@@ -4051,7 +4077,8 @@ async function startLongScreenshotMode() {
       displayBounds: displayInfo?.bounds,
       scaleFactor: sf,
       rect: { x: sel.x, y: sel.y, w: sel.w, h: sel.h },
-      physRect
+      physRect,
+      panelPhysRect: lastScrollPanelPhysRect
     });
     if (!res || !res.ok) {
       showSnipToast(`无法启动长截图: ${res?.error || "未知错误"}`, 1800);
