@@ -2,6 +2,11 @@
 
 const fs = require("fs");
 const { ipcRenderer } = require("electron");
+const {
+  CounterSequenceState,
+  sanitizeCounterLabel,
+  parsePositiveCounterInt
+} = require("../counter-logic");
 
 const bgCanvas = document.getElementById("bg-canvas");
 const annoCanvas = document.getElementById("anno-canvas");
@@ -53,6 +58,15 @@ const cpPreview = document.getElementById("cp-preview");
 const cpHexInput = document.getElementById("cp-hex-input");
 const cpDoneBtn = document.getElementById("cp-done-btn");
 const textEditor = document.getElementById("text-editor");
+const counterInlineEditor = document.getElementById("counter-inline-editor");
+const counterGhostPreview = document.getElementById("counter-ghost-preview");
+const btnCounterDec = document.getElementById("btn-counter-dec");
+const btnCounterInc = document.getElementById("btn-counter-inc");
+const inputCounterNext = document.getElementById("input-counter-next");
+const btnCounterReset = document.getElementById("btn-counter-reset");
+const btnCounterLock = document.getElementById("btn-counter-lock");
+const svgCounterLockShackle = document.getElementById("svg-counter-lock-shackle");
+const btnCounterPerColor = document.getElementById("btn-counter-per-color");
 const imgSearchDropdown = document.getElementById("img-search-dropdown");
 const arrowStyleList = document.getElementById("arrow-style-list");
 
@@ -442,7 +456,10 @@ const groupWidths = {
   eraser: TOOL_WIDTH_PRESETS.eraser.thin
 };
 let strokeColor = "#FF3B30";
-let counterSeq = 1;
+const counterState = new CounterSequenceState({ perColor: false, locked: false, color: strokeColor });
+let counterAltHeld = false;
+let editingCounterIdx = -1;
+let lastCounterStampMeta = null;
 let actions = [];
 let undoStack = [];
 let redoStack = [];
@@ -453,6 +470,137 @@ let dragActionOrig = null;
 let dragActionBounds0 = null;
 let dragActionMoved = false;
 let editingTextIdx = -1;
+
+function getCounterTextColor(hex) {
+  const clean = String(hex || "#FF3B30").toUpperCase();
+  return clean === "#FFFFFF" || clean === "#FFCC00" || clean === "#F5E6B3" || clean === "#FFD56B" || clean === "#D1D1D6"
+    ? "#1D1D1F"
+    : "#FFFFFF";
+}
+
+function getCounterFontPx(radius, label) {
+  const len = String(label ?? "1").length;
+  const scale = len >= 3 ? 0.78 : len === 2 ? 0.94 : 1.15;
+  return Math.max(9, Math.round(radius * scale));
+}
+
+function syncCounterSubbarUi() {
+  if (inputCounterNext && document.activeElement !== inputCounterNext) {
+    inputCounterNext.value = String(counterState.nextNum);
+  }
+  if (btnCounterLock) {
+    btnCounterLock.classList.toggle("active", counterState.locked);
+    btnCounterLock.setAttribute("aria-pressed", counterState.locked ? "true" : "false");
+  }
+  if (svgCounterLockShackle) {
+    svgCounterLockShackle.setAttribute(
+      "d",
+      counterState.locked ? "M5.5 7.2V5.2a2.5 2.5 0 015 0v2" : "M5.5 7.2V5.1a2.5 2.5 0 014.8-.9"
+    );
+  }
+  if (btnCounterPerColor) {
+    btnCounterPerColor.classList.toggle("active", counterState.perColor);
+    btnCounterPerColor.setAttribute("aria-pressed", counterState.perColor ? "true" : "false");
+  }
+  updateCounterGhostPreview();
+}
+
+function hideCounterGhostPreview() {
+  if (counterGhostPreview && !counterGhostPreview.classList.contains("hidden")) {
+    counterGhostPreview.classList.add("hidden");
+  }
+}
+
+function updateCounterGhostPreview() {
+  if (!counterGhostPreview) return;
+  const showGhost =
+    phase === "locked" &&
+    activeGroup === "counter" &&
+    sel &&
+    hasCursor &&
+    !dragMode &&
+    editingCounterIdx < 0 &&
+    textEditor.classList.contains("hidden") &&
+    (!counterInlineEditor || counterInlineEditor.classList.contains("hidden")) &&
+    customColorPopover.classList.contains("hidden") &&
+    pointInRect(sel, mousePos.x, mousePos.y, 4);
+
+  if (!showGhost) {
+    hideCounterGhostPreview();
+    return;
+  }
+
+  const radius = 10 + (groupWidths.counter || 3) * 0.8;
+  const pt = clampPointToSelection(mousePos.x, mousePos.y, radius + 1.5);
+  const label = counterState.getPreviewLabel({ altKey: counterAltHeld });
+  const diameter = Math.round(radius * 2);
+  const x = Math.round((pt.x - radius) * 10) / 10;
+  const y = Math.round((pt.y - radius) * 10) / 10;
+
+  counterGhostPreview.textContent = String(label);
+  counterGhostPreview.style.width = `${diameter}px`;
+  counterGhostPreview.style.height = `${diameter}px`;
+  counterGhostPreview.style.background = strokeColor;
+  counterGhostPreview.style.color = getCounterTextColor(strokeColor);
+  counterGhostPreview.style.fontSize = `${getCounterFontPx(radius, label)}px`;
+  counterGhostPreview.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  counterGhostPreview.classList.remove("hidden");
+}
+
+function openCounterInlineEditor(idx) {
+  if (!counterInlineEditor || idx < 0 || idx >= actions.length) return;
+  const act = actions[idx];
+  if (!act || act.tool !== "counter") return;
+  commitTextEditor();
+  editingCounterIdx = idx;
+  selectedActionIdx = -1;
+  hideCounterGhostPreview();
+
+  const radius = Math.max(13, 10 + (act.width || 3) * 0.8);
+  const diameter = Math.round(radius * 2 + 4);
+  counterInlineEditor.value = String(act.num ?? "1");
+  counterInlineEditor.style.width = `${diameter}px`;
+  counterInlineEditor.style.height = `${diameter}px`;
+  counterInlineEditor.style.left = `${Math.round(act.x - diameter / 2)}px`;
+  counterInlineEditor.style.top = `${Math.round(act.y - diameter / 2)}px`;
+  counterInlineEditor.style.background = act.color || strokeColor;
+  counterInlineEditor.style.color = getCounterTextColor(act.color || strokeColor);
+  counterInlineEditor.style.fontSize = `${getCounterFontPx(radius, act.num)}px`;
+  counterInlineEditor.classList.remove("hidden");
+  renderUi();
+  setTimeout(() => {
+    if (!counterInlineEditor.classList.contains("hidden")) {
+      counterInlineEditor.focus();
+      counterInlineEditor.select();
+    }
+  }, 10);
+}
+
+function commitCounterInlineEditor({ cancel = false } = {}) {
+  if (!counterInlineEditor || counterInlineEditor.classList.contains("hidden")) {
+    editingCounterIdx = -1;
+    return;
+  }
+  const idx = editingCounterIdx;
+  const raw = counterInlineEditor.value;
+  editingCounterIdx = -1;
+  counterInlineEditor.value = "";
+  counterInlineEditor.classList.add("hidden");
+
+  if (!cancel && idx >= 0 && idx < actions.length && actions[idx]?.tool === "counter") {
+    const cleaned = sanitizeCounterLabel(raw);
+    if (cleaned !== null && String(cleaned) !== String(actions[idx].num)) {
+      pushUndoSnapshot();
+      actions[idx] = { ...actions[idx], num: cleaned };
+      counterState.syncAfterActionsChanged(actions, strokeColor);
+      invalidateCommittedAnno();
+      syncCounterSubbarUi();
+    }
+  }
+  redrawAnnotations();
+  renderUi();
+  updateCounterGhostPreview();
+}
 
 function cloneActionItem(a) {
   return a && a.points ? { ...a, points: a.points.map((p) => ({ ...p })) } : { ...a };
@@ -481,6 +629,9 @@ function applyToolPreset(group, mode, persist = false) {
   }
   if (group === "text" && !textEditor.classList.contains("hidden")) {
     textEditor.style.fontSize = `${groupWidths.text}px`;
+  }
+  if (group === "counter") {
+    updateCounterGhostPreview();
   }
   updatePresetButtons();
   if (persist) {
@@ -598,6 +749,8 @@ function setStrokeColor(hex, fromPicker = false) {
   if (!textEditor.classList.contains("hidden")) {
     textEditor.style.color = clean;
   }
+  counterState.onColorChange(clean, actions);
+  syncCounterSubbarUi();
 }
 
 function updateSvFromEvent(e) {
@@ -709,6 +862,11 @@ ipcRenderer.on("snipper-reset", () => {
   dragActionBounds0 = null;
   dragActionMoved = false;
   editingTextIdx = -1;
+  editingCounterIdx = -1;
+  lastCounterStampMeta = null;
+  counterAltHeld = false;
+  counterState.reset({ color: strokeColor });
+  counterState.setLocked(false);
   clearRendererSessionStack();
   currentLayerDepth = 1;
   hasCursor = false;
@@ -729,6 +887,11 @@ ipcRenderer.on("snipper-reset", () => {
   magnifier.classList.add("hidden");
   magHudCanvas.classList.add("hidden");
   textEditor.classList.add("hidden");
+  if (counterInlineEditor) {
+    counterInlineEditor.value = "";
+    counterInlineEditor.classList.add("hidden");
+  }
+  hideCounterGhostPreview();
   if (snipToast) snipToast.classList.add("hidden");
 
   // Clear all canvases to 100% transparent rgba(0,0,0,0) so DirectComposition swapchain NEVER retains a stale magnifier!
@@ -850,7 +1013,7 @@ function pushCurrentSessionToStack() {
     undoStack: undoStack.map(cloneActionsList),
     redoStack: redoStack.map(cloneActionsList),
     selectedActionIdx,
-    counterSeq,
+    counterSnapshot: counterState.snapshot(),
     activeGroup,
     shapeSubType,
     shapeFilled,
@@ -891,6 +1054,7 @@ function syncSubbarVisualState() {
   document.getElementById("btn-txt-bold").classList.toggle("active", textBold);
   document.getElementById("btn-txt-italic").classList.toggle("active", textItalic);
   document.getElementById("btn-txt-outline").classList.toggle("active", textOutline);
+  syncCounterSubbarUi();
   const matchingOpt = document.querySelector(`.arrow-opt[data-astyle="${arrowStyle}"]`);
   if (matchingOpt) {
     document.getElementById("arrow-style-preview").innerHTML = matchingOpt.innerHTML;
@@ -931,9 +1095,16 @@ ipcRenderer.on("snipper-pop-session", (_e, payload) => {
   dragActionBounds0 = null;
   dragActionMoved = false;
   editingTextIdx = -1;
+  editingCounterIdx = -1;
+  lastCounterStampMeta = null;
+  counterAltHeld = false;
   isPressingDetect = false;
   pressedHoverRect = null;
-  counterSeq = saved.counterSeq || 1;
+  if (saved.counterSnapshot) {
+    counterState.restore(saved.counterSnapshot);
+  } else {
+    counterState.reset({ color: saved.strokeColor || strokeColor });
+  }
   activeGroup = saved.activeGroup;
   shapeSubType = saved.shapeSubType;
   shapeFilled = saved.shapeFilled;
@@ -1114,7 +1285,12 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   dragActionBounds0 = null;
   dragActionMoved = false;
   editingTextIdx = -1;
-  counterSeq = 1;
+  editingCounterIdx = -1;
+  lastCounterStampMeta = null;
+  counterAltHeld = false;
+  counterState.setPerColor(Boolean(config.snip?.counterPerColor), []);
+  counterState.setLocked(false);
+  counterState.reset({ color: strokeColor });
   latestAccRect = null;
   cachedBgData = null;
   hasDirectSlotPixels = nextHasDirectSlot;
@@ -1124,6 +1300,12 @@ ipcRenderer.on("snipper-prepare", async (_e, payload) => {
   textEditor.value = "";
   textEditor.classList.add("hidden");
   pendingTextPos = null;
+  if (counterInlineEditor) {
+    counterInlineEditor.value = "";
+    counterInlineEditor.classList.add("hidden");
+  }
+  hideCounterGhostPreview();
+  syncCounterSubbarUi();
   customColorPopover.classList.add("hidden");
   if (snipToast) snipToast.classList.add("hidden");
   syncSnipQualityUi(config?.snip?.quality || "high");
@@ -1224,8 +1406,18 @@ ipcRenderer.on("snipper-clear-other-selection", () => {
   dragActionBounds0 = null;
   dragActionMoved = false;
   editingTextIdx = -1;
+  editingCounterIdx = -1;
+  lastCounterStampMeta = null;
+  counterAltHeld = false;
+  counterState.reset({ color: strokeColor });
   activeGroup = null;
   hasCursor = false;
+  if (counterInlineEditor) {
+    counterInlineEditor.value = "";
+    counterInlineEditor.classList.add("hidden");
+  }
+  hideCounterGhostPreview();
+  syncCounterSubbarUi();
   invalidateCommittedAnno();
   paintbar.classList.add("hidden");
   subbar.classList.add("hidden");
@@ -1653,9 +1845,14 @@ function translateActionClamped(origAct, origBounds, dx, dy) {
 
 function deleteSelectedAction() {
   if (selectedActionIdx < 0 || selectedActionIdx >= actions.length) return false;
+  const removedWasCounter = actions[selectedActionIdx]?.tool === "counter";
   pushUndoSnapshot();
   actions.splice(selectedActionIdx, 1);
   selectedActionIdx = -1;
+  if (removedWasCounter) {
+    counterState.syncAfterActionsChanged(actions, strokeColor);
+    syncCounterSubbarUi();
+  }
   invalidateCommittedAnno();
   redrawAnnotations();
   renderUi();
@@ -2133,8 +2330,10 @@ function updatePresetButtons() {
   const isThick = Math.abs(curW - spec.thick) < 0.05;
   btnPresetThin.classList.toggle("active", isThin);
   btnPresetThick.classList.toggle("active", isThick);
-  btnPresetThin.title = `${spec.thinLabel} (${spec.thin}px · 快捷键 1，滚轮可微调)`;
-  btnPresetThick.title = `${spec.thickLabel} (${spec.thick}px · 快捷键 2，滚轮可微调)`;
+  const keyHintThin = activeGroup === "counter" ? "滚轮可微调" : "快捷键 1，滚轮可微调";
+  const keyHintThick = activeGroup === "counter" ? "滚轮可微调" : "快捷键 2，滚轮可微调";
+  btnPresetThin.title = `${spec.thinLabel} (${spec.thin}px · ${keyHintThin})`;
+  btnPresetThick.title = `${spec.thickLabel} (${spec.thick}px · ${keyHintThick})`;
 }
 
 function updateToolButtons() {
@@ -2146,9 +2345,11 @@ function updateToolButtons() {
   document.getElementById("sub-linestrip").classList.toggle("hidden", activeGroup !== "linestrip");
   document.getElementById("sub-mosaic").classList.toggle("hidden", activeGroup !== "mosaic");
   document.getElementById("sub-text").classList.toggle("hidden", activeGroup !== "text");
+  document.getElementById("sub-counter").classList.toggle("hidden", activeGroup !== "counter");
   document.getElementById("color-board").classList.toggle("hidden", activeGroup === "mosaic" || activeGroup === "eraser");
 
   updatePresetButtons();
+  syncCounterSubbarUi();
   lastPaintBarLayoutKey = "";
   cachedSubbarW = 0;
   positionPaintBar();
@@ -2279,7 +2480,8 @@ function drawOneAction(ctx, act) {
   } else if (act.tool === "mosaic") {
     drawMosaicOrBlur(ctx, act.points, act.width, act.mosaicMode, act.strength);
   } else if (act.tool === "counter") {
-    const radius = 10 + act.width * 0.8;
+    const radius = 10 + (act.width || 3) * 0.8;
+    const labelStr = String(act.num ?? "1");
     ctx.beginPath();
     ctx.arc(act.x, act.y, radius, 0, Math.PI * 2);
     ctx.fillStyle = act.color;
@@ -2287,11 +2489,11 @@ function drawOneAction(ctx, act) {
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = "#ffffff";
     ctx.stroke();
-    ctx.fillStyle = act.color.toUpperCase() === "#FFFFFF" || act.color.toUpperCase() === "#FFCC00" ? "#1D1D1F" : "#FFFFFF";
-    ctx.font = `bold ${Math.round(radius * 1.15)}px -apple-system, "Segoe UI", sans-serif`;
+    ctx.fillStyle = getCounterTextColor(act.color);
+    ctx.font = `bold ${getCounterFontPx(radius, labelStr)}px -apple-system, "Segoe UI", sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(String(act.num), act.x, act.y + 0.5);
+    ctx.fillText(labelStr, act.x, act.y + 0.5);
   } else if (act.tool === "text" && act.text) {
     const fs = Math.max(12, act.width);
     ctx.font = `${act.italic ? "italic " : ""}${act.bold ? "700 " : "400 "}${fs}px -apple-system, "Microsoft YaHei UI", sans-serif`;
@@ -2559,7 +2761,8 @@ function isSnipUiChromeTarget(target) {
     target.closest("#custom-color-popover") ||
     target.closest("#img-search-dropdown") ||
     target.closest("#arrow-style-list") ||
-    target.closest("#text-editor")
+    target.closest("#text-editor") ||
+    target.closest("#counter-inline-editor")
   );
 }
 
@@ -2589,12 +2792,16 @@ window.addEventListener("pointerdown", (e) => {
       return;
     }
     if (phase === "locked") {
+      commitCounterInlineEditor({ cancel: true });
+      lastCounterStampMeta = null;
       sel = null;
       actions = [];
       undoStack = [];
       redoStack = [];
       selectedActionIdx = -1;
       activeGroup = null;
+      counterState.reset({ color: strokeColor });
+      syncCounterSubbarUi();
       invalidateCommittedAnno();
       updateToolButtons();
       phase = "detecting";
@@ -2614,6 +2821,10 @@ window.addEventListener("pointerdown", (e) => {
 
   if (!textEditor.classList.contains("hidden")) {
     commitTextEditor();
+    return;
+  }
+  if (counterInlineEditor && !counterInlineEditor.classList.contains("hidden")) {
+    commitCounterInlineEditor();
     return;
   }
 
@@ -2694,10 +2905,38 @@ window.addEventListener("pointerdown", (e) => {
         return;
       }
       if (activeGroup === "counter") {
+        const existingHit = findTopmostActionAt(mx, my);
         const radius = 10 + groupWidths.counter * 0.8;
         const pt = clampPointToSelection(mx, my, radius + 1.5);
+        const prevMeta = lastCounterStampMeta;
+        const isRapidSecondClickOnSameSpot =
+          prevMeta &&
+          Date.now() - prevMeta.ts <= 420 &&
+          Math.hypot(prevMeta.x - mx, prevMeta.y - my) <= 18;
+
+        // Double-click over a pre-existing counter badge: undo the 1st-click accidental duplicate and open inline editor!
+        if (isRapidSecondClickOnSameSpot && prevMeta.overExistingIdx >= 0 && prevMeta.overExistingIdx < actions.length - 1) {
+          const targetIdx = prevMeta.overExistingIdx;
+          lastCounterStampMeta = null;
+          undoAnnotation();
+          redoStack = [];
+          openCounterInlineEditor(targetIdx);
+          return;
+        }
+        // Double-click right on a badge just stamped on empty canvas: open inline editor for it without stamping a duplicate
+        if (isRapidSecondClickOnSameSpot && actions.length > 0 && actions[actions.length - 1]?.tool === "counter") {
+          const targetIdx = actions.length - 1;
+          lastCounterStampMeta = null;
+          openCounterInlineEditor(targetIdx);
+          return;
+        }
+
+        const overExistingIdx = existingHit >= 0 && actions[existingHit]?.tool === "counter" ? existingHit : -1;
         pushUndoSnapshot();
-        actions.push({ tool: "counter", x: pt.x, y: pt.y, num: counterSeq++, color: strokeColor, width: groupWidths.counter });
+        const stamped = counterState.stamp({ altKey: Boolean(e.altKey), color: strokeColor });
+        actions.push({ tool: "counter", x: pt.x, y: pt.y, num: stamped.label, color: strokeColor, width: groupWidths.counter });
+        lastCounterStampMeta = { ts: Date.now(), x: pt.x, y: pt.y, overExistingIdx };
+        syncCounterSubbarUi();
         invalidateCommittedAnno();
         redrawAnnotations();
         return;
@@ -3003,6 +3242,9 @@ window.addEventListener("pointermove", (e) => {
     else if (activeGroup) setCanvasCursor(pointInRect(sel, mx, my, 4) ? (activeGroup === "text" ? "text" : "crosshair") : "default");
     else if (pointInRect(sel, mx, my)) setCanvasCursor(actions.length > 0 ? "default" : "move");
     else setCanvasCursor(actions.length > 0 ? "default" : "crosshair");
+    updateCounterGhostPreview();
+  } else {
+    hideCounterGhostPreview();
   }
 });
 
@@ -3084,6 +3326,10 @@ window.addEventListener("dblclick", (e) => {
   }
   if (phase === "locked" && sel && pointInRect(sel, e.clientX, e.clientY) && !activeGroup) {
     const hitIdx = findTopmostActionAt(e.clientX, e.clientY);
+    if (hitIdx >= 0 && actions[hitIdx]?.tool === "counter") {
+      openCounterInlineEditor(hitIdx);
+      return;
+    }
     if (hitIdx >= 0 && actions[hitIdx]?.tool === "text") {
       const act = actions[hitIdx];
       editingTextIdx = hitIdx;
@@ -3132,6 +3378,9 @@ window.addEventListener(
       if (!textEditor.classList.contains("hidden") && activeGroup === "text") {
         textEditor.style.fontSize = `${groupWidths.text}px`;
       }
+      if (activeGroup === "counter") {
+        updateCounterGhostPreview();
+      }
     }
   },
   { passive: false }
@@ -3155,12 +3404,98 @@ btnPresetThick.addEventListener("click", () => {
 document.querySelectorAll(".sp-btn[data-group]").forEach((btn) => {
   btn.addEventListener("click", () => {
     commitTextEditor();
+    commitCounterInlineEditor();
     const g = btn.dataset.group;
     activeGroup = activeGroup === g ? null : g;
     if (activeGroup) selectedActionIdx = -1;
     updateToolButtons();
     renderUi();
   });
+});
+
+btnCounterDec?.addEventListener("click", () => {
+  counterState.step(-1);
+  syncCounterSubbarUi();
+});
+btnCounterInc?.addEventListener("click", () => {
+  counterState.step(1);
+  syncCounterSubbarUi();
+});
+inputCounterNext?.addEventListener("focus", () => {
+  inputCounterNext.select();
+});
+inputCounterNext?.addEventListener("input", () => {
+  const digits = inputCounterNext.value.replace(/[^\d]/g, "").slice(0, 2);
+  if (inputCounterNext.value !== digits) inputCounterNext.value = digits;
+  const parsed = parsePositiveCounterInt(digits);
+  if (parsed !== null) {
+    counterState.setNextNum(parsed);
+    updateCounterGhostPreview();
+  }
+});
+inputCounterNext?.addEventListener("blur", () => {
+  const parsed = parsePositiveCounterInt(inputCounterNext.value);
+  if (parsed !== null) {
+    counterState.setNextNum(parsed);
+  }
+  syncCounterSubbarUi();
+});
+inputCounterNext?.addEventListener("keydown", (e) => {
+  e.stopPropagation();
+  if (e.key === "Enter" || e.key === "Escape") {
+    e.preventDefault();
+    if (e.key === "Escape") {
+      inputCounterNext.value = String(counterState.nextNum);
+    }
+    inputCounterNext.blur();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    counterState.step(1);
+    inputCounterNext.value = String(counterState.nextNum);
+    updateCounterGhostPreview();
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    counterState.step(-1);
+    inputCounterNext.value = String(counterState.nextNum);
+    updateCounterGhostPreview();
+  }
+});
+btnCounterReset?.addEventListener("click", () => {
+  counterState.resetToOne();
+  syncCounterSubbarUi();
+  showSnipToast("序号已归 1（下一笔从 1 开始）", 900);
+});
+btnCounterLock?.addEventListener("click", () => {
+  const nextLocked = counterState.setLocked(!counterState.locked);
+  syncCounterSubbarUi();
+  showSnipToast(nextLocked ? `已锁定序号 ${counterState.nextNum}` : "已恢复自动递增", 950);
+});
+btnCounterPerColor?.addEventListener("click", () => {
+  const nextPerColor = !counterState.perColor;
+  counterState.setPerColor(nextPerColor, actions);
+  if (config && config.snip) config.snip.counterPerColor = nextPerColor;
+  ipcRenderer.send("snipper-save-counter-prefs", { counterPerColor: nextPerColor });
+  syncCounterSubbarUi();
+  showSnipToast(nextPerColor ? "已开启：换颜色独立从 1 起跳" : "已关闭：所有颜色连续计数", 1100);
+});
+
+counterInlineEditor?.addEventListener("pointerdown", (e) => e.stopPropagation());
+counterInlineEditor?.addEventListener("mousedown", (e) => e.stopPropagation());
+counterInlineEditor?.addEventListener("dblclick", (e) => e.stopPropagation());
+counterInlineEditor?.addEventListener("keydown", (e) => {
+  e.stopPropagation();
+  if (e.key === "Enter") {
+    e.preventDefault();
+    commitCounterInlineEditor({ cancel: false });
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    commitCounterInlineEditor({ cancel: true });
+  }
+});
+counterInlineEditor?.addEventListener("blur", () => {
+  if (editingCounterIdx >= 0) {
+    commitCounterInlineEditor({ cancel: false });
+  }
 });
 
 document.getElementById("btn-shape-alpha").addEventListener("click", (e) => {
@@ -3300,6 +3635,8 @@ function undoAnnotation() {
   redoStack.push(cloneActionsList(actions));
   actions = undoStack.pop();
   selectedActionIdx = -1;
+  counterState.syncAfterActionsChanged(actions, strokeColor);
+  syncCounterSubbarUi();
   invalidateCommittedAnno();
   redrawAnnotations();
   renderUi();
@@ -3310,6 +3647,8 @@ function redoAnnotation() {
   undoStack.push(cloneActionsList(actions));
   actions = redoStack.pop();
   selectedActionIdx = -1;
+  counterState.syncAfterActionsChanged(actions, strokeColor);
+  syncCounterSubbarUi();
   invalidateCommittedAnno();
   redrawAnnotations();
   renderUi();
@@ -3341,6 +3680,8 @@ function exportSelectionPngDataUrl() {
 
 function finishWithAction(action, visualEngine = null) {
   commitTextEditor();
+  commitCounterInlineEditor();
+  hideCounterGhostPreview();
   const { dataUrl, rect, physRect } = exportSelectionPngDataUrl();
   ipcRenderer.invoke("snipper-finish", {
     action,
@@ -4280,7 +4621,19 @@ textEditor.addEventListener("keydown", (e) => {
 });
 
 window.addEventListener("keydown", (e) => {
-  if (!textEditor.classList.contains("hidden") || document.activeElement === cpHexInput) return;
+  if (
+    !textEditor.classList.contains("hidden") ||
+    (counterInlineEditor && !counterInlineEditor.classList.contains("hidden")) ||
+    document.activeElement === cpHexInput ||
+    document.activeElement === inputCounterNext
+  ) {
+    return;
+  }
+
+  if (e.key === "Alt" && activeGroup === "counter" && !counterAltHeld) {
+    counterAltHeld = true;
+    updateCounterGhostPreview();
+  }
 
   if (phase === "scrolling") {
     if (e.key === "Escape") {
@@ -4492,7 +4845,12 @@ window.addEventListener("keydown", (e) => {
 
   if (phase === "locked" && !e.ctrlKey && !e.altKey && !e.metaKey) {
     const k = e.key.toLowerCase();
-    if (k === "1" && activeGroup && TOOL_WIDTH_PRESETS[activeGroup]) {
+    if (activeGroup === "counter" && /^[1-9]$/.test(k)) {
+      e.preventDefault();
+      counterState.setNextNum(Number(k));
+      syncCounterSubbarUi();
+      showSnipToast(`下一个序号：${k}`, 700);
+    } else if (k === "1" && activeGroup && TOOL_WIDTH_PRESETS[activeGroup]) {
       applyToolPreset(activeGroup, "thin", true);
       const spec = TOOL_WIDTH_PRESETS[activeGroup];
       showSnipToast(`已切换：${spec.thinLabel} (${spec.thin}px)`, 800);
@@ -4516,8 +4874,26 @@ window.addEventListener("keydown", (e) => {
 });
 
 window.addEventListener("keyup", (e) => {
-  if (e.key === "Shift" && !shiftUsedInAction && textEditor.classList.contains("hidden") && document.activeElement !== cpHexInput) {
+  if (e.key === "Alt" && counterAltHeld) {
+    counterAltHeld = false;
+    updateCounterGhostPreview();
+  }
+  if (
+    e.key === "Shift" &&
+    !shiftUsedInAction &&
+    textEditor.classList.contains("hidden") &&
+    (!counterInlineEditor || counterInlineEditor.classList.contains("hidden")) &&
+    document.activeElement !== cpHexInput &&
+    document.activeElement !== inputCounterNext
+  ) {
     useHexColor = !useHexColor;
     renderUi();
+  }
+});
+
+window.addEventListener("blur", () => {
+  if (counterAltHeld) {
+    counterAltHeld = false;
+    updateCounterGhostPreview();
   }
 });

@@ -3367,6 +3367,15 @@ function setupIpcHandlers() {
     } catch {}
   });
 
+  ipcMain.on("snipper-save-counter-prefs", (_e, counterPrefs) => {
+    if (!counterPrefs || typeof counterPrefs !== "object") return;
+    const nextPerColor = Boolean(counterPrefs.counterPerColor);
+    config.snip = { ...(config.snip || {}), counterPerColor: nextPerColor };
+    try {
+      saveConfig(config);
+    } catch {}
+  });
+
   ipcMain.on("snipper-cancel", async (_e, opts) => {
     if (scrollCaptureSession) {
       await cancelActiveScrollCapture();
@@ -6202,6 +6211,115 @@ function startTestControlServer(port) {
               bench
             })
           );
+          return;
+        }
+        if (req.url === "/test-counter-e2e") {
+          const snipRes = await startSnipSession("normal");
+          await new Promise((r) => setTimeout(r, 120));
+          const firstEntry = Array.from(residentSnippers.values())[0];
+          const savedPerColorBefore = Boolean(config.snip?.counterPerColor);
+          const e2e = await firstEntry.win.webContents.executeJavaScript(`(async () => {
+            phase = "locked";
+            sel = snapRectToPhys({ x: 120, y: 120, w: 640, h: 420 });
+            actions = [];
+            undoStack = [];
+            redoStack = [];
+            counterState.setPerColor(false, []);
+            counterState.setLocked(false);
+            counterState.reset({ color: "#FF3B30" });
+            setStrokeColor("#FF3B30");
+            activeGroup = "counter";
+            updateToolButtons();
+            renderUi(true);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            const subVisible = !document.getElementById("sub-counter").classList.contains("hidden");
+            const subRect = document.getElementById("subbar").getBoundingClientRect();
+            const subNoOverflow = subRect.right <= window.innerWidth && subRect.left >= 0 && subRect.height <= 42;
+
+            // 1. Move cursor into sel -> ghost preview appears showing "1"
+            window.dispatchEvent(new PointerEvent("pointermove", { clientX: 220, clientY: 220, bubbles: true }));
+            const ghostVisible1 = !counterGhostPreview.classList.contains("hidden") && counterGhostPreview.textContent === "1";
+
+            // 2. Stamp 1, 2
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 220, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 220, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 300, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 300, clientY: 220, bubbles: true }));
+            const afterTwo = { nums: actions.map((a) => a.num), inputVal: inputCounterNext.value };
+
+            // 3. Undo #2 -> nextNum automatically rewinds to 2 (bug fix!)
+            undoAnnotation();
+            const afterUndo = { nums: actions.map((a) => a.num), inputVal: inputCounterNext.value };
+
+            // 4. Alt+Click -> repeats #1 without advancing nextNum (stays 2)
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, altKey: true, clientX: 360, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, altKey: true, clientX: 360, clientY: 220, bubbles: true }));
+            const afterAlt = { nums: actions.map((a) => a.num), inputVal: inputCounterNext.value };
+
+            // 5. Reset to 1 button -> stamps fresh 1, 2 while keeping old badges
+            btnCounterReset.click();
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 420, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 420, clientY: 220, bubbles: true }));
+            const afterResetStamp = { nums: actions.map((a) => a.num), inputVal: inputCounterNext.value };
+
+            // 6. Keyboard 1-9 direct select (press "5") & Lock toggle
+            const prevWidth = groupWidths.counter;
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "5", bubbles: true }));
+            const afterKey5 = { nextNum: counterState.nextNum, inputVal: inputCounterNext.value, widthUnchanged: groupWidths.counter === prevWidth };
+            btnCounterLock.click();
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 480, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 480, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 540, clientY: 220, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 540, clientY: 220, bubbles: true }));
+            const afterLockTwo = { nums: actions.slice(-2).map((a) => a.num), nextNum: counterState.nextNum };
+            btnCounterLock.click();
+
+            // 7. Per-color independent sequence toggle: turn ON -> switch to blue -> starts at 1!
+            btnCounterPerColor.click();
+            setStrokeColor("#007AFF");
+            const blueStartNum = counterState.nextNum;
+            window.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 220, clientY: 320, bubbles: true }));
+            window.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 220, clientY: 320, bubbles: true }));
+            const afterBlueStamp = { lastNum: actions[actions.length - 1].num, nextBlue: counterState.nextNum };
+            setStrokeColor("#FF3B30");
+            const redResumeNum = counterState.nextNum; // red max is 5 -> resumes 6!
+
+            // 8. Double-click existing counter badge (index 0 at 220,220) to inline-edit -> change to "A"
+            activeGroup = null;
+            updateToolButtons();
+            const ghostHiddenWhenNoTool = counterGhostPreview.classList.contains("hidden");
+            window.dispatchEvent(new MouseEvent("dblclick", { clientX: 220, clientY: 220, bubbles: true }));
+            const editorOpened = !counterInlineEditor.classList.contains("hidden");
+            counterInlineEditor.value = "A";
+            counterInlineEditor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+            const afterInlineEdit = { firstNum: actions[0].num, editorClosed: counterInlineEditor.classList.contains("hidden") };
+
+            return {
+              subVisible,
+              subNoOverflow,
+              ghostVisible1,
+              afterTwo,
+              afterUndo,
+              afterAlt,
+              afterResetStamp,
+              afterKey5,
+              afterLockTwo,
+              blueStartNum,
+              afterBlueStamp,
+              redResumeNum,
+              ghostHiddenWhenNoTool,
+              editorOpened,
+              afterInlineEdit
+            };
+          })()`);
+          // Restore saved user preference after E2E so test doesn't pollute config.json
+          config.snip = { ...(config.snip || {}), counterPerColor: savedPerColorBefore };
+          try {
+            saveConfig(config);
+          } catch {}
+          hideSnipperSession();
+          res.end(JSON.stringify({ ok: true, snipStartup: Boolean(snipRes?.ok), e2e }));
           return;
         }
         if (req.url === "/hide-snip") {

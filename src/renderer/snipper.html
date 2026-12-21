@@ -21,6 +21,12 @@
   <!-- Inline Text Annotation Editor -->
   <textarea id="text-editor" class="hidden" spellcheck="false"></textarea>
 
+  <!-- Inline Counter Badge Label Editor (double-click any existing counter badge) -->
+  <input id="counter-inline-editor" type="text" maxlength="3" class="hidden" spellcheck="false" autocomplete="off" aria-label="编辑序号内容" />
+
+  <!-- Floating Counter Stamp Ghost Preview (GPU transform-only, zero 5MP canvas redraw!) -->
+  <div id="counter-ghost-preview" class="hidden" aria-hidden="true">1</div>
+
   <!-- Apple Glass Magnifier HUD (MagnifyPaintItem + StatsItem) -->
   <div id="magnifier" class="hidden">
     <canvas id="mag-canvas" width="136" height="96"></canvas>
@@ -305,6 +311,37 @@
       <button class="sp-sub-btn active" id="btn-txt-bold" title="粗体"><b>B</b></button>
       <button class="sp-sub-btn" id="btn-txt-italic" title="斜体"><i>I</i></button>
       <button class="sp-sub-btn" id="btn-txt-outline" title="描边增强可读性">描</button>
+      <span class="sp-sep"></span>
+    </div>
+
+    <div class="sub-section hidden" id="sub-counter" aria-label="序号控制">
+      <div class="ctr-stepper" role="group" aria-label="下一个序号">
+        <button type="button" class="ctr-step-btn" id="btn-counter-dec" title="序号减 1" aria-label="序号减 1">
+          <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <line x1="2.5" y1="6" x2="9.5" y2="6"/>
+          </svg>
+        </button>
+        <input type="text" id="input-counter-next" value="1" maxlength="2" inputmode="numeric" spellcheck="false" autocomplete="off" title="下一个序号（支持直接输入或按 1-9 快选）" aria-label="下一个序号" />
+        <button type="button" class="ctr-step-btn" id="btn-counter-inc" title="序号加 1" aria-label="序号加 1">
+          <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <line x1="6" y1="2.5" x2="6" y2="9.5"/>
+            <line x1="2.5" y1="6" x2="9.5" y2="6"/>
+          </svg>
+        </button>
+      </div>
+      <button type="button" class="sp-sub-btn ctr-reset-btn" id="btn-counter-reset" title="归 1（下一笔从 1 重新起跳，保留已有序号）">归1</button>
+      <button type="button" class="sp-sub-btn" id="btn-counter-lock" aria-pressed="false" title="锁定当前序号（连续盖同一个号；未锁定时按住 Alt 点击可临时复用上个号）">
+        <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3.5" y="7.2" width="9" height="6.8" rx="1.6"/>
+          <path id="svg-counter-lock-shackle" d="M5.5 7.2V5.1a2.5 2.5 0 014.8-.9"/>
+        </svg>
+      </button>
+      <button type="button" class="sp-sub-btn" id="btn-counter-per-color" aria-pressed="false" title="按颜色独立计数（换颜色自动从该颜色的 1 起跳）">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="6.1" cy="6.6" r="3.4"/>
+          <circle cx="10.2" cy="9.6" r="3.4"/>
+        </svg>
+      </button>
       <span class="sp-sep"></span>
     </div>
 

@@ -100,7 +100,8 @@ const DEFAULT_CONFIG = {
     hexColorDefault: false,
     copyOnSelection: false,
     quality: "high", // "low" (300 DPI) | "medium" (高清 300 DPI) | "high" (原画质无损 PNG)
-    toolPresets: {}
+    toolPresets: {},
+    counterPerColor: false
   },
   pin: {
     shadow: true,
