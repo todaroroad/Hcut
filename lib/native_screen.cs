@@ -50,8 +50,8 @@ class NativeScreen {
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
-    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hWnd);
-    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint uCode, uint uMapType);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int X, int Y);
@@ -60,7 +60,6 @@ class NativeScreen {
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
     [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
-    [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
@@ -908,18 +907,10 @@ class NativeScreen {
             if (focusHwndVal != 0) {
                 IntPtr focusHwnd = new IntPtr(focusHwndVal);
                 try { AllowSetForegroundWindow(-1); } catch {}
-                IntPtr fg = GetForegroundWindow();
-                uint dstTid;
-                uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dstTid) : 0;
-                uint curTid = GetCurrentThreadId();
-                bool attached = false;
-                if (fgTid != 0 && fgTid != curTid) {
-                    attached = AttachThreadInput(curTid, fgTid, true);
-                }
+                // Never call AttachThreadInput across processes: merging Win32 input queues clones stale
+                // afKeyState modifier bits (e.g. VK_CONTROL / VK_MENU) between threads and latches keys down.
                 BringWindowToTop(focusHwnd);
                 SetForegroundWindow(focusHwnd);
-                SetFocus(focusHwnd);
-                if (attached) AttachThreadInput(curTid, fgTid, false);
             }
 
             // Re-assert HWND_TOPMOST on every Snipper strictly AFTER foreground switch so Shell_TrayWnd (Taskbar) stays below!
@@ -1089,37 +1080,69 @@ class NativeScreen {
         }
     }
 
-    const byte VK_SHIFT = 0x10;
-    const byte VK_CONTROL = 0x11;
-    const byte VK_MENU = 0x12;
-    const byte VK_LSHIFT = 0xA0;
-    const byte VK_RSHIFT = 0xA1;
-    const byte VK_LMENU = 0xA4;
-    const byte VK_RMENU = 0xA5;
-    const byte VK_C = 0x43;
+    const uint INPUT_KEYBOARD = 1;
+    const ushort VK_LSHIFT = 0xA0;
+    const ushort VK_RSHIFT = 0xA1;
+    const ushort VK_LCONTROL = 0xA2;
+    const ushort VK_LMENU = 0xA4;
+    const ushort VK_RMENU = 0xA5;
+    const ushort VK_C = 0x43;
+    const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     const uint KEYEVENTF_KEYUP = 0x0002;
 
-    // Architecture-neutral AnyCPU Ctrl+C synthesizer for global Select-to-Search (works natively on both x64 and ARM64!)
-    static string SendCopyShortcutJson() {
-        try {
-            keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_LMENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_RMENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_LSHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_RSHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            System.Threading.Thread.Sleep(15);
+    static INPUT MakeKeyInput(ushort vk, bool keyUp) {
+        uint flags = (vk == VK_RMENU) ? KEYEVENTF_EXTENDEDKEY : 0u;
+        if (keyUp) flags |= KEYEVENTF_KEYUP;
+        INPUT inp = new INPUT();
+        inp.type = INPUT_KEYBOARD;
+        inp.u.ki.wVk = vk;
+        inp.u.ki.wScan = (ushort)MapVirtualKey(vk, 0);
+        inp.u.ki.dwFlags = flags;
+        inp.u.ki.time = 0;
+        inp.u.ki.dwExtraInfo = IntPtr.Zero;
+        return inp;
+    }
 
-            keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
-            keybd_event(VK_C, 0, 0, UIntPtr.Zero);
+    // Architecture-neutral AnyCPU Ctrl+C synthesizer for global Select-to-Search (works natively on both x64 and ARM64!)
+    // Uses atomic SendInput + try/finally so VK_LCONTROL is guaranteed released even on interruption.
+    static string SendCopyShortcutJson() {
+        int inputSize = Marshal.SizeOf(typeof(INPUT));
+        bool ctrlSent = false;
+        try {
+            var preRelease = new List<INPUT>(4);
+            ushort[] interfereMods = new ushort[] { VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT };
+            for (int i = 0; i < interfereMods.Length; i++) {
+                if ((GetAsyncKeyState(interfereMods[i]) & 0x8000) != 0) {
+                    preRelease.Add(MakeKeyInput(interfereMods[i], true));
+                }
+            }
+            if (preRelease.Count > 0) {
+                SendInput((uint)preRelease.Count, preRelease.ToArray(), inputSize);
+                System.Threading.Thread.Sleep(15);
+            }
+
+            INPUT[] downInputs = new INPUT[] {
+                MakeKeyInput(VK_LCONTROL, false),
+                MakeKeyInput(VK_C, false)
+            };
+            SendInput((uint)downInputs.Length, downInputs, inputSize);
+            ctrlSent = true;
             System.Threading.Thread.Sleep(15);
-            keybd_event(VK_C, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            System.Threading.Thread.Sleep(60);
-            return "{\"ok\":true}";
         } catch (Exception ex) {
             return "{\"ok\":false,\"error\":\"" + JsonEscape(ex.Message) + "\"}";
+        } finally {
+            if (ctrlSent) {
+                try {
+                    INPUT[] upInputs = new INPUT[] {
+                        MakeKeyInput(VK_C, true),
+                        MakeKeyInput(VK_LCONTROL, true)
+                    };
+                    SendInput((uint)upInputs.Length, upInputs, inputSize);
+                } catch {}
+            }
         }
+        System.Threading.Thread.Sleep(60);
+        return "{\"ok\":true}";
     }
 
     const int RGN_DIFF = 4;
