@@ -185,7 +185,7 @@ ipcRenderer.on("paster-init", (_e, payload) => {
   baseW = payload.width || 280;
   baseH = payload.height || 180;
   fullDocH = payload.fullImageHeight || baseH;
-  isLongScrollPin = Boolean(payload.isScrollableLongPin) || (payload.kind === "image" && fullDocH > baseH + 4);
+  isLongScrollPin = Boolean(payload.isScrollableLongPin);
   scrollOffsetY = 0;
   autoSelectSearch = config.search?.autoSelectSearch !== false;
   btnAutoSearch.classList.toggle("active", autoSelectSearch);
@@ -219,17 +219,10 @@ ipcRenderer.on("paster-init", (_e, payload) => {
     pinImg.onload = () => {
       natW = pinImg.naturalWidth || payload.naturalWidth || baseW;
       natH = pinImg.naturalHeight || payload.naturalHeight || fullDocH || baseH;
-      if (!isLongScrollPin && natW > 0 && natH > 0) {
-        const expectedRenderH = (natH / natW) * baseW;
-        if (expectedRenderH > baseH * 1.18) {
-          fullDocH = expectedRenderH;
-          isLongScrollPin = true;
-        }
-      }
       syncContentLayout();
       requestAnimationFrame(() => ipcRenderer.send("paster-ready"));
       if (payload.autoOcr) toggleLiveOcr(true);
-      else if (isLongScrollPin) showHud("滚轮上下浏览 · Shift+滚轮缩放", 1700);
+      else if (isLongScrollPin) showHud("滚轮上下浏览 · Shift+滚轮缩放 · 右键可看全图", 2100);
     };
     pinImg.onerror = () => ipcRenderer.send("paster-ready");
     pinImg.src = payload.imageSrc || payload.imageDataUrl;
@@ -791,13 +784,43 @@ window.addEventListener("contextmenu", (e) => {
   e.preventDefault();
   ipcRenderer.send("pin-show-context-menu", {
     kind: pinData?.kind || "image",
-    ocrEnabled
+    ocrEnabled,
+    natW,
+    natH
   });
 });
+
+async function switchPinViewMode(mode) {
+  if (pinData?.kind !== "image") return;
+  hidePinSelectionBar({ clearSelection: false });
+  const res = await ipcRenderer.invoke("pin-set-view-mode", { mode, natW, natH });
+  if (!res || !res.ok) return;
+  isLongScrollPin = Boolean(res.isScrollableLongPin);
+  baseW = res.width || baseW;
+  baseH = res.height || baseH;
+  fullDocH = res.fullImageHeight || baseH;
+  pinData.isScrollableLongPin = isLongScrollPin;
+  pinData.exactOrigin = false;
+  pinData.physPad = null;
+  scale = 1.0;
+  rotation = 0;
+  flipX = 1;
+  flipY = 1;
+  isThumbnail = false;
+  scrollOffsetY = 0;
+  requestAnimationFrame(syncContentLayout);
+  if (res.modeRequested === "scroll" && !isLongScrollPin) {
+    showHud("当前屏幕已可完整显示", 1600);
+  } else {
+    showHud(isLongScrollPin ? "长图滚动 · Shift+滚轮缩放" : "已完整显示整图", 1700);
+  }
+}
 
 ipcRenderer.on("pin-menu-cmd", async (_e, cmd) => {
   if (cmd === "live-ocr") toggleLiveOcr();
   else if (cmd === "open-studio") openPinInStudio();
+  else if (cmd === "mode-fit") await switchPinViewMode("fit");
+  else if (cmd === "mode-scroll") await switchPinViewMode("scroll");
   else if (cmd === "copy-img" && (pinData?.imageDataUrl || pinData?.imageFilePath)) {
     await ipcRenderer.invoke("pin-copy-image", {
       imageDataUrl: pinData.imageDataUrl || null,

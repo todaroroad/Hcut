@@ -57,6 +57,11 @@ const {
 
 const { ScrollSpeedController } = require("./scroll-governor");
 const {
+  computeScrollViewportSize,
+  computePinWindowLayout,
+  clampPinPositionToWorkArea
+} = require("./paster-layout");
+const {
   normalizeQualityId,
   getQualityPreset,
   ensurePngDpi,
@@ -2706,33 +2711,50 @@ function createPinWindow(payload) {
 
   let disp = null;
   try {
-    disp = electron.screen.getDisplayNearestPoint({
-      x: Math.round((payload.x ?? 200) + rawImgW / 2),
-      y: Math.round((payload.y ?? 200) + Math.min(rawImgH, 400) / 2)
-    });
+    const sampleW = Number.isFinite(payload.maxInitialW) && payload.maxInitialW > 0
+      ? Math.min(rawImgW, payload.maxInitialW)
+      : Math.min(rawImgW, 400);
+    const samplePt = payload.centerOnAnchor
+      ? { x: Math.round(payload.x ?? 200), y: Math.round(payload.y ?? 200) }
+      : {
+          x: Math.round((payload.x ?? 200) + sampleW / 2),
+          y: Math.round((payload.y ?? 200) + Math.min(rawImgH, 400) / 2)
+        };
+    disp = electron.screen.getDisplayNearestPoint(samplePt);
   } catch {
     disp = electron.screen.getPrimaryDisplay();
   }
   const wa = disp?.workArea || { x: 0, y: 0, width: 1920, height: 1040 };
-  const maxLongViewportH = Math.max(340, Math.round(wa.height * 0.80));
-  const shouldUseScrollViewport =
-    (payload.kind || "image") === "image" &&
-    (Boolean(payload.isLongImage) || Boolean(payload.isScrollableLongPin) || (rawImgH > maxLongViewportH * 1.15 && rawImgH / Math.max(1, rawImgW) >= 1.4));
-
-  const imgW = shouldUseScrollViewport ? Math.min(rawImgW, Math.round(wa.width * 0.85)) : rawImgW;
-  const scaledFullH = shouldUseScrollViewport ? Math.round(rawImgH * (imgW / Math.max(1, rawImgW))) : rawImgH;
-  const imgH = shouldUseScrollViewport ? Math.min(scaledFullH, maxLongViewportH) : rawImgH;
-  const isScrollableLongPin = shouldUseScrollViewport && scaledFullH > imgH + 4;
+  const dispSf = disp?.scaleFactor || 1;
+  const kind = payload.kind || "image";
+  const layout = computePinWindowLayout({
+    kind,
+    rawW: rawImgW,
+    rawH: rawImgH,
+    workArea: wa,
+    pinPad: PIN_PAD,
+    isLongImage: Boolean(payload.isLongImage),
+    isScrollableLongPin: Boolean(payload.isScrollableLongPin),
+    exactOrigin: Boolean(payload.exactOrigin),
+    maxInitialW: payload.maxInitialW
+  });
+  const imgW = layout.imgW;
+  const imgH = layout.imgH;
+  const isScrollableLongPin = layout.isScrollableLongPin;
 
   const totalW = imgW + PIN_PAD * 2;
   const totalH = imgH + PIN_PAD * 2;
 
-  let x = Math.round((payload.x ?? 200) - PIN_PAD);
-  let y = Math.round((payload.y ?? 200) - PIN_PAD);
+  let x = payload.centerOnAnchor
+    ? Math.round((payload.x ?? 200) - imgW / 2) - PIN_PAD
+    : Math.round((payload.x ?? 200) - PIN_PAD);
+  let y = payload.centerOnAnchor
+    ? Math.round((payload.y ?? 200) - imgH / 2) - PIN_PAD
+    : Math.round((payload.y ?? 200) - PIN_PAD);
 
   let exactPhysWinBounds = null;
   let physPad = null;
-  if (!isScrollableLongPin && payload.exactOrigin && payload.physRect && payload.physRect.w > 0 && payload.physRect.h > 0) {
+  if (layout.exactOrigin && payload.physRect && payload.physRect.w > 0 && payload.physRect.h > 0) {
     const sf = payload.scaleFactor || 1;
     physPad = Math.round(PIN_PAD * sf);
     exactPhysWinBounds = {
@@ -2743,12 +2765,11 @@ function createPinWindow(payload) {
     };
   }
 
-  // Clamp initial position safely inside nearest display bounds if spawned from clipboard or scrollable long pin
-  if (!payload.exactOrigin || isScrollableLongPin) {
-    try {
-      x = Math.max(wa.x, Math.min(wa.x + wa.width - totalW, x));
-      y = Math.max(wa.y, Math.min(wa.y + wa.height - totalH, y));
-    } catch {}
+  // Clamp initial position safely inside nearest display workArea when not locked to exact physical snip coordinates
+  if (!layout.exactOrigin) {
+    const clampedPos = clampPinPositionToWorkArea({ x, y, imgW, imgH, workArea: wa, pinPad: PIN_PAD });
+    x = clampedPos.x;
+    y = clampedPos.y;
   }
 
   const win = new BrowserWindow({
@@ -2793,10 +2814,12 @@ function createPinWindow(payload) {
       id,
       width: imgW,
       height: imgH,
-      fullImageWidth: payload.fullImageWidth || imgW,
-      fullImageHeight: isScrollableLongPin ? scaledFullH : (payload.fullImageHeight || imgH),
+      fullImageWidth: isScrollableLongPin ? imgW : (payload.fullImageWidth || imgW),
+      fullImageHeight: layout.fullImageHeight,
+      naturalWidth: kind === "image" ? (payload.naturalWidth || Math.round(rawImgW * (payload.scaleFactor || dispSf))) : undefined,
+      naturalHeight: kind === "image" ? (payload.naturalHeight || Math.round(rawImgH * (payload.scaleFactor || dispSf))) : undefined,
       isScrollableLongPin,
-      exactOrigin: isScrollableLongPin ? false : Boolean(payload.exactOrigin),
+      exactOrigin: layout.exactOrigin,
       pad: PIN_PAD,
       physPad
     },
@@ -2858,15 +2881,20 @@ async function pasteToPinFromClipboard() {
     const sz = await getImageDimensionsFromDataUrl(clipImg);
     const disp = electron.screen.getDisplayNearestPoint(cursor);
     const sf = disp.scaleFactor || 1;
-    const w = Math.min(Math.round(sz.width / sf), Math.round(disp.bounds.width * 0.75));
-    const h = Math.round(w * (sz.height / Math.max(1, sz.width)));
+    const rawW = Math.max(12, Math.round(sz.width / sf));
+    const rawH = Math.max(12, Math.round(sz.height / sf));
     createPinWindow({
       kind: "image",
       imageDataUrl: clipImg,
-      x: Math.round(cursor.x - w / 2),
-      y: Math.round(cursor.y - h / 2),
-      width: w,
-      height: h,
+      x: cursor.x,
+      y: cursor.y,
+      centerOnAnchor: true,
+      width: rawW,
+      height: rawH,
+      naturalWidth: sz.width,
+      naturalHeight: sz.height,
+      scaleFactor: sf,
+      exactOrigin: false,
       autoOcr: false
     });
     return { ok: true, kind: "image" };
@@ -2905,12 +2933,15 @@ async function pasteToPinFromClipboard() {
     createPinWindow({
       kind: "image",
       imageDataUrl: last.dataUrl,
+      imageFilePath: last.imageFilePath || null,
       x: last.screenX,
       y: last.screenY,
       width: last.rect.w,
       height: last.rect.h,
       physRect: last.physRect || null,
       scaleFactor: last.scaleFactor || 1,
+      isLongImage: Boolean(last.isLongImage),
+      isScrollableLongPin: Boolean(last.isLongImage),
       exactOrigin: Boolean(last.physRect)
     });
     return { ok: true, kind: "history-image" };
@@ -3682,7 +3713,72 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.on("pin-show-context-menu", (event, { kind, ocrEnabled }) => {
+  ipcMain.handle("pin-set-view-mode", (event, { mode, natW, natH } = {}) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec || !rec.win || rec.win.isDestroyed() || rec.payload?.kind !== "image") {
+      return { ok: false };
+    }
+    const bounds = rec.win.getBounds();
+    let disp = null;
+    try {
+      disp = electron.screen.getDisplayMatching(bounds);
+    } catch {
+      disp = electron.screen.getPrimaryDisplay();
+    }
+    const wa = disp?.workArea || { x: 0, y: 0, width: 1920, height: 1040 };
+    const sf = disp?.scaleFactor || 1;
+    const srcNatW = Number(natW) > 1 ? Number(natW) : Number(rec.payload.naturalWidth);
+    const srcNatH = Number(natH) > 1 ? Number(natH) : Number(rec.payload.naturalHeight);
+    const rawW = srcNatW > 1 ? Math.max(12, Math.round(srcNatW / sf)) : rec.payload.width;
+    const rawH = srcNatH > 1 ? Math.max(12, Math.round(srcNatH / sf)) : rec.payload.fullImageHeight || rec.payload.height;
+
+    const wantScroll = mode === "scroll";
+    const nextLayout = computePinWindowLayout({
+      kind: "image",
+      rawW,
+      rawH,
+      workArea: wa,
+      pinPad: PIN_PAD,
+      isLongImage: wantScroll,
+      isScrollableLongPin: wantScroll,
+      exactOrigin: false
+    });
+
+    const cx = bounds.x + bounds.width / 2;
+    const cy = bounds.y + bounds.height / 2;
+    const pos = clampPinPositionToWorkArea({
+      x: Math.round(cx - nextLayout.imgW / 2 - PIN_PAD),
+      y: Math.round(cy - nextLayout.imgH / 2 - PIN_PAD),
+      imgW: nextLayout.imgW,
+      imgH: nextLayout.imgH,
+      workArea: wa,
+      pinPad: PIN_PAD
+    });
+
+    rec.exactPhysWinBounds = null;
+    rec.hasZoomedOrRotated = true;
+    rec.payload.naturalWidth = srcNatW > 1 ? Math.round(srcNatW) : rec.payload.naturalWidth;
+    rec.payload.naturalHeight = srcNatH > 1 ? Math.round(srcNatH) : rec.payload.naturalHeight;
+    rec.payload.width = nextLayout.imgW;
+    rec.payload.height = nextLayout.imgH;
+    rec.payload.fullImageWidth = nextLayout.imgW;
+    rec.payload.fullImageHeight = nextLayout.fullImageHeight;
+    rec.payload.isScrollableLongPin = nextLayout.isScrollableLongPin;
+    rec.payload.exactOrigin = false;
+    rec.payload.physPad = null;
+
+    setPinExactBounds(rec, pos.x, pos.y, nextLayout.imgW + PIN_PAD * 2, nextLayout.imgH + PIN_PAD * 2);
+    return {
+      ok: true,
+      modeRequested: wantScroll ? "scroll" : "fit",
+      isScrollableLongPin: nextLayout.isScrollableLongPin,
+      width: nextLayout.imgW,
+      height: nextLayout.imgH,
+      fullImageHeight: nextLayout.fullImageHeight
+    };
+  });
+
+  ipcMain.on("pin-show-context-menu", (event, { kind, ocrEnabled, natW, natH }) => {
     const rec = getPinRecordByWebContents(event.sender);
     if (!rec) return;
     const sendCmd = (cmd) => {
@@ -3691,6 +3787,26 @@ function setupIpcHandlers() {
     const isImage = kind === "image";
     const template = [];
     if (isImage) {
+      let disp = null;
+      try {
+        disp = electron.screen.getDisplayMatching(rec.win.getBounds());
+      } catch {
+        disp = electron.screen.getPrimaryDisplay();
+      }
+      const wa = disp?.workArea || { x: 0, y: 0, width: 1920, height: 1040 };
+      const sf = disp?.scaleFactor || 1;
+      const srcNatW = Number(natW) > 1 ? Number(natW) : Number(rec.payload.naturalWidth);
+      const srcNatH = Number(natH) > 1 ? Number(natH) : Number(rec.payload.naturalHeight);
+      const rawW = srcNatW > 1 ? Math.max(12, Math.round(srcNatW / sf)) : rec.payload.width;
+      const rawH = srcNatH > 1 ? Math.max(12, Math.round(srcNatH / sf)) : rec.payload.fullImageHeight || rec.payload.height;
+      const scrollCandidate = computeScrollViewportSize({ rawW, rawH, workArea: wa, pinPad: PIN_PAD });
+      const viewModeItems = [];
+      if (rec.payload.isScrollableLongPin) {
+        viewModeItems.push({ label: "完整显示整图（适应屏幕）", click: () => sendCmd("mode-fit") });
+      } else if (scrollCandidate.isScrollableLongPin) {
+        viewModeItems.push({ label: "切换为长图滚动浏览", click: () => sendCmd("mode-scroll") });
+      }
+
       template.push(
         { label: ocrEnabled ? "关闭原位识字划词 (O)" : "原位识字划词 (O)", click: () => sendCmd("live-ocr") },
         { label: "在工作台中打开", click: () => sendCmd("open-studio") },
@@ -3699,6 +3815,7 @@ function setupIpcHandlers() {
         { label: "复制全部识别文字", click: () => sendCmd("copy-all-text") },
         { label: "保存图像 (Ctrl+S)", click: () => sendCmd("save-img") },
         { type: "separator" },
+        ...viewModeItems,
         { label: "还原 100% 大小", click: () => sendCmd("zoom-100") },
         { label: "逆时针旋转 90° (1)", click: () => sendCmd("rotate-ccw") },
         { label: "顺时针旋转 90° (2)", click: () => sendCmd("rotate-cw") },
@@ -3892,8 +4009,8 @@ function setupIpcHandlers() {
     getImageDimensionsFromDataUrl(imageDataUrl, imageFilePath).then((sz) => {
       const disp = electron.screen.getPrimaryDisplay();
       const sf = disp.scaleFactor || 1;
-      const w = Math.min(560, Math.max(180, Math.round(sz.width / sf)));
-      const h = Math.round(w * (sz.height / Math.max(1, sz.width)));
+      const rawW = Math.max(12, Math.round(sz.width / sf));
+      const rawH = Math.max(12, Math.round(sz.height / sf));
       const fileSrc = imageFilePath && fs.existsSync(imageFilePath)
         ? `${pathToFileURL(imageFilePath).href}?t=${Date.now()}`
         : null;
@@ -3904,10 +4021,13 @@ function setupIpcHandlers() {
         imageFilePath: imageFilePath || null,
         naturalWidth: sz.width,
         naturalHeight: sz.height,
-        x: disp.bounds.x + 120,
-        y: disp.bounds.y + 120,
-        width: w,
-        height: h,
+        scaleFactor: sf,
+        x: disp.workArea.x + 120,
+        y: disp.workArea.y + 120,
+        width: rawW,
+        height: rawH,
+        maxInitialW: 560,
+        exactOrigin: false,
         autoOcr: sz.height <= 2400
       });
     });
