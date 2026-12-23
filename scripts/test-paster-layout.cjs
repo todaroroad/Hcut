@@ -225,7 +225,27 @@ function runTests() {
     assert.ok(nativeCs.includes("InvalidatePinZoomAnchor(hwnd)"), "native_screen.cs must invalidate zoom center anchor on drag/nudge/bounds moves");
   }
 
-  console.log("test-paster-layout: 9/9 suites PASSED");
+  // 10. Native Win32 UpdateLayeredWindow zero-flicker zoom proxy invariants
+  {
+    const root = path.resolve(__dirname, "..");
+    const pasterJs = fs.readFileSync(path.join(root, "src", "renderer", "paster.js"), "utf8");
+    const mainJs = fs.readFileSync(path.join(root, "src", "main.js"), "utf8");
+    const captureJs = fs.readFileSync(path.join(root, "src", "capture.js"), "utf8");
+    const nativeCs = fs.readFileSync(path.join(root, "lib", "native_screen.cs"), "utf8");
+
+    assert.ok(nativeCs.includes("UpdateLayeredWindow("), "native_screen.cs must render zoom proxy via atomic UpdateLayeredWindow");
+    assert.ok(nativeCs.includes("MA_NOACTIVATE"), "PinZoomProxy WndProc must return MA_NOACTIVATE so keyboard focus stays on Electron pin");
+    assert.ok(nativeCs.includes('line.StartsWith("pinproxy_wheel_nr|")'), "native_screen.cs must handle pinproxy_wheel_nr");
+    assert.ok(nativeCs.includes('line.StartsWith("pinproxy_prep|")'), "native_screen.cs must handle pinproxy_prep");
+    assert.ok(nativeCs.includes('line.StartsWith("pinproxy_commit_nr|")'), "native_screen.cs must handle pinproxy_commit_nr");
+    assert.ok(nativeCs.includes('line.StartsWith("pinproxy_cancel|")'), "native_screen.cs must handle pinproxy_cancel");
+    assert.ok(captureJs.includes('line.startsWith("EVT|")'), "capture.js must separate async EVT| events from FIFO pending replies");
+    assert.ok(mainJs.includes('ipcMain.on("pin-zoom-wheel"') && mainJs.includes('ipcMain.on("pin-zoom-commit-ready"'), "main.js must wire pin-zoom-wheel and pin-zoom-commit-ready");
+    assert.ok(mainJs.includes("cleanupPinProxyArtifacts(record)"), "main.js must dispose proxy bitmap and temp file on pin close");
+    assert.ok(pasterJs.includes('ipcRenderer.send("pin-zoom-wheel"') && pasterJs.includes('ipcRenderer.on("pin-zoom-sync"'), "paster.js must route image wheel zoom through native proxy and sync on settle");
+  }
+
+  console.log("test-paster-layout: 10/10 suites PASSED");
 }
 
 runTests();

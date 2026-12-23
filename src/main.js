@@ -2690,6 +2690,61 @@ function getPinRecordByWebContents(wc) {
   return null;
 }
 
+function getPinRecordByHwnd(hwndStr) {
+  const key = String(hwndStr || "");
+  if (!key) return null;
+  for (const rec of pinWindows.values()) {
+    if (rec.hwndStr === key && rec.win && !rec.win.isDestroyed()) {
+      return rec;
+    }
+  }
+  return null;
+}
+
+function ensurePinProxyFilePath(rec) {
+  if (!rec || rec.payload?.kind !== "image") return null;
+  try {
+    if (rec.payload.imageFilePath && fs.existsSync(rec.payload.imageFilePath)) {
+      return rec.payload.imageFilePath;
+    }
+    if (rec.proxyTempFile && fs.existsSync(rec.proxyTempFile)) {
+      return rec.proxyTempFile;
+    }
+    const dataUrl = rec.payload.imageDataUrl || "";
+    const m = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/i.exec(dataUrl);
+    if (!m) return null;
+    const rawExt = m[1].toLowerCase();
+    // GDI+ handles PNG/JPEG/BMP/GIF directly; skip unsupported formats (e.g. webp/avif) so fallback kicks in cleanly
+    if (!["png", "jpeg", "jpg", "bmp", "gif", "tiff"].includes(rawExt)) return null;
+    const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+    fs.mkdirSync(SNAP_DIR, { recursive: true });
+    const outPath = path.join(SNAP_DIR, `pin_proxy_${rec.id}.${ext}`);
+    fs.writeFileSync(outPath, Buffer.from(m[2], "base64"));
+    rec.proxyTempFile = outPath;
+    return outPath;
+  } catch {
+    return null;
+  }
+}
+
+function cleanupPinProxyArtifacts(rec) {
+  if (!rec) return;
+  if (rec.proxyCommitTimer) {
+    clearTimeout(rec.proxyCommitTimer);
+    rec.proxyCommitTimer = null;
+  }
+  rec.proxyActive = false;
+  if (rec.hwndStr) {
+    screenDaemon.cancelPinProxyByHwnd(rec.hwndStr, { restoreOnScreen: false, disposeBmp: true });
+  }
+  if (rec.proxyTempFile) {
+    try {
+      if (fs.existsSync(rec.proxyTempFile)) fs.unlinkSync(rec.proxyTempFile);
+    } catch {}
+    rec.proxyTempFile = null;
+  }
+}
+
 function setPinExactBounds(rec, x, y, totalW, totalH) {
   const win = rec.win;
   if (!win || win.isDestroyed()) return;
@@ -2805,11 +2860,17 @@ function createPinWindow(payload) {
   const record = {
     id,
     win,
+    hwndStr: screenDaemon.getHwndString(win),
     winW: totalW,
     winH: totalH,
     exactPhysWinBounds,
     hasZoomedOrRotated: false,
     dragState: null,
+    proxyActive: false,
+    proxyPendingSeq: 0,
+    proxyCommitTimer: null,
+    proxyTempFile: null,
+    proxyLastBounds: null,
     payload: {
       ...payload,
       id,
@@ -2847,7 +2908,12 @@ function createPinWindow(payload) {
     }
   });
 
+  win.on("close", () => {
+    cleanupPinProxyArtifacts(record);
+  });
+
   win.on("closed", () => {
+    cleanupPinProxyArtifacts(record);
     pinWindows.delete(id);
     refreshTrayMenu();
   });
@@ -2955,8 +3021,19 @@ function toggleAllPinsVisibility() {
   allPinsHidden = !allPinsHidden;
   for (const rec of pinWindows.values()) {
     if (!rec.win || rec.win.isDestroyed()) continue;
-    if (allPinsHidden) rec.win.hide();
-    else rec.win.showInactive();
+    if (allPinsHidden) {
+      if (rec.proxyActive && rec.hwndStr) {
+        if (rec.proxyCommitTimer) {
+          clearTimeout(rec.proxyCommitTimer);
+          rec.proxyCommitTimer = null;
+        }
+        rec.proxyActive = false;
+        screenDaemon.cancelPinProxyByHwnd(rec.hwndStr, { restoreOnScreen: true, disposeBmp: false });
+      }
+      rec.win.hide();
+    } else {
+      rec.win.showInactive();
+    }
   }
   refreshTrayMenu();
 }
@@ -3684,9 +3761,162 @@ function setupIpcHandlers() {
     } catch {}
   });
 
+  // Native Win32 UpdateLayeredWindow zero-flicker zoom proxy event routing
+  screenDaemon.onEvent(async (line) => {
+    if (line.startsWith("EVT|pinzoom_fallback|")) {
+      const parts = line.split("|");
+      const rec = getPinRecordByHwnd(parts[2]);
+      const dir = Number(parts[3]) || 0;
+      if (rec && rec.win && !rec.win.isDestroyed() && dir !== 0) {
+        rec.proxyActive = false;
+        rec.win.webContents.send("pin-zoom-fallback", { dir });
+      }
+      return;
+    }
+    if (!line.startsWith("EVT|pinzoom_settle|")) return;
+    // EVT|pinzoom_settle|hwnd|seq|scale|opacity|finalX|finalY|finalW|finalH|action
+    const parts = line.split("|");
+    if (parts.length < 11) return;
+    const rec = getPinRecordByHwnd(parts[2]);
+    if (!rec || !rec.win || rec.win.isDestroyed()) return;
+    const seq = Number(parts[3]) || 0;
+    const nextScale = Number(parts[4]) || 1.0;
+    const nextOpacity = Math.min(1, Math.max(0.15, Number(parts[5]) || 1.0));
+    const finalX = Math.round(Number(parts[6]) || 0);
+    const finalY = Math.round(Number(parts[7]) || 0);
+    const finalW = Math.max(40, Math.round(Number(parts[8]) || 40));
+    const finalH = Math.max(40, Math.round(Number(parts[9]) || 40));
+    const action = parts[10] || "settle";
+
+    rec.proxyPendingSeq = seq;
+    rec.proxyLastBounds = { x: finalX, y: finalY, w: finalW, h: finalH };
+    let sf = rec.payload?.scaleFactor || 1;
+    try {
+      const d = electron.screen.getDisplayNearestPoint({
+        x: Math.round((finalX + finalW * 0.5) / sf),
+        y: Math.round((finalY + finalH * 0.5) / sf)
+      });
+      if (d && d.scaleFactor) sf = d.scaleFactor;
+    } catch {}
+    rec.winW = Math.max(40, Math.round(finalW / sf));
+    rec.winH = Math.max(40, Math.round(finalH / sf));
+    const originSf = rec.payload?.scaleFactor || sf;
+    const sameDpiAsOrigin = Math.abs(sf - originSf) < 1e-3;
+    const useExactPhys = Boolean(rec.exactPhysWinBounds && sameDpiAsOrigin && Math.abs(nextScale - 1) < 1e-4);
+    rec.hasZoomedOrRotated = !useExactPhys;
+    try { rec.win.setOpacity(nextOpacity); } catch {}
+
+    const prep = await screenDaemon.prepPinProxyResize(rec.win, seq, finalW, finalH);
+    if (!prep || !prep.ok) return;
+    if (!rec.win || rec.win.isDestroyed() || rec.proxyPendingSeq !== seq) return;
+
+    if (rec.proxyCommitTimer) clearTimeout(rec.proxyCommitTimer);
+    rec.proxyCommitTimer = setTimeout(() => {
+      rec.proxyCommitTimer = null;
+      if (rec.win && !rec.win.isDestroyed() && rec.proxyPendingSeq === seq && rec.proxyActive) {
+        screenDaemon.commitPinProxy(rec.win, seq, finalX, finalY);
+        rec.proxyActive = false;
+      }
+    }, 360);
+
+    rec.win.webContents.send("pin-zoom-sync", {
+      seq,
+      scale: nextScale,
+      opacity: nextOpacity,
+      finalX,
+      finalY,
+      finalW,
+      finalH,
+      action
+    });
+  });
+
+  screenDaemon.onDaemonExit(() => {
+    for (const rec of pinWindows.values()) {
+      if (rec.proxyActive && rec.win && !rec.win.isDestroyed()) {
+        if (rec.proxyCommitTimer) {
+          clearTimeout(rec.proxyCommitTimer);
+          rec.proxyCommitTimer = null;
+        }
+        rec.proxyActive = false;
+        const b = rec.proxyLastBounds;
+        const sf = rec.payload?.scaleFactor || 1;
+        if (b) {
+          setPinExactBounds(rec, Math.round(b.x / sf), Math.round(b.y / sf), Math.round(b.w / sf), Math.round(b.h / sf));
+        } else {
+          const wa = electron.screen.getPrimaryDisplay().workArea;
+          setPinExactBounds(rec, wa.x + 120, wa.y + 120, rec.winW, rec.winH);
+        }
+      }
+    }
+  });
+
+  ipcMain.on("pin-zoom-wheel", (event, opts) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec || !rec.win || rec.win.isDestroyed() || rec.payload?.kind !== "image") return;
+    const dir = Number(opts?.dir) > 0 ? 1 : Number(opts?.dir) < 0 ? -1 : 0;
+    if (!dir) return;
+    const filePath = ensurePinProxyFilePath(rec);
+    if (!filePath) {
+      rec.win.webContents.send("pin-zoom-fallback", { dir });
+      return;
+    }
+    let sf = Number(opts?.dpr) || rec.payload?.scaleFactor || 1;
+    try {
+      const dipB = rec.win.getBounds();
+      sf = electron.screen.getDisplayMatching(dipB).scaleFactor || sf;
+    } catch {}
+    const originSf = rec.payload?.scaleFactor || sf;
+    const sameDpiAsOrigin = Math.abs(sf - originSf) < 1e-3;
+    const exactPhysW = rec.exactPhysWinBounds && sameDpiAsOrigin ? Math.round(rec.exactPhysWinBounds.w) : 0;
+    const exactPhysH = rec.exactPhysWinBounds && sameDpiAsOrigin ? Math.round(rec.exactPhysWinBounds.h) : 0;
+
+    rec.pinZoomCenterDip = null;
+    rec.proxyActive = true;
+    const ok = screenDaemon.wheelPinProxy(rec.win, {
+      ...opts,
+      dir,
+      dpr: sf,
+      exactPhysW,
+      exactPhysH,
+      filePath
+    });
+    if (!ok) {
+      rec.proxyActive = false;
+      rec.win.webContents.send("pin-zoom-fallback", { dir });
+    }
+  });
+
+  ipcMain.on("pin-zoom-commit-ready", (event, { seq, finalX, finalY, action } = {}) => {
+    const rec = getPinRecordByWebContents(event.sender);
+    if (!rec || !rec.win || rec.win.isDestroyed()) return;
+    if (rec.proxyPendingSeq !== seq) return;
+    if (rec.proxyCommitTimer) {
+      clearTimeout(rec.proxyCommitTimer);
+      rec.proxyCommitTimer = null;
+    }
+    screenDaemon.commitPinProxy(rec.win, seq, finalX, finalY);
+    rec.proxyActive = false;
+    if (action === "rclick" || action === "dblclick") {
+      setTimeout(() => {
+        if (rec.win && !rec.win.isDestroyed()) {
+          rec.win.webContents.send("pin-proxy-action", action);
+        }
+      }, 24);
+    }
+  });
+
   ipcMain.on("pin-resize", (event, { width, height, anchorCenter = false, restoreExactPhysSize = false }) => {
     const rec = getPinRecordByWebContents(event.sender);
     if (!rec || !rec.win || rec.win.isDestroyed()) return;
+    if (rec.proxyActive && rec.hwndStr) {
+      if (rec.proxyCommitTimer) {
+        clearTimeout(rec.proxyCommitTimer);
+        rec.proxyCommitTimer = null;
+      }
+      rec.proxyActive = false;
+      screenDaemon.cancelPinProxyByHwnd(rec.hwndStr, { restoreOnScreen: true, disposeBmp: false });
+    }
 
     let sf = rec.payload?.scaleFactor || 1;
     let dipBounds = null;
@@ -3737,10 +3967,18 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle("pin-set-view-mode", (event, { mode, natW, natH } = {}) => {
+  ipcMain.handle("pin-set-view-mode", async (event, { mode, natW, natH } = {}) => {
     const rec = getPinRecordByWebContents(event.sender);
     if (!rec || !rec.win || rec.win.isDestroyed() || rec.payload?.kind !== "image") {
       return { ok: false };
+    }
+    if (rec.proxyActive && rec.hwndStr) {
+      if (rec.proxyCommitTimer) {
+        clearTimeout(rec.proxyCommitTimer);
+        rec.proxyCommitTimer = null;
+      }
+      rec.proxyActive = false;
+      await screenDaemon.cancelPinProxyByHwnd(rec.hwndStr, { restoreOnScreen: true, disposeBmp: false });
     }
     const bounds = rec.win.getBounds();
     let disp = null;
@@ -3877,6 +4115,13 @@ function setupIpcHandlers() {
       rec.win.show();
       if (rec.exactPhysWinBounds && !rec.hasZoomedOrRotated) {
         await screenDaemon.setWindowPhysicalBounds(rec.win, rec.exactPhysWinBounds);
+      }
+      if (rec.payload?.kind === "image") {
+        setTimeout(() => {
+          if (!rec.win || rec.win.isDestroyed()) return;
+          const fp = ensurePinProxyFilePath(rec);
+          if (fp) screenDaemon.preloadPinProxyImage(rec.win, fp);
+        }, 30);
       }
     }
   });

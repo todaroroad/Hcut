@@ -54,6 +54,7 @@ let hudTimer = null;
 let spaceHeld = false;
 let pendingZoomReq = null;
 let zoomRafId = 0;
+let pinZoomSyncToken = 0;
 
 // Zero-distortion Win32 SWP_NOSIZE drag state with pointer capture + rAF coalescing
 let dragging = false;
@@ -384,6 +385,32 @@ window.addEventListener(
       return;
     }
 
+    // For image pins, hand interactive wheel zoom to the native Win32 UpdateLayeredWindow proxy
+    // so position, size, border, shadow, and scaled pixels commit in ONE atomic DWM kernel call (0-frame flicker!).
+    if (pinData?.kind === "image") {
+      hidePinSelectionBar({ clearSelection: false });
+      const scrollRatio =
+        isLongScrollPin && currentLongContentH > 0
+          ? Math.max(0, Math.min(1, scrollOffsetY / currentLongContentH))
+          : 0;
+      ipcRenderer.send("pin-zoom-wheel", {
+        dir,
+        baseW,
+        baseH,
+        curScale: scale,
+        rotation,
+        flipX,
+        flipY,
+        opacity,
+        dpr: window.devicePixelRatio || pinData?.scaleFactor || 1,
+        borderColor: config.pin?.borderColor || "#007AFF",
+        isDark: document.documentElement.dataset.theme === "dark",
+        isLongScrollPin,
+        scrollRatio
+      });
+      return;
+    }
+
     const factor = dir > 0 ? 1.1 : 1 / 1.1;
     const rawNext = Math.min(8.0, Math.max(0.15, scale * factor));
     const snapped = Math.abs(rawNext - 1.0) < 1e-4 ? 1.0 : rawNext;
@@ -391,6 +418,81 @@ window.addEventListener(
   },
   { passive: false }
 );
+
+ipcRenderer.on("pin-zoom-fallback", (_e, { dir }) => {
+  if (!dir) return;
+  const factor = dir > 0 ? 1.1 : 1 / 1.1;
+  const rawNext = Math.min(8.0, Math.max(0.15, scale * factor));
+  const snapped = Math.abs(rawNext - 1.0) < 1e-4 ? 1.0 : rawNext;
+  scheduleZoom(snapped, true);
+});
+
+ipcRenderer.on("pin-zoom-sync", (_e, { seq, scale: nextScale, opacity: nextOp, finalX, finalY, finalW, finalH, action }) => {
+  const myToken = ++pinZoomSyncToken;
+  cancelPendingZoom();
+  hidePinSelectionBar({ clearSelection: false });
+  const prevScrollRatio =
+    isLongScrollPin && currentLongContentH > 0
+      ? Math.max(0, Math.min(1, scrollOffsetY / currentLongContentH))
+      : 0;
+  if (Number.isFinite(nextScale) && nextScale > 0) {
+    scale = Math.abs(nextScale - 1.0) < 1e-4 ? 1.0 : nextScale;
+  }
+  if (Number.isFinite(nextOp) && nextOp > 0) {
+    opacity = Math.min(1.0, Math.max(0.15, nextOp));
+  }
+  const applySyncedLayout = () => {
+    syncContentLayout();
+    if (isLongScrollPin && currentLongContentH > 0 && prevScrollRatio > 0) {
+      scrollOffsetY = Math.max(0, Math.min(maxScrollY, prevScrollRatio * currentLongContentH));
+      syncContentLayout();
+    }
+  };
+  applySyncedLayout();
+  showHud(`${Math.round(scale * 100)}%`, 650);
+
+  const deadline = performance.now() + 180;
+  const waitForViewportThenCommit = () => {
+    if (myToken !== pinZoomSyncToken) return;
+    const dpr = window.devicePixelRatio || pinData?.scaleFactor || 1;
+    const tol = Math.max(4, Math.ceil(dpr * 2));
+    const matched =
+      Math.abs(window.innerWidth * dpr - finalW) <= tol &&
+      Math.abs(window.innerHeight * dpr - finalH) <= tol;
+    if (!matched && performance.now() < deadline) {
+      requestAnimationFrame(waitForViewportThenCommit);
+      return;
+    }
+    applySyncedLayout();
+    // Wait 2 full VSync frames AFTER viewport matches finalW×finalH so Chromium Viz GPU swapchain has committed
+    requestAnimationFrame(() => {
+      if (myToken !== pinZoomSyncToken) return;
+      applySyncedLayout();
+      requestAnimationFrame(() => {
+        if (myToken !== pinZoomSyncToken) return;
+        ipcRenderer.send("pin-zoom-commit-ready", { seq, finalX, finalY, action });
+      });
+    });
+  };
+  requestAnimationFrame(waitForViewportThenCommit);
+});
+
+ipcRenderer.on("pin-proxy-action", (_e, action) => {
+  if (action === "rclick") {
+    ipcRenderer.send("pin-show-context-menu", {
+      kind: pinData?.kind || "image",
+      ocrEnabled,
+      natW,
+      natH
+    });
+  } else if (action === "dblclick") {
+    if (config.pin?.doubleClickClose === false) toggleThumbnail();
+    else {
+      cancelPendingZoom();
+      ipcRenderer.send("pin-close");
+    }
+  }
+});
 
 function cancelPendingZoom() {
   if (zoomRafId) {

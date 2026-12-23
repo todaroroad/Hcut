@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -62,6 +65,13 @@ class NativeScreen {
     [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")] static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
+    [DllImport("user32.dll")] static extern IntPtr SetCapture(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+    [DllImport("kernel32.dll", EntryPoint = "RtlZeroMemory")] static extern void ZeroMemory(IntPtr dest, UIntPtr size);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassExW(ref WNDCLASSEX lpwcx);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateWindowExW(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
@@ -84,6 +94,7 @@ class NativeScreen {
     [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
     [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, int dwRop);
+    [DllImport("msimg32.dll", SetLastError = true)] static extern bool AlphaBlend(IntPtr hdcDest, int xoriginDest, int yoriginDest, int wDest, int hDest, IntPtr hdcSrc, int xoriginSrc, int yoriginSrc, int wSrc, int hSrc, BLENDFUNCTION ftn);
     [DllImport("gdi32.dll")] static extern bool GdiFlush();
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
@@ -110,6 +121,14 @@ class NativeScreen {
 
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx, cy; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct BLENDFUNCTION {
+        public byte BlendOp;
+        public byte BlendFlags;
+        public byte SourceConstantAlpha;
+        public byte AlphaFormat;
+    }
 
     delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -342,6 +361,186 @@ class NativeScreen {
     static double s_pinZoomCx = 0.0;
     static double s_pinZoomCy = 0.0;
     static RECT s_pinZoomLastRect = new RECT();
+
+    // Native Win32 UpdateLayeredWindow (WS_EX_LAYERED) zero-flicker zoom proxy for Paster windows
+    const uint ULW_ALPHA = 0x00000002;
+    const byte AC_SRC_OVER = 0x00;
+    const byte AC_SRC_ALPHA = 0x01;
+    const int SM_XVIRTUALSCREEN = 76;
+    const int SM_YVIRTUALSCREEN = 77;
+    const int SM_CXVIRTUALSCREEN = 78;
+    const int SM_CYVIRTUALSCREEN = 79;
+    const uint CS_DBLCLKS = 0x0008;
+    const uint WS_EX_TOPMOST = 0x00000008;
+    const uint WS_EX_LAYERED = 0x00080000;
+    const uint WM_MOUSEMOVE = 0x0200;
+    const uint WM_LBUTTONDOWN = 0x0201;
+    const uint WM_LBUTTONUP = 0x0202;
+    const uint WM_LBUTTONDBLCLK = 0x0203;
+    const uint WM_RBUTTONDOWN = 0x0204;
+    const uint WM_MOUSEHWHEEL = 0x020E;
+    const uint WM_MOUSEACTIVATE = 0x0021;
+    const uint WM_CAPTURECHANGED = 0x0215;
+    const int MA_NOACTIVATE = 3;
+    const int MK_SHIFT = 0x0004;
+    const int MK_CONTROL = 0x0008;
+    const int VK_MENU = 0x12;
+    const uint WM_APP_PROXY_CMD = 0x8020;
+    const uint WM_APP_PROXY_QUIT = 0x8021;
+    static readonly UIntPtr PROXY_TIMER_SETTLE = new UIntPtr(0x4001);
+    const uint PROXY_SETTLE_MS = 145;
+
+    sealed class DibSurface : IDisposable {
+        public IntPtr Dc = IntPtr.Zero;
+        public IntPtr Dib = IntPtr.Zero;
+        public IntPtr Old = IntPtr.Zero;
+        public IntPtr Bits = IntPtr.Zero;
+        public int W = 0;
+        public int H = 0;
+
+        public static DibSurface CreateFromImage(Image src, int maxEdge) {
+            int sw = Math.Max(1, src.Width);
+            int sh = Math.Max(1, src.Height);
+            int dw = sw;
+            int dh = sh;
+            if (maxEdge > 0 && (sw > maxEdge || sh > maxEdge)) {
+                double sc = Math.Min((double)maxEdge / sw, (double)maxEdge / sh);
+                dw = Math.Max(1, (int)Math.Round(sw * sc));
+                dh = Math.Max(1, (int)Math.Round(sh * sc));
+            }
+            var surf = new DibSurface { W = dw, H = dh };
+            IntPtr sdc = GetDC(IntPtr.Zero);
+            try {
+                surf.Dc = CreateCompatibleDC(sdc);
+                BITMAPINFOHEADER bmi = new BITMAPINFOHEADER();
+                bmi.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.biWidth = dw;
+                bmi.biHeight = -dh;
+                bmi.biPlanes = 1;
+                bmi.biBitCount = 32;
+                bmi.biCompression = 0;
+                surf.Dib = CreateDIBSection(surf.Dc, ref bmi, 0, out surf.Bits, IntPtr.Zero, 0);
+                if (surf.Dib == IntPtr.Zero || surf.Bits == IntPtr.Zero) {
+                    surf.Dispose();
+                    return null;
+                }
+                surf.Old = SelectObject(surf.Dc, surf.Dib);
+                ZeroMemory(surf.Bits, (UIntPtr)((ulong)dw * 4UL * (ulong)dh));
+                using (var dstBmp = new Bitmap(dw, dh, dw * 4, PixelFormat.Format32bppPArgb, surf.Bits))
+                using (var g = Graphics.FromImage(dstBmp)) {
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.CompositingQuality = CompositingQuality.HighSpeed;
+                    g.InterpolationMode = (dw == sw && dh == sh) ? InterpolationMode.NearestNeighbor : InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.DrawImage(src, new Rectangle(0, 0, dw, dh), new Rectangle(0, 0, sw, sh), GraphicsUnit.Pixel);
+                    g.Flush();
+                }
+                GdiFlush();
+                return surf;
+            } finally {
+                ReleaseDC(IntPtr.Zero, sdc);
+            }
+        }
+
+        public bool DetectTransparency() {
+            if (Bits == IntPtr.Zero || W <= 0 || H <= 0) return false;
+            try {
+                int stride = W * 4;
+                int stepY = Math.Max(1, H / 48);
+                int stepX = Math.Max(1, W / 48);
+                byte[] row = new byte[stride];
+                for (int y = 0; y < H; y += stepY) {
+                    Marshal.Copy(IntPtr.Add(Bits, y * stride), row, 0, stride);
+                    for (int x = 0; x < W; x += stepX) {
+                        if (row[x * 4 + 3] < 252) return true;
+                    }
+                }
+            } catch {}
+            return false;
+        }
+
+        public void Dispose() {
+            if (Old != IntPtr.Zero && Dc != IntPtr.Zero) { SelectObject(Dc, Old); Old = IntPtr.Zero; }
+            if (Dib != IntPtr.Zero) { DeleteObject(Dib); Dib = IntPtr.Zero; }
+            if (Dc != IntPtr.Zero) { DeleteDC(Dc); Dc = IntPtr.Zero; }
+            Bits = IntPtr.Zero;
+        }
+    }
+
+    sealed class CachedPinBitmap : IDisposable {
+        public string FilePath;
+        public DibSurface FullDib;
+        public DibSurface HalfDib;
+        public int OrigW;
+        public int OrigH;
+        public bool HasAlpha;
+        public void Dispose() {
+            try { if (FullDib != null) { FullDib.Dispose(); FullDib = null; } } catch {}
+            try { if (HalfDib != null) { HalfDib.Dispose(); HalfDib = null; } } catch {}
+        }
+    }
+
+    sealed class ParkedPinState {
+        public long HwndVal;
+        public int ParkX;
+        public int ParkY;
+        public int LastX;
+        public int LastY;
+        public int LastW;
+        public int LastH;
+        public long Seq;
+    }
+
+    static readonly object s_proxyBmpLock = new object();
+    static readonly Dictionary<long, CachedPinBitmap> s_proxyBitmaps = new Dictionary<long, CachedPinBitmap>();
+    static readonly ConcurrentQueue<Action> s_proxyActions = new ConcurrentQueue<Action>();
+    static readonly Dictionary<long, ParkedPinState> s_parkedPins = new Dictionary<long, ParkedPinState>();
+    static readonly object s_proxyInitLock = new object();
+    static readonly ManualResetEventSlim s_proxyThreadReady = new ManualResetEventSlim(false);
+    static Thread s_proxyThread = null;
+    static IntPtr s_proxyHwnd = IntPtr.Zero;
+    static WndProcDelegate s_proxyWndProcKeepAlive = null;
+
+    // Reusable 32bpp top-down DIB section for zero-allocation UpdateLayeredWindow commits (proxy UI thread only)
+    static IntPtr s_proxyDc = IntPtr.Zero;
+    static IntPtr s_proxyDib = IntPtr.Zero;
+    static IntPtr s_proxyOldObj = IntPtr.Zero;
+    static IntPtr s_proxyBits = IntPtr.Zero;
+    static int s_proxyAllocW = 0;
+    static int s_proxyAllocH = 0;
+
+    // Active proxy session state (proxy UI thread only)
+    static bool s_proxyActive = false;
+    static IntPtr s_proxyElectronHwnd = IntPtr.Zero;
+    static long s_proxyElectronVal = 0;
+    static long s_proxySeq = 0;
+    static double s_proxyCx = 0.0;
+    static double s_proxyCy = 0.0;
+    static double s_proxyBaseW = 280.0;
+    static double s_proxyBaseH = 180.0;
+    static double s_proxyScale = 1.0;
+    static double s_proxyOpacity = 1.0;
+    static double s_proxyDpr = 1.0;
+    static int s_proxyRot = 0;
+    static int s_proxyFlipX = 1;
+    static int s_proxyFlipY = 1;
+    static int s_proxyExactW = 0;
+    static int s_proxyExactH = 0;
+    static bool s_proxyIsDark = true;
+    static Color s_proxyBorderColor = Color.FromArgb(255, 0, 122, 255);
+    static bool s_proxyIsLong = false;
+    static double s_proxyScrollRatio = 0.0;
+    static bool s_proxyShowOpacityHud = false;
+    static int s_proxyLastX = 0;
+    static int s_proxyLastY = 0;
+    static int s_proxyLastW = 40;
+    static int s_proxyLastH = 40;
+    static bool s_proxyDragging = false;
+    static POINT s_proxyDragCursor0 = new POINT();
+    static double s_proxyDragCx0 = 0.0;
+    static double s_proxyDragCy0 = 0.0;
+    static int s_proxyDragVisX0 = 0;
+    static int s_proxyDragVisY0 = 0;
 
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
@@ -1136,6 +1335,771 @@ class NativeScreen {
         }
     }
 
+    /* =========================================================================
+     * Native Win32 UpdateLayeredWindow (WS_EX_LAYERED) Zero-Flicker Zoom Proxy
+     * ========================================================================= */
+    static Color ParseHexColorOrDefault(string hex, Color fallback) {
+        try {
+            if (string.IsNullOrEmpty(hex)) return fallback;
+            string s = hex.Trim();
+            if (s.StartsWith("#")) s = s.Substring(1);
+            if (s.Length == 6) {
+                int r = int.Parse(s.Substring(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                int g = int.Parse(s.Substring(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                int b = int.Parse(s.Substring(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                return Color.FromArgb(255, r, g, b);
+            }
+        } catch {}
+        return fallback;
+    }
+
+    static CachedPinBitmap LoadOrGetProxyBitmap(long hwndVal, string filePath) {
+        lock (s_proxyBmpLock) {
+            CachedPinBitmap existing;
+            if (s_proxyBitmaps.TryGetValue(hwndVal, out existing) &&
+                existing != null &&
+                existing.FullDib != null &&
+                (string.IsNullOrEmpty(filePath) || string.Equals(existing.FilePath, filePath, StringComparison.OrdinalIgnoreCase))) {
+                return existing;
+            }
+        }
+        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+        try {
+            byte[] bytes = File.ReadAllBytes(filePath);
+            using (var ms = new MemoryStream(bytes))
+            using (var img = Image.FromStream(ms, false, false)) {
+                var full = DibSurface.CreateFromImage(img, 2560);
+                if (full == null) return null;
+                DibSurface half = null;
+                if (full.W > 1024 || full.H > 1024) {
+                    using (var wrap = new Bitmap(full.W, full.H, full.W * 4, PixelFormat.Format32bppPArgb, full.Bits)) {
+                        half = DibSurface.CreateFromImage(wrap, 1024);
+                    }
+                }
+                bool hasAlpha = (half ?? full).DetectTransparency();
+                var entry = new CachedPinBitmap {
+                    FilePath = filePath,
+                    FullDib = full,
+                    HalfDib = half,
+                    OrigW = img.Width,
+                    OrigH = img.Height,
+                    HasAlpha = hasAlpha
+                };
+                CachedPinBitmap prev = null;
+                lock (s_proxyBmpLock) {
+                    s_proxyBitmaps.TryGetValue(hwndVal, out prev);
+                    s_proxyBitmaps[hwndVal] = entry;
+                }
+                if (prev != null) prev.Dispose();
+                return entry;
+            }
+        } catch {
+            return null;
+        }
+    }
+
+    static void PreloadProxyBitmapAsync(long hwndVal, string filePath) {
+        if (hwndVal == 0 || string.IsNullOrEmpty(filePath)) return;
+        EnsurePinProxyThread();
+        ThreadPool.QueueUserWorkItem(_ => {
+            try { LoadOrGetProxyBitmap(hwndVal, filePath); } catch {}
+        });
+    }
+
+    static void EnsurePinProxyThread() {
+        if (s_proxyThreadReady.IsSet && s_proxyHwnd != IntPtr.Zero) return;
+        lock (s_proxyInitLock) {
+            if (s_proxyThread == null) {
+                s_proxyThread = new Thread(PinProxyThreadMain);
+                s_proxyThread.IsBackground = true;
+                s_proxyThread.SetApartmentState(ApartmentState.STA);
+                s_proxyThread.Start();
+            }
+        }
+        s_proxyThreadReady.Wait(2000);
+    }
+
+    static void PostProxyAction(Action act) {
+        EnsurePinProxyThread();
+        if (s_proxyHwnd == IntPtr.Zero) return;
+        s_proxyActions.Enqueue(act);
+        PostMessage(s_proxyHwnd, WM_APP_PROXY_CMD, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    static T InvokeProxyFunc<T>(Func<T> fn, T fallback, int timeoutMs = 800) {
+        EnsurePinProxyThread();
+        if (s_proxyHwnd == IntPtr.Zero) return fallback;
+        T result = fallback;
+        using (var done = new ManualResetEventSlim(false)) {
+            s_proxyActions.Enqueue(() => {
+                try { result = fn(); } catch {}
+                try { done.Set(); } catch {}
+            });
+            PostMessage(s_proxyHwnd, WM_APP_PROXY_CMD, IntPtr.Zero, IntPtr.Zero);
+            done.Wait(timeoutMs);
+        }
+        return result;
+    }
+
+    static void EnsureProxyDib(int needW, int needH) {
+        int w = Math.Max(64, needW);
+        int h = Math.Max(64, needH);
+        if (s_proxyDib != IntPtr.Zero && s_proxyAllocW >= w && s_proxyAllocH >= h) return;
+
+        int nextW = Math.Max(w, Math.Max(512, (int)(s_proxyAllocW * 1.35)));
+        int nextH = Math.Max(h, Math.Max(512, (int)(s_proxyAllocH * 1.35)));
+        // Cap growth reasonably to virtual screen max
+        int maxVw = Math.Max(1920, GetSystemMetrics(SM_CXVIRTUALSCREEN) + 64);
+        int maxVh = Math.Max(1080, GetSystemMetrics(SM_CYVIRTUALSCREEN) + 64);
+        if (w <= maxVw) nextW = Math.Min(nextW, maxVw);
+        if (h <= maxVh) nextH = Math.Min(nextH, maxVh);
+
+        DisposeProxyDib();
+
+        IntPtr screenDc = GetDC(IntPtr.Zero);
+        try {
+            s_proxyDc = CreateCompatibleDC(screenDc);
+            BITMAPINFOHEADER bmi = new BITMAPINFOHEADER();
+            bmi.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+            bmi.biWidth = nextW;
+            bmi.biHeight = -nextH; // top-down 32bpp BGRA
+            bmi.biPlanes = 1;
+            bmi.biBitCount = 32;
+            bmi.biCompression = 0; // BI_RGB
+            s_proxyDib = CreateDIBSection(s_proxyDc, ref bmi, 0, out s_proxyBits, IntPtr.Zero, 0);
+            if (s_proxyDib != IntPtr.Zero) {
+                s_proxyOldObj = SelectObject(s_proxyDc, s_proxyDib);
+                s_proxyAllocW = nextW;
+                s_proxyAllocH = nextH;
+            }
+        } finally {
+            ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
+    static void DisposeProxyDib() {
+        if (s_proxyOldObj != IntPtr.Zero && s_proxyDc != IntPtr.Zero) {
+            SelectObject(s_proxyDc, s_proxyOldObj);
+            s_proxyOldObj = IntPtr.Zero;
+        }
+        if (s_proxyDib != IntPtr.Zero) { DeleteObject(s_proxyDib); s_proxyDib = IntPtr.Zero; }
+        if (s_proxyDc != IntPtr.Zero) { DeleteDC(s_proxyDc); s_proxyDc = IntPtr.Zero; }
+        s_proxyBits = IntPtr.Zero;
+        s_proxyAllocW = 0;
+        s_proxyAllocH = 0;
+    }
+
+    static void ComputeProxyTargetRect(out int nx, out int ny, out int nw, out int nh) {
+        bool useExact = Math.Abs(s_proxyScale - 1.0) < 1e-4 && s_proxyRot == 0 && s_proxyExactW > 0 && s_proxyExactH > 0;
+        if (useExact) {
+            nw = Math.Max(40, s_proxyExactW);
+            nh = Math.Max(40, s_proxyExactH);
+        } else {
+            bool rotSwap = (s_proxyRot % 180) != 0;
+            int curDipW = Math.Max(24, (int)Math.Round((rotSwap ? s_proxyBaseH : s_proxyBaseW) * s_proxyScale));
+            int curDipH = Math.Max(24, (int)Math.Round((rotSwap ? s_proxyBaseW : s_proxyBaseH) * s_proxyScale));
+            int targetDipW = Math.Max(48, curDipW + 24);
+            int targetDipH = Math.Max(48, curDipH + 24);
+            nw = Math.Max(40, (int)Math.Round(targetDipW * s_proxyDpr));
+            nh = Math.Max(40, (int)Math.Round(targetDipH * s_proxyDpr));
+        }
+        nx = (int)Math.Round(s_proxyCx - nw * 0.5);
+        ny = (int)Math.Round(s_proxyCy - nh * 0.5);
+    }
+
+    static void FillRoundedRect(Graphics g, Brush brush, Pen pen, float x, float y, float w, float h, float r) {
+        float d = Math.Min(r * 2f, Math.Min(w, h));
+        if (d < 1f) {
+            if (brush != null) g.FillRectangle(brush, x, y, w, h);
+            if (pen != null) g.DrawRectangle(pen, x, y, w, h);
+            return;
+        }
+        using (var path = new GraphicsPath()) {
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + w - d, y, d, d, 270, 90);
+            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            path.AddArc(x, y + h - d, d, d, 90, 90);
+            path.CloseFigure();
+            if (brush != null) g.FillPath(brush, path);
+            if (pen != null) g.DrawPath(pen, path);
+        }
+    }
+
+    static bool RenderProxyLayeredFrame(CachedPinBitmap bmpEntry, out int outNx, out int outNy, out int outNw, out int outNh, out int outVisX, out int outVisY) {
+        ComputeProxyTargetRect(out outNx, out outNy, out outNw, out outNh);
+        s_proxyLastX = outNx;
+        s_proxyLastY = outNy;
+        s_proxyLastW = outNw;
+        s_proxyLastH = outNh;
+
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(320, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(240, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+        int visL = Math.Max(vx, outNx);
+        int visT = Math.Max(vy, outNy);
+        int visR = Math.Min(vx + vw, outNx + outNw);
+        int visB = Math.Min(vy + vh, outNy + outNh);
+        if (visR <= visL || visB <= visT) {
+            visL = Math.Max(vx, Math.Min(vx + vw - 40, outNx));
+            visT = Math.Max(vy, Math.Min(vy + vh - 40, outNy));
+            visR = visL + 40;
+            visB = visT + 40;
+        }
+        int visW = Math.Max(1, visR - visL);
+        int visH = Math.Max(1, visB - visT);
+        outVisX = visL;
+        outVisY = visT;
+
+        EnsureProxyDib(visW, visH);
+        if (s_proxyDib == IntPtr.Zero || s_proxyBits == IntPtr.Zero) return false;
+
+        // Clear top visH rows of top-down DIB to pure transparent (0x00000000)
+        ZeroMemory(s_proxyBits, (UIntPtr)((ulong)s_proxyAllocW * 4UL * (ulong)visH));
+
+        int physPad = Math.Max(1, (int)Math.Round(12.0 * s_proxyDpr));
+        int ox = outNx - visL;
+        int oy = outNy - visT;
+        int fx = ox + physPad;
+        int fy = oy + physPad;
+        int fw = Math.Max(1, outNw - physPad * 2);
+        int fh = Math.Max(1, outNh - physPad * 2);
+
+        int clipL = Math.Max(0, fx);
+        int clipT = Math.Max(0, fy);
+        int clipR = Math.Min(visW, fx + fw);
+        int clipB = Math.Min(visH, fy + fh);
+        int clipW = Math.Max(0, clipR - clipL);
+        int clipH = Math.Max(0, clipB - clipT);
+
+        DibSurface srcDib = bmpEntry.FullDib;
+        if (bmpEntry.HalfDib != null && fw <= bmpEntry.HalfDib.W * 1.15 && fh <= bmpEntry.HalfDib.H * 1.15) {
+            srcDib = bmpEntry.HalfDib;
+        }
+
+        // Fast Pass A: draw outer hollow shadow + optional surface background in GDI+ (only borders / transparent bg)
+        bool fastAlphaBlendPath = (srcDib != null && s_proxyRot == 0 && s_proxyFlipX == 1 && s_proxyFlipY == 1);
+        double fastDrawX = fx, fastDrawY = fy, fastDrawW = fw, fastDrawH = fh;
+        bool needBgFill = bmpEntry.HasAlpha || srcDib == null;
+        if (fastAlphaBlendPath && !s_proxyIsLong) {
+            double sc = Math.Min((double)fw / Math.Max(1, srcDib.W), (double)fh / Math.Max(1, srcDib.H));
+            fastDrawW = Math.Max(1.0, srcDib.W * sc);
+            fastDrawH = Math.Max(1.0, srcDib.H * sc);
+            fastDrawX = fx + (fw - fastDrawW) * 0.5;
+            fastDrawY = fy + (fh - fastDrawH) * 0.5;
+            if (Math.Abs(fastDrawW - fw) > 1.5 || Math.Abs(fastDrawH - fh) > 1.5) needBgFill = true;
+        } else if (!fastAlphaBlendPath) {
+            needBgFill = true;
+        }
+
+        using (var surface = new Bitmap(visW, visH, s_proxyAllocW * 4, PixelFormat.Format32bppPArgb, s_proxyBits))
+        using (var g = Graphics.FromImage(surface)) {
+            g.CompositingQuality = CompositingQuality.HighSpeed;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.SmoothingMode = SmoothingMode.None;
+
+            // 1. Hollow outer-ring drop shadow inside physPad (< 0.3ms)
+            if (physPad >= 4) {
+                g.CompositingMode = CompositingMode.SourceOver;
+                float sShift = (float)Math.Round(2.5 * s_proxyDpr);
+                int[] alphas = new int[] { 14, 24, 38 };
+                float[] offsets = new float[] { physPad * 0.55f, physPad * 0.32f, physPad * 0.14f };
+                float[] widths = new float[] { Math.Max(2f, physPad * 0.24f), Math.Max(2f, physPad * 0.22f), Math.Max(1.5f, physPad * 0.18f) };
+                for (int i = 0; i < alphas.Length; i++) {
+                    float sp = offsets[i];
+                    using (var spPen = new Pen(Color.FromArgb(alphas[i], 0, 0, 0), widths[i])) {
+                        g.DrawRectangle(spPen, fx - sp * 0.45f, fy + sShift * (1.0f - i * 0.22f) - sp * 0.2f, fw + sp * 0.9f, fh + sp * 0.75f);
+                    }
+                }
+            }
+
+            if (clipW > 0 && clipH > 0 && needBgFill) {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                using (var bgBrush = new SolidBrush(s_proxyIsDark ? Color.FromArgb(255, 44, 44, 46) : Color.White)) {
+                    g.FillRectangle(bgBrush, clipL, clipT, clipW, clipH);
+                }
+            }
+
+            // Fallback path for rotated/flipped images (fast NearestNeighbor during active wheel burst; Electron restores HQ on settle)
+            if (!fastAlphaBlendPath && srcDib != null && clipW > 0 && clipH > 0) {
+                g.SetClip(new Rectangle(clipL, clipT, clipW, clipH));
+                g.CompositingMode = bmpEntry.HasAlpha ? CompositingMode.SourceOver : CompositingMode.SourceCopy;
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                bool rotSwap = (s_proxyRot % 180) != 0;
+                double unrotW = Math.Max(1.0, rotSwap ? fh : fw);
+                double unrotH = Math.Max(1.0, rotSwap ? fw : fh);
+                double sc = Math.Min(unrotW / Math.Max(1, srcDib.W), unrotH / Math.Max(1, srcDib.H));
+                float drawW = (float)Math.Max(1.0, srcDib.W * sc);
+                float drawH = (float)Math.Max(1.0, srcDib.H * sc);
+                using (var srcWrap = new Bitmap(srcDib.W, srcDib.H, srcDib.W * 4, PixelFormat.Format32bppPArgb, srcDib.Bits)) {
+                    var state = g.Save();
+                    g.TranslateTransform(fx + fw * 0.5f, fy + fh * 0.5f);
+                    if (s_proxyRot != 0) g.RotateTransform(s_proxyRot);
+                    if (s_proxyFlipX != 1 || s_proxyFlipY != 1) g.ScaleTransform(s_proxyFlipX, s_proxyFlipY);
+                    g.DrawImage(srcWrap, new RectangleF(-drawW * 0.5f, -drawH * 0.5f, drawW, drawH), new RectangleF(0, 0, srcDib.W, srcDib.H), GraphicsUnit.Pixel);
+                    g.Restore(state);
+                }
+                g.ResetClip();
+            }
+            g.Flush();
+        }
+        GdiFlush();
+
+        // Fast Pass B: msimg32.dll native AlphaBlend (DIB -> DIB, ~3-7ms even at 2000x1400!)
+        if (fastAlphaBlendPath && clipW > 0 && clipH > 0) {
+            double dX = fastDrawX;
+            double dY = fastDrawY;
+            double dW = fastDrawW;
+            double dH = fastDrawH;
+            if (s_proxyIsLong) {
+                dW = fw;
+                dH = Math.Max((double)fh, ((double)srcDib.H / Math.Max(1, srcDib.W)) * fw);
+                dX = fx;
+                dY = fy - s_proxyScrollRatio * dH;
+            }
+            int dL = Math.Max(clipL, (int)Math.Floor(dX));
+            int dT = Math.Max(clipT, (int)Math.Floor(dY));
+            int dR = Math.Min(clipR, (int)Math.Ceiling(dX + dW));
+            int dB = Math.Min(clipB, (int)Math.Ceiling(dY + dH));
+            int blitW = dR - dL;
+            int blitH = dB - dT;
+            if (blitW > 0 && blitH > 0) {
+                int sL = Math.Max(0, Math.Min(srcDib.W - 1, (int)Math.Floor(((dL - dX) / Math.Max(1.0, dW)) * srcDib.W)));
+                int sT = Math.Max(0, Math.Min(srcDib.H - 1, (int)Math.Floor(((dT - dY) / Math.Max(1.0, dH)) * srcDib.H)));
+                int sR = Math.Max(sL + 1, Math.Min(srcDib.W, (int)Math.Ceiling(((dR - dX) / Math.Max(1.0, dW)) * srcDib.W)));
+                int sB = Math.Max(sT + 1, Math.Min(srcDib.H, (int)Math.Ceiling(((dB - dY) / Math.Max(1.0, dH)) * srcDib.H)));
+                BLENDFUNCTION imgBf = new BLENDFUNCTION {
+                    BlendOp = AC_SRC_OVER,
+                    BlendFlags = 0,
+                    SourceConstantAlpha = 255,
+                    AlphaFormat = AC_SRC_ALPHA
+                };
+                AlphaBlend(s_proxyDc, dL, dT, blitW, blitH, srcDib.Dc, sL, sT, sR - sL, sB - sT, imgBf);
+                GdiFlush();
+            }
+        }
+
+        // Fast Pass C: tiny HUD pill + crisp 1px border outline (< 0.5ms)
+        using (var surface = new Bitmap(visW, visH, s_proxyAllocW * 4, PixelFormat.Format32bppPArgb, s_proxyBits))
+        using (var g = Graphics.FromImage(surface)) {
+            g.CompositingQuality = CompositingQuality.HighSpeed;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+
+            if (clipW > 0 && clipH > 0 && fw >= (int)(70 * s_proxyDpr) && fh >= (int)(40 * s_proxyDpr)) {
+                g.SetClip(new Rectangle(clipL, clipT, clipW, clipH));
+                g.CompositingMode = CompositingMode.SourceOver;
+                string hudText = s_proxyShowOpacityHud
+                    ? string.Format(CultureInfo.InvariantCulture, "透明度 {0}%", (int)Math.Round(s_proxyOpacity * 100.0))
+                    : string.Format(CultureInfo.InvariantCulture, "{0}%", (int)Math.Round(s_proxyScale * 100.0));
+                float fontPx = Math.Max(10f, (float)(11.0 * s_proxyDpr));
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                using (var font = new Font("Segoe UI", fontPx, FontStyle.Regular, GraphicsUnit.Pixel)) {
+                    SizeF ts = g.MeasureString(hudText, font);
+                    float padX = (float)(9.0 * s_proxyDpr);
+                    float padY = (float)(3.5 * s_proxyDpr);
+                    float pillW = Math.Min(fw - (float)(16 * s_proxyDpr), ts.Width + padX * 1.4f);
+                    float pillH = ts.Height + padY * 1.5f;
+                    float px = fx + (float)(8.0 * s_proxyDpr);
+                    float py = fy + fh - pillH - (float)(8.0 * s_proxyDpr);
+                    if (px + pillW > 0 && px < visW && py + pillH > 0 && py < visH) {
+                        Color pillBg = s_proxyIsDark ? Color.FromArgb(232, 44, 44, 46) : Color.FromArgb(235, 252, 252, 254);
+                        Color pillBd = s_proxyIsDark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(30, 0, 0, 0);
+                        Color pillFg = s_proxyIsDark ? Color.FromArgb(255, 245, 245, 247) : Color.FromArgb(255, 29, 29, 31);
+                        using (var pb = new SolidBrush(pillBg))
+                        using (var pp = new Pen(pillBd, Math.Max(1f, (float)(0.75 * s_proxyDpr))))
+                        using (var tb = new SolidBrush(pillFg)) {
+                            FillRoundedRect(g, pb, pp, px, py, pillW, pillH, pillH * 0.5f);
+                            g.DrawString(hudText, font, tb, px + (pillW - ts.Width) * 0.5f, py + (pillH - ts.Height) * 0.5f);
+                        }
+                    }
+                }
+                g.ResetClip();
+            }
+
+            g.CompositingMode = CompositingMode.SourceCopy;
+            float bw = Math.Max(1f, (float)Math.Round(s_proxyDpr));
+            g.SmoothingMode = SmoothingMode.None;
+            using (var borderPen = new Pen(s_proxyBorderColor, bw)) {
+                float half = bw * 0.5f;
+                g.DrawRectangle(borderPen, fx - half, fy - half, fw + bw, fh + bw);
+            }
+            g.Flush();
+        }
+        GdiFlush();
+
+        IntPtr hdcScreen = GetDC(IntPtr.Zero);
+        try {
+            POINT ptDst = new POINT { X = visL, Y = visT };
+            SIZE sz = new SIZE { cx = visW, cy = visH };
+            POINT ptSrc = new POINT { X = 0, Y = 0 };
+            byte alpha = (byte)Math.Max(38, Math.Min(255, (int)Math.Round(s_proxyOpacity * 255.0)));
+            BLENDFUNCTION bf = new BLENDFUNCTION {
+                BlendOp = AC_SRC_OVER,
+                BlendFlags = 0,
+                SourceConstantAlpha = alpha,
+                AlphaFormat = AC_SRC_ALPHA
+            };
+            return UpdateLayeredWindow(s_proxyHwnd, hdcScreen, ref ptDst, ref sz, s_proxyDc, ref ptSrc, 0, ref bf, ULW_ALPHA);
+        } finally {
+            ReleaseDC(IntPtr.Zero, hdcScreen);
+        }
+    }
+
+    static void EmitProxySettle(string action) {
+        if (!s_proxyActive || s_proxyElectronVal == 0) return;
+        KillTimer(s_proxyHwnd, PROXY_TIMER_SETTLE);
+        ParkedPinState st;
+        if (s_parkedPins.TryGetValue(s_proxyElectronVal, out st)) {
+            st.LastX = s_proxyLastX;
+            st.LastY = s_proxyLastY;
+            st.LastW = s_proxyLastW;
+            st.LastH = s_proxyLastH;
+            st.Seq = s_proxySeq;
+        }
+        Console.WriteLine(string.Format(
+            CultureInfo.InvariantCulture,
+            "EVT|pinzoom_settle|{0}|{1}|{2:0.######}|{3:0.####}|{4}|{5}|{6}|{7}|{8}",
+            s_proxyElectronVal, s_proxySeq, s_proxyScale, s_proxyOpacity,
+            s_proxyLastX, s_proxyLastY, s_proxyLastW, s_proxyLastH, action ?? "settle"
+        ));
+        Console.Out.Flush();
+    }
+
+    static void ApplyProxyStepAndRender(int dir, bool isCtrlOpacity) {
+        CachedPinBitmap bmp = null;
+        lock (s_proxyBmpLock) { s_proxyBitmaps.TryGetValue(s_proxyElectronVal, out bmp); }
+        if (bmp == null || bmp.FullDib == null) {
+            EmitProxySettle("settle");
+            return;
+        }
+        if (isCtrlOpacity) {
+            double nextOp = Math.Min(1.0, Math.Max(0.15, s_proxyOpacity + dir * 0.06));
+            s_proxyOpacity = nextOp;
+            s_proxyShowOpacityHud = true;
+        } else {
+            double factor = dir > 0 ? 1.1 : (1.0 / 1.1);
+            double rawNext = Math.Min(8.0, Math.Max(0.15, s_proxyScale * factor));
+            double snapped = Math.Abs(rawNext - 1.0) < 1e-4 ? 1.0 : rawNext;
+            if (Math.Abs(snapped - s_proxyScale) < 1e-9 && s_proxyActive) {
+                SetTimer(s_proxyHwnd, PROXY_TIMER_SETTLE, PROXY_SETTLE_MS, IntPtr.Zero);
+                return;
+            }
+            s_proxyScale = snapped;
+            s_proxyShowOpacityHud = false;
+        }
+        s_proxySeq++;
+        int nx, ny, nw, nh, vx, vy;
+        RenderProxyLayeredFrame(bmp, out nx, out ny, out nw, out nh, out vx, out vy);
+        SetTimer(s_proxyHwnd, PROXY_TIMER_SETTLE, PROXY_SETTLE_MS, IntPtr.Zero);
+    }
+
+    static IntPtr PinProxyWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
+        if (msg == WM_APP_PROXY_CMD) {
+            Action act;
+            while (s_proxyActions.TryDequeue(out act)) {
+                try { act(); } catch {}
+            }
+            return IntPtr.Zero;
+        }
+        if (msg == WM_APP_PROXY_QUIT) {
+            KillTimer(hWnd, PROXY_TIMER_SETTLE);
+            ShowWindow(hWnd, SW_HIDE);
+            DisposeProxyDib();
+            DestroyWindow(hWnd);
+            return IntPtr.Zero;
+        }
+        if (msg == WM_MOUSEACTIVATE) {
+            return (IntPtr)MA_NOACTIVATE;
+        }
+        if (msg == WM_TIMER && wParam == (IntPtr)(long)PROXY_TIMER_SETTLE.ToUInt64()) {
+            if (!s_proxyDragging) {
+                EmitProxySettle("settle");
+            }
+            return IntPtr.Zero;
+        }
+        if ((msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) && s_proxyActive) {
+            short wheelDelta = (short)((wParam.ToInt64() >> 16) & 0xFFFF);
+            int keyFlags = (int)(wParam.ToInt64() & 0xFFFF);
+            bool ctrl = (keyFlags & MK_CONTROL) != 0;
+            bool shift = (keyFlags & MK_SHIFT) != 0;
+            bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            if (msg == WM_MOUSEHWHEEL && !shift) return IntPtr.Zero;
+            if (wheelDelta == 0) return IntPtr.Zero;
+            int dir = msg == WM_MOUSEHWHEEL ? (wheelDelta < 0 ? 1 : -1) : (wheelDelta > 0 ? 1 : -1);
+            if (!ctrl && s_proxyIsLong && !shift && !alt) {
+                EmitProxySettle("settle");
+                return IntPtr.Zero;
+            }
+            ApplyProxyStepAndRender(dir, ctrl);
+            return IntPtr.Zero;
+        }
+        if (msg == WM_LBUTTONDOWN && s_proxyActive) {
+            KillTimer(hWnd, PROXY_TIMER_SETTLE);
+            POINT cur;
+            RECT pr;
+            if (GetCursorPos(out cur) && GetWindowRect(hWnd, out pr)) {
+                s_proxyDragging = true;
+                s_proxyDragCursor0 = cur;
+                s_proxyDragCx0 = s_proxyCx;
+                s_proxyDragCy0 = s_proxyCy;
+                s_proxyDragVisX0 = pr.Left;
+                s_proxyDragVisY0 = pr.Top;
+                SetCapture(hWnd);
+            }
+            return IntPtr.Zero;
+        }
+        if (msg == WM_MOUSEMOVE && s_proxyActive && s_proxyDragging) {
+            POINT cur;
+            if (GetCursorPos(out cur)) {
+                int dx = cur.X - s_proxyDragCursor0.X;
+                int dy = cur.Y - s_proxyDragCursor0.Y;
+                s_proxyCx = s_proxyDragCx0 + dx;
+                s_proxyCy = s_proxyDragCy0 + dy;
+                s_proxyLastX = (int)Math.Round(s_proxyCx - s_proxyLastW * 0.5);
+                s_proxyLastY = (int)Math.Round(s_proxyCy - s_proxyLastH * 0.5);
+                SetWindowPos(hWnd, IntPtr.Zero, s_proxyDragVisX0 + dx, s_proxyDragVisY0 + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return IntPtr.Zero;
+        }
+        if ((msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && s_proxyDragging) {
+            s_proxyDragging = false;
+            try { ReleaseCapture(); } catch {}
+            s_proxySeq++;
+            EmitProxySettle("settle");
+            return IntPtr.Zero;
+        }
+        if (msg == WM_RBUTTONDOWN && s_proxyActive) {
+            EmitProxySettle("rclick");
+            return IntPtr.Zero;
+        }
+        if (msg == WM_LBUTTONDBLCLK && s_proxyActive) {
+            EmitProxySettle("dblclick");
+            return IntPtr.Zero;
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    static void PinProxyThreadMain() {
+        try {
+            s_proxyWndProcKeepAlive = new WndProcDelegate(PinProxyWndProc);
+            IntPtr hInst = GetModuleHandleW(null);
+            WNDCLASSEX wc = new WNDCLASSEX();
+            wc.cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEX));
+            wc.style = CS_DBLCLKS;
+            wc.lpfnWndProc = s_proxyWndProcKeepAlive;
+            wc.hInstance = hInst;
+            wc.hCursor = LoadCursorW(IntPtr.Zero, new IntPtr(32512)); // IDC_ARROW
+            wc.lpszClassName = "HcutPinZoomProxy";
+            RegisterClassExW(ref wc);
+
+            s_proxyHwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                "HcutPinZoomProxy",
+                "",
+                unchecked((uint)WS_POPUP),
+                0, 0, 1, 1,
+                IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero
+            );
+            if (s_proxyHwnd != IntPtr.Zero) {
+                int disable = 1;
+                DwmSetIntAttribute(s_proxyHwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, 4);
+            }
+        } catch {}
+        s_proxyThreadReady.Set();
+        if (s_proxyHwnd == IntPtr.Zero) return;
+
+        MSG m;
+        while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) {
+            TranslateMessage(ref m);
+            DispatchMessageW(ref m);
+        }
+    }
+
+    static void HandleProxyWheelCommand(
+        long hwndVal, string filePath, int dir, double baseW, double baseH, double curScale,
+        int rot, int flipX, int flipY, double opacity, double dpr, string borderHex, bool isDark,
+        int exactW, int exactH, bool isLong, double scrollRatio
+    ) {
+        PostProxyAction(() => {
+            if (hwndVal == 0 || dir == 0) return;
+            IntPtr eHwnd = new IntPtr(hwndVal);
+            if (!IsWindow(eHwnd)) return;
+
+            CachedPinBitmap bmp = LoadOrGetProxyBitmap(hwndVal, filePath);
+            if (bmp == null || bmp.FullDib == null) {
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "EVT|pinzoom_fallback|{0}|{1}", hwndVal, dir));
+                Console.Out.Flush();
+                return;
+            }
+
+            if (s_proxyActive && s_proxyElectronVal == hwndVal) {
+                // Already active for this pin: accumulate step smoothly on authoritative C# scale
+                ApplyProxyStepAndRender(dir, false);
+                return;
+            }
+
+            // If another pin was active in proxy, flush its settle immediately before switching
+            if (s_proxyActive && s_proxyElectronVal != hwndVal) {
+                EmitProxySettle("settle");
+                ShowWindow(s_proxyHwnd, SW_HIDE);
+                s_proxyActive = false;
+                s_proxyElectronHwnd = IntPtr.Zero;
+                s_proxyElectronVal = 0;
+            }
+
+            RECT er;
+            if (!GetWindowRect(eHwnd, out er)) return;
+
+            // Compute next scale from Electron's pre-wheel curScale + 1 wheel step
+            double factor = dir > 0 ? 1.1 : (1.0 / 1.1);
+            double rawNext = Math.Min(8.0, Math.Max(0.15, curScale * factor));
+            double nextScale = Math.Abs(rawNext - 1.0) < 1e-4 ? 1.0 : rawNext;
+
+            s_proxyElectronHwnd = eHwnd;
+            s_proxyElectronVal = hwndVal;
+            s_proxyCx = (er.Left + er.Right) * 0.5;
+            s_proxyCy = (er.Top + er.Bottom) * 0.5;
+            s_proxyBaseW = Math.Max(24.0, baseW);
+            s_proxyBaseH = Math.Max(24.0, baseH);
+            s_proxyScale = nextScale;
+            s_proxyOpacity = Math.Min(1.0, Math.Max(0.15, opacity));
+            s_proxyDpr = dpr > 0.1 ? dpr : 1.0;
+            s_proxyRot = ((rot % 360) + 360) % 360;
+            s_proxyFlipX = flipX < 0 ? -1 : 1;
+            s_proxyFlipY = flipY < 0 ? -1 : 1;
+            s_proxyExactW = exactW > 0 ? exactW : 0;
+            s_proxyExactH = exactH > 0 ? exactH : 0;
+            s_proxyIsDark = isDark;
+            s_proxyBorderColor = ParseHexColorOrDefault(borderHex, Color.FromArgb(255, 0, 122, 255));
+            s_proxyIsLong = isLong;
+            s_proxyScrollRatio = Math.Max(0.0, Math.Min(1.0, scrollRatio));
+            s_proxyShowOpacityHud = false;
+            s_proxyDragging = false;
+            s_proxySeq++;
+
+            int nx, ny, nw, nh, vx, vy;
+            if (!RenderProxyLayeredFrame(bmp, out nx, out ny, out nw, out nh, out vx, out vy)) {
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "EVT|pinzoom_fallback|{0}|{1}", hwndVal, dir));
+                Console.Out.Flush();
+                return;
+            }
+
+            int parkX = er.Left;
+            int parkY = GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) + 4000;
+            s_parkedPins[hwndVal] = new ParkedPinState {
+                HwndVal = hwndVal,
+                ParkX = parkX,
+                ParkY = parkY,
+                LastX = nx,
+                LastY = ny,
+                LastW = nw,
+                LastH = nh,
+                Seq = s_proxySeq
+            };
+
+            // Align right after VSync so Show(Proxy) + Park(Electron) commit in the EXACT same single DWM frame!
+            try { DwmFlush(); } catch {}
+            SetWindowPos(s_proxyHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(eHwnd, IntPtr.Zero, parkX, parkY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s_proxyActive = true;
+            SetTimer(s_proxyHwnd, PROXY_TIMER_SETTLE, PROXY_SETTLE_MS, IntPtr.Zero);
+        });
+    }
+
+    static string HandleProxyPrepCommand(long hwndVal, long seq, int finalW, int finalH) {
+        return InvokeProxyFunc(() => {
+            if (s_proxyActive && s_proxyElectronVal == hwndVal && s_proxySeq != seq) {
+                return "{\"ok\":false,\"stale\":true}";
+            }
+            ParkedPinState st;
+            if (!s_parkedPins.TryGetValue(hwndVal, out st) || st.Seq != seq) {
+                return "{\"ok\":false,\"stale\":true}";
+            }
+            IntPtr eHwnd = new IntPtr(hwndVal);
+            if (!IsWindow(eHwnd)) {
+                s_parkedPins.Remove(hwndVal);
+                return "{\"ok\":false,\"destroyed\":true}";
+            }
+            int w = Math.Max(40, finalW);
+            int h = Math.Max(40, finalH);
+            st.LastW = w;
+            st.LastH = h;
+            InvalidatePinZoomAnchor(eHwnd);
+            SetWindowPos(eHwnd, IntPtr.Zero, st.ParkX, st.ParkY, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            return "{\"ok\":true}";
+        }, "{\"ok\":false,\"timeout\":true}");
+    }
+
+    static void HandleProxyCommitCommand(long hwndVal, long seq, int finalX, int finalY) {
+        PostProxyAction(() => {
+            if (s_proxyActive && s_proxyElectronVal == hwndVal && s_proxySeq != seq) return;
+            ParkedPinState st;
+            if (!s_parkedPins.TryGetValue(hwndVal, out st) || st.Seq != seq) return;
+            IntPtr eHwnd = new IntPtr(hwndVal);
+            bool hideProxy = s_proxyActive && s_proxyElectronVal == hwndVal;
+            if (IsWindow(eHwnd)) {
+                try { DwmFlush(); } catch {}
+                SetWindowPos(eHwnd, HWND_TOPMOST, finalX, finalY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if (hideProxy) {
+                KillTimer(s_proxyHwnd, PROXY_TIMER_SETTLE);
+                ShowWindow(s_proxyHwnd, SW_HIDE);
+                s_proxyActive = false;
+                s_proxyElectronHwnd = IntPtr.Zero;
+                s_proxyElectronVal = 0;
+            }
+            s_parkedPins.Remove(hwndVal);
+        });
+    }
+
+    static string HandleProxyCancelCommand(long hwndVal, bool restoreOnScreen, bool disposeBmp) {
+        if (disposeBmp) {
+            CachedPinBitmap old = null;
+            lock (s_proxyBmpLock) {
+                if (s_proxyBitmaps.TryGetValue(hwndVal, out old)) {
+                    s_proxyBitmaps.Remove(hwndVal);
+                }
+            }
+            if (old != null) old.Dispose();
+        }
+        if (!s_proxyThreadReady.IsSet || s_proxyHwnd == IntPtr.Zero) return "{\"ok\":true}";
+        return InvokeProxyFunc(() => {
+            if (s_proxyActive && s_proxyElectronVal == hwndVal) {
+                KillTimer(s_proxyHwnd, PROXY_TIMER_SETTLE);
+                ShowWindow(s_proxyHwnd, SW_HIDE);
+                s_proxyActive = false;
+                s_proxyDragging = false;
+                s_proxyElectronHwnd = IntPtr.Zero;
+                s_proxyElectronVal = 0;
+            }
+            ParkedPinState st;
+            if (s_parkedPins.TryGetValue(hwndVal, out st)) {
+                IntPtr eHwnd = new IntPtr(hwndVal);
+                if (restoreOnScreen && IsWindow(eHwnd)) {
+                    SetWindowPos(eHwnd, HWND_TOPMOST, st.LastX, st.LastY, st.LastW, st.LastH, SWP_NOACTIVATE);
+                }
+                s_parkedPins.Remove(hwndVal);
+            }
+            return "{\"ok\":true}";
+        }, "{\"ok\":true}");
+    }
+
+    static void ShutdownPinProxy() {
+        try {
+            if (s_proxyHwnd != IntPtr.Zero) {
+                PostMessage(s_proxyHwnd, WM_APP_PROXY_QUIT, IntPtr.Zero, IntPtr.Zero);
+            }
+        } catch {}
+        lock (s_proxyBmpLock) {
+            foreach (var kv in s_proxyBitmaps) {
+                try { if (kv.Value != null) kv.Value.Dispose(); } catch {}
+            }
+            s_proxyBitmaps.Clear();
+        }
+    }
+
     const uint INPUT_KEYBOARD = 1;
     const ushort VK_LSHIFT = 0xA0;
     const ushort VK_RSHIFT = 0xA1;
@@ -1878,10 +2842,63 @@ class NativeScreen {
         try {
             Console.InputEncoding = Encoding.UTF8;
             Console.OutputEncoding = Encoding.UTF8;
+            Console.SetOut(TextWriter.Synchronized(Console.Out));
         } catch {}
 
         string defaultDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "data", "temp_snap");
         try { defaultDir = Path.GetFullPath(defaultDir); } catch {}
+
+        if (args.Length >= 2 && args[0] == "--bench-proxy") {
+            EnsurePinProxyThread();
+            string resJson = InvokeProxyFunc(() => {
+                var swLoad = Stopwatch.StartNew();
+                var bmp = LoadOrGetProxyBitmap(999999, args[1]);
+                swLoad.Stop();
+                if (bmp == null) return "{\"ok\":false,\"error\":\"load failed\"}";
+                s_proxyCx = 960.5;
+                s_proxyCy = 540.5;
+                s_proxyBaseW = 514.0;
+                s_proxyBaseH = 768.0;
+                s_proxyScale = 1.0;
+                s_proxyOpacity = 1.0;
+                s_proxyDpr = 1.5;
+                s_proxyRot = 0;
+                s_proxyFlipX = 1;
+                s_proxyFlipY = 1;
+                s_proxyIsDark = true;
+                s_proxyBorderColor = ParseHexColorOrDefault("#209cee", Color.Blue);
+                s_proxyIsLong = false;
+                double maxDrift = 0.0;
+                int okFrames = 0;
+                int totalSteps = 20;
+                double sumMs = 0.0;
+                double maxMs = 0.0;
+                for (int i = 0; i < totalSteps; i++) {
+                    double factor = (i < 10) ? 1.1 : (1.0 / 1.1);
+                    s_proxyScale = Math.Min(8.0, Math.Max(0.15, s_proxyScale * factor));
+                    if (Math.Abs(s_proxyScale - 1.0) < 1e-4) s_proxyScale = 1.0;
+                    var sw = Stopwatch.StartNew();
+                    int nx, ny, nw, nh, vx, vy;
+                    bool ok = RenderProxyLayeredFrame(bmp, out nx, out ny, out nw, out nh, out vx, out vy);
+                    sw.Stop();
+                    if (ok) okFrames++;
+                    double ms = sw.Elapsed.TotalMilliseconds;
+                    sumMs += ms;
+                    if (ms > maxMs) maxMs = ms;
+                    double drift = Math.Max(Math.Abs((nx + nw * 0.5) - s_proxyCx), Math.Abs((ny + nh * 0.5) - s_proxyCy));
+                    if (drift > maxDrift) maxDrift = drift;
+                }
+                ShutdownPinProxy();
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"ok\":{0},\"loadMs\":{1:0.00},\"okFrames\":{2},\"totalSteps\":{3},\"avgMs\":{4:0.00},\"maxMs\":{5:0.00},\"maxCenterDrift\":{6:0.00},\"finalScale\":{7:0.####},\"allocW\":{8},\"allocH\":{9}}}",
+                    okFrames == totalSteps ? "true" : "false",
+                    swLoad.Elapsed.TotalMilliseconds, okFrames, totalSteps, sumMs / totalSteps, maxMs, maxDrift, s_proxyScale, s_proxyAllocW, s_proxyAllocH
+                );
+            }, "{\"ok\":false,\"error\":\"timeout\"}", 5000);
+            Console.WriteLine(resJson);
+            return;
+        }
 
         if (args.Length >= 1 && args[0] == "--once") {
             uint ignorePid = args.Length >= 2 ? uint.Parse(args[1]) : 0;
@@ -1988,6 +3005,68 @@ class NativeScreen {
                 if (parts.Length >= 6) {
                     SetTopmostBoundsNoReply(long.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]), int.Parse(parts[4]), int.Parse(parts[5]));
                 }
+            } else if (line.StartsWith("pinproxy_load_nr|")) {
+                var parts = line.Split(new char[] { '|' }, 3);
+                long pHwnd;
+                if (parts.Length >= 3 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out pHwnd)) {
+                    PreloadProxyBitmapAsync(pHwnd, parts[2]);
+                }
+            } else if (line.StartsWith("pinproxy_wheel_nr|")) {
+                // pinproxy_wheel_nr|hwnd|dir|baseW|baseH|curScale|rot|flipX|flipY|opacity|dpr|borderHex|isDark|exactW|exactH|isLong|scrollRatio|filePath
+                var parts = line.Split(new char[] { '|' }, 18);
+                long pHwnd;
+                int dir, rot, fx, fy, exW, exH;
+                double bw, bh, sc, op, dpr, sr;
+                if (parts.Length >= 18 &&
+                    long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out pHwnd) &&
+                    int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out dir) &&
+                    double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out bw) &&
+                    double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out bh) &&
+                    double.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out sc) &&
+                    int.TryParse(parts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out rot) &&
+                    int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out fx) &&
+                    int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out fy) &&
+                    double.TryParse(parts[9], NumberStyles.Float, CultureInfo.InvariantCulture, out op) &&
+                    double.TryParse(parts[10], NumberStyles.Float, CultureInfo.InvariantCulture, out dpr) &&
+                    int.TryParse(parts[13], NumberStyles.Integer, CultureInfo.InvariantCulture, out exW) &&
+                    int.TryParse(parts[14], NumberStyles.Integer, CultureInfo.InvariantCulture, out exH) &&
+                    double.TryParse(parts[16], NumberStyles.Float, CultureInfo.InvariantCulture, out sr)) {
+                    HandleProxyWheelCommand(pHwnd, parts[17], dir, bw, bh, sc, rot, fx, fy, op, dpr, parts[11], parts[12] == "1", exW, exH, parts[15] == "1", sr);
+                }
+            } else if (line.StartsWith("pinproxy_prep|")) {
+                var parts = line.Split('|');
+                long pHwnd, seq;
+                int w, h;
+                if (parts.Length >= 5 &&
+                    long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out pHwnd) &&
+                    long.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out seq) &&
+                    int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out w) &&
+                    int.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out h)) {
+                    Console.WriteLine(HandleProxyPrepCommand(pHwnd, seq, w, h));
+                } else {
+                    Console.WriteLine("{\"ok\":false}");
+                }
+                Console.Out.Flush();
+            } else if (line.StartsWith("pinproxy_commit_nr|")) {
+                var parts = line.Split('|');
+                long pHwnd, seq;
+                int x, y;
+                if (parts.Length >= 5 &&
+                    long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out pHwnd) &&
+                    long.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out seq) &&
+                    int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out x) &&
+                    int.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out y)) {
+                    HandleProxyCommitCommand(pHwnd, seq, x, y);
+                }
+            } else if (line.StartsWith("pinproxy_cancel|")) {
+                var parts = line.Split('|');
+                long pHwnd;
+                if (parts.Length >= 4 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out pHwnd)) {
+                    Console.WriteLine(HandleProxyCancelCommand(pHwnd, parts[2] == "1", parts[3] == "1"));
+                } else {
+                    Console.WriteLine("{\"ok\":true}");
+                }
+                Console.Out.Flush();
             } else if (line.StartsWith("pinzoom_nr|")) {
                 var parts = line.Split('|');
                 long pHwnd;
@@ -2070,6 +3149,7 @@ class NativeScreen {
         }
 
         StopWheelGovernorJson();
+        ShutdownPinProxy();
 
         ClearAllHoleRegionsSafe();
         foreach (var kv in s_slots) kv.Value.Dispose();

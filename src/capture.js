@@ -20,6 +20,24 @@ class NativeScreenDaemon {
     this.buffer = "";
     this.pending = [];
     this.stopping = false;
+    this.eventListeners = new Set();
+    this.exitListeners = new Set();
+  }
+
+  onEvent(fn) {
+    if (typeof fn === "function") this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
+  }
+
+  onDaemonExit(fn) {
+    if (typeof fn === "function") this.exitListeners.add(fn);
+    return () => this.exitListeners.delete(fn);
+  }
+
+  _emitAsyncEvent(line) {
+    for (const fn of this.eventListeners) {
+      try { fn(line); } catch {}
+    }
   }
 
   isRunning() {
@@ -62,6 +80,10 @@ class NativeScreenDaemon {
             const line = this.buffer.slice(0, idx).trim();
             this.buffer = this.buffer.slice(idx + 1);
             if (!line) continue;
+            if (line.startsWith("EVT|")) {
+              this._emitAsyncEvent(line);
+              continue;
+            }
             const waiter = this.pending.shift();
             if (waiter) {
               clearTimeout(waiter.timer);
@@ -78,6 +100,9 @@ class NativeScreenDaemon {
         if (this.proc === child) {
           this.proc = null;
           this._drainPending("daemon exited");
+          for (const fn of this.exitListeners) {
+            try { fn(); } catch {}
+          }
         }
       });
     } catch {
@@ -159,6 +184,67 @@ class NativeScreenDaemon {
     const w = Math.max(40, Math.round(physW));
     const h = Math.max(40, Math.round(physH));
     return this.sendNoReply(`pinzoom_nr|${hwndVal}|${w}|${h}|${anchorCenter ? "1" : "0"}`);
+  }
+
+  preloadPinProxyImage(browserWindow, filePath) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal || !filePath) return false;
+    return this.sendNoReply(`pinproxy_load_nr|${hwndVal}|${filePath}`);
+  }
+
+  wheelPinProxy(browserWindow, opts) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal || !opts || !opts.filePath) return false;
+    const dir = Number(opts.dir) > 0 ? 1 : Number(opts.dir) < 0 ? -1 : 0;
+    if (!dir) return false;
+    const bw = Number(opts.baseW) || 280;
+    const bh = Number(opts.baseH) || 180;
+    const sc = Number(opts.curScale) || 1.0;
+    const rot = Math.round(Number(opts.rotation) || 0);
+    const fx = Number(opts.flipX) < 0 ? -1 : 1;
+    const fy = Number(opts.flipY) < 0 ? -1 : 1;
+    const op = Number.isFinite(opts.opacity) ? opts.opacity : 1.0;
+    const dpr = Number(opts.dpr) > 0.1 ? Number(opts.dpr) : 1.0;
+    const borderHex = String(opts.borderColor || "#007AFF").replace(/\|/g, "");
+    const isDark = opts.isDark ? "1" : "0";
+    const exW = Math.max(0, Math.round(Number(opts.exactPhysW) || 0));
+    const exH = Math.max(0, Math.round(Number(opts.exactPhysH) || 0));
+    const isLong = opts.isLongScrollPin ? "1" : "0";
+    const scrollRatio = Number.isFinite(opts.scrollRatio) ? Math.max(0, Math.min(1, opts.scrollRatio)) : 0;
+    const safePath = String(opts.filePath).replace(/[\r\n]/g, "");
+    return this.sendNoReply(
+      `pinproxy_wheel_nr|${hwndVal}|${dir}|${bw}|${bh}|${sc}|${rot}|${fx}|${fy}|${op}|${dpr}|${borderHex}|${isDark}|${exW}|${exH}|${isLong}|${scrollRatio}|${safePath}`
+    );
+  }
+
+  prepPinProxyResize(browserWindow, seq, finalW, finalH) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return Promise.resolve({ ok: false });
+    return this.sendCommand(
+      `pinproxy_prep|${hwndVal}|${Math.round(seq)}|${Math.max(40, Math.round(finalW))}|${Math.max(40, Math.round(finalH))}`,
+      600
+    );
+  }
+
+  commitPinProxy(browserWindow, seq, finalX, finalY) {
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return false;
+    return this.sendNoReply(
+      `pinproxy_commit_nr|${hwndVal}|${Math.round(seq)}|${Math.round(finalX)}|${Math.round(finalY)}`
+    );
+  }
+
+  cancelPinProxyByHwnd(hwndVal, { restoreOnScreen = true, disposeBmp = false } = {}) {
+    if (!hwndVal) return Promise.resolve({ ok: true });
+    return this.sendCommand(
+      `pinproxy_cancel|${hwndVal}|${restoreOnScreen ? "1" : "0"}|${disposeBmp ? "1" : "0"}`,
+      500
+    );
+  }
+
+  cancelPinProxy(browserWindow, { restoreOnScreen = true, disposeBmp = false } = {}) {
+    const hwndVal = this.getHwndString(browserWindow);
+    return this.cancelPinProxyByHwnd(hwndVal, { restoreOnScreen, disposeBmp });
   }
 
   getHwndString(browserWindow) {
