@@ -52,6 +52,8 @@ let lastAutoSearchedPinText = "";
 let pinAutoSearchTimer = null;
 let hudTimer = null;
 let spaceHeld = false;
+let pendingZoomReq = null;
+let zoomRafId = 0;
 
 // Zero-distortion Win32 SWP_NOSIZE drag state with pointer capture + rAF coalescing
 let dragging = false;
@@ -75,39 +77,56 @@ function showHud(msg, duration = 1100) {
   }
 }
 
+function setStyleIfChanged(el, prop, value) {
+  if (el.style[prop] !== value) el.style[prop] = value;
+}
+
 function syncContentLayout() {
   const dpr = window.devicePixelRatio || pinData?.scaleFactor || 1;
-  const physPad = pinData?.physPad || Math.round(12 * dpr);
-  const exactCssPad = physPad / dpr;
+  const originSf = pinData?.scaleFactor || dpr;
+  const sameDpiAsOrigin = Math.abs(dpr - originSf) < 1e-3;
+  const physPad = sameDpiAsOrigin && pinData?.physPad ? pinData.physPad : Math.round(12 * dpr);
+  const exactCssPad = `${physPad / dpr}px`;
 
-  // When pinned directly from Snipper at 100% unrotated scale, lock #pin-frame to exact physical pixel dimensions
-  // so #pin-img maps 1:1 (0.000px shift, 0.000px stretch) onto the original captured pixels on 1.5x / 1.875x monitors!
-  if (pinData?.exactOrigin && pinData?.physRect && Math.abs(scale - 1) < 1e-4 && rotation === 0) {
-    pinFrame.style.left = `${exactCssPad}px`;
-    pinFrame.style.top = `${exactCssPad}px`;
-    pinFrame.style.width = `${pinData.physRect.w / dpr}px`;
-    pinFrame.style.height = `${pinData.physRect.h / dpr}px`;
-    pinFrame.style.right = "auto";
-    pinFrame.style.bottom = "auto";
+  // When pinned directly from Snipper at 100% unrotated scale on the SAME-DPI monitor, lock #pin-frame
+  // to exact physical pixel dimensions once the live viewport matches (avoids 1-frame jump/crop when
+  // returning to 100% before SetWindowPos arrives, while keeping 0.000px drift on 1.5x / 1.875x monitors).
+  const canUseExactOrigin = Boolean(
+    pinData?.exactOrigin && pinData?.physRect && sameDpiAsOrigin && Math.abs(scale - 1) < 1e-4 && rotation === 0
+  );
+  const expectedPhysW = pinData?.physRect ? pinData.physRect.w + physPad * 2 : 0;
+  const expectedPhysH = pinData?.physRect ? pinData.physRect.h + physPad * 2 : 0;
+  const exactTol = Math.max(3, Math.ceil(dpr * 1.5));
+  const viewportMatchesExact = canUseExactOrigin &&
+    Math.abs(window.innerWidth * dpr - expectedPhysW) <= exactTol &&
+    Math.abs(window.innerHeight * dpr - expectedPhysH) <= exactTol;
+
+  if (canUseExactOrigin && viewportMatchesExact) {
+    setStyleIfChanged(pinFrame, "left", exactCssPad);
+    setStyleIfChanged(pinFrame, "top", exactCssPad);
+    setStyleIfChanged(pinFrame, "width", `${pinData.physRect.w / dpr}px`);
+    setStyleIfChanged(pinFrame, "height", `${pinData.physRect.h / dpr}px`);
+    setStyleIfChanged(pinFrame, "right", "auto");
+    setStyleIfChanged(pinFrame, "bottom", "auto");
   } else {
-    pinFrame.style.left = `${exactCssPad}px`;
-    pinFrame.style.top = `${exactCssPad}px`;
-    pinFrame.style.right = `${exactCssPad}px`;
-    pinFrame.style.bottom = `${exactCssPad}px`;
-    pinFrame.style.width = "auto";
-    pinFrame.style.height = "auto";
+    setStyleIfChanged(pinFrame, "left", exactCssPad);
+    setStyleIfChanged(pinFrame, "top", exactCssPad);
+    setStyleIfChanged(pinFrame, "right", exactCssPad);
+    setStyleIfChanged(pinFrame, "bottom", exactCssPad);
+    setStyleIfChanged(pinFrame, "width", "auto");
+    setStyleIfChanged(pinFrame, "height", "auto");
   }
 
+  // Size #content-wrap purely via CSS (100% / 100cqh×100cqw) so it ALWAYS resizes in the exact same
+  // Chromium layout pass as #pin-frame — eliminates white-border expansion flash and zoom-out crop flash!
   const rotSwap = rotation % 180 !== 0;
-  const frameRect = pinFrame.getBoundingClientRect();
-  const frameW = frameRect.width || pinFrame.clientWidth || Math.max(36, (rotSwap ? baseH : baseW) * scale);
-  const frameH = frameRect.height || pinFrame.clientHeight || Math.max(24, (rotSwap ? baseW : baseH) * scale);
-  const unrotW = Math.max(1, rotSwap ? frameH : frameW);
-  const unrotH = Math.max(1, rotSwap ? frameW : frameH);
-
-  contentWrap.style.width = `${unrotW}px`;
-  contentWrap.style.height = `${unrotH}px`;
-  contentWrap.style.transform = `translate(-50%, -50%) rotate(${rotation}deg) scale(${flipX}, ${flipY})`;
+  contentWrap.classList.toggle("rot-swap", rotSwap);
+  const wrapTransform = rotSwap
+    ? `translate(-50%, -50%) rotate(${rotation}deg) scale(${flipX}, ${flipY})`
+    : rotation === 0 && flipX === 1 && flipY === 1
+      ? "none"
+      : `rotate(${rotation}deg) scale(${flipX}, ${flipY})`;
+  setStyleIfChanged(contentWrap, "transform", wrapTransform);
 
   const longActive = Boolean(
     pinData?.kind === "image" &&
@@ -117,22 +136,27 @@ function syncContentLayout() {
   );
   pinFrame.classList.toggle("long-scroll-pin", longActive);
 
+  const frameW = pinFrame.clientWidth || Math.max(36, (rotSwap ? baseH : baseW) * scale);
+  const frameH = pinFrame.clientHeight || Math.max(24, (rotSwap ? baseW : baseH) * scale);
+  const unrotW = Math.max(1, rotSwap ? frameH : frameW);
+  const unrotH = Math.max(1, rotSwap ? frameW : frameH);
+
   if (longActive) {
     const aspectH = natW > 1 && natH > 1 ? (natH / natW) * unrotW : fullDocH * scale;
     const contentH = Math.max(unrotH, aspectH);
     currentLongContentH = contentH;
     maxScrollY = Math.max(0, contentH - unrotH);
     scrollOffsetY = Math.max(0, Math.min(maxScrollY, scrollOffsetY));
-    pinScrollInner.style.height = `${contentH}px`;
-    pinScrollInner.style.transform = `translate3d(0, ${-scrollOffsetY}px, 0)`;
+    setStyleIfChanged(pinScrollInner, "height", `${contentH}px`);
+    setStyleIfChanged(pinScrollInner, "transform", `translate3d(0, ${-scrollOffsetY}px, 0)`);
 
     if (maxScrollY > 2) {
       pinScrollTrack.classList.remove("hidden");
       const trackH = Math.max(24, frameH - 12);
       const thumbH = Math.max(22, Math.round((unrotH / contentH) * trackH));
       const thumbY = Math.round((scrollOffsetY / maxScrollY) * Math.max(0, trackH - thumbH));
-      pinScrollThumb.style.height = `${thumbH}px`;
-      pinScrollThumb.style.transform = `translate3d(0, ${thumbY}px, 0)`;
+      setStyleIfChanged(pinScrollThumb, "height", `${thumbH}px`);
+      setStyleIfChanged(pinScrollThumb, "transform", `translate3d(0, ${thumbY}px, 0)`);
     } else {
       pinScrollTrack.classList.add("hidden");
     }
@@ -140,30 +164,36 @@ function syncContentLayout() {
     currentLongContentH = 0;
     maxScrollY = 0;
     scrollOffsetY = 0;
-    pinScrollInner.style.height = "100%";
-    pinScrollInner.style.transform = "none";
+    setStyleIfChanged(pinScrollInner, "height", "100%");
+    setStyleIfChanged(pinScrollInner, "transform", "none");
     pinScrollTrack.classList.add("hidden");
   }
 
-  // Align #ocr-layer 1:1 with the rendered image box (even if letterboxed at extreme min-size thumbnail zoom)
-  if (longActive) {
-    ocrLayer.style.left = "0px";
-    ocrLayer.style.top = "0px";
-    ocrLayer.style.width = "100%";
-    ocrLayer.style.height = "100%";
-  } else if (pinData?.kind === "image" && natW > 1 && natH > 1) {
-    const sc = Math.min(unrotW / natW, unrotH / natH);
-    const drawW = Math.max(1, natW * sc);
-    const drawH = Math.max(1, natH * sc);
-    ocrLayer.style.left = `${(unrotW - drawW) * 0.5}px`;
-    ocrLayer.style.top = `${(unrotH - drawH) * 0.5}px`;
-    ocrLayer.style.width = `${drawW}px`;
-    ocrLayer.style.height = `${drawH}px`;
+  // Align #ocr-layer 1:1 with the rendered image box; keep pure CSS 100% unless actually letterboxed
+  // so OCR highlight quads never lag a frame behind #pin-img during rapid zoom.
+  if (!longActive && ocrEnabled && pinData?.kind === "image" && natW > 1 && natH > 1) {
+    const boxAspect = unrotW / Math.max(1, unrotH);
+    const natAspect = natW / Math.max(1, natH);
+    const isLetterboxed = Math.abs(boxAspect - natAspect) / Math.max(0.01, natAspect) > 0.015;
+    if (isLetterboxed) {
+      const sc = Math.min(unrotW / natW, unrotH / natH);
+      const drawW = Math.max(1, natW * sc);
+      const drawH = Math.max(1, natH * sc);
+      setStyleIfChanged(ocrLayer, "left", `${(unrotW - drawW) * 0.5}px`);
+      setStyleIfChanged(ocrLayer, "top", `${(unrotH - drawH) * 0.5}px`);
+      setStyleIfChanged(ocrLayer, "width", `${drawW}px`);
+      setStyleIfChanged(ocrLayer, "height", `${drawH}px`);
+    } else {
+      setStyleIfChanged(ocrLayer, "left", "0px");
+      setStyleIfChanged(ocrLayer, "top", "0px");
+      setStyleIfChanged(ocrLayer, "width", "100%");
+      setStyleIfChanged(ocrLayer, "height", "100%");
+    }
   } else {
-    ocrLayer.style.left = "0px";
-    ocrLayer.style.top = "0px";
-    ocrLayer.style.width = "100%";
-    ocrLayer.style.height = "100%";
+    setStyleIfChanged(ocrLayer, "left", "0px");
+    setStyleIfChanged(ocrLayer, "top", "0px");
+    setStyleIfChanged(ocrLayer, "width", "100%");
+    setStyleIfChanged(ocrLayer, "height", "100%");
   }
 
   pinFrame.classList.toggle("compact", frameW < 230 || frameH < 64);
@@ -172,6 +202,7 @@ function syncContentLayout() {
 new ResizeObserver(() => syncContentLayout()).observe(document.documentElement);
 
 ipcRenderer.on("paster-init", (_e, payload) => {
+  cancelPendingZoom();
   pinData = payload;
   config = payload.config || {};
   ocrReqSeq++;
@@ -325,7 +356,11 @@ window.addEventListener(
   (e) => {
     if (pinData?.kind === "text" && !e.ctrlKey && !e.altKey) return;
     e.preventDefault();
-    const dir = e.deltaY < 0 ? 1 : -1;
+    // On Windows Chromium, Shift+vertical wheel reports deltaY===0 and deltaX!==0;
+    // ignore pure horizontal swipes when Shift is not held so they never zoom out.
+    const primaryDelta = e.deltaY !== 0 ? e.deltaY : (e.shiftKey ? e.deltaX : 0);
+    if (primaryDelta === 0) return;
+    const dir = primaryDelta < 0 ? 1 : -1;
 
     if (e.ctrlKey) {
       opacity = Math.min(1.0, Math.max(0.15, opacity + dir * 0.06));
@@ -350,23 +385,67 @@ window.addEventListener(
     }
 
     const factor = dir > 0 ? 1.1 : 1 / 1.1;
-    applyZoom(Math.min(8.0, Math.max(0.15, scale * factor)), true);
+    const rawNext = Math.min(8.0, Math.max(0.15, scale * factor));
+    const snapped = Math.abs(rawNext - 1.0) < 1e-4 ? 1.0 : rawNext;
+    scheduleZoom(snapped, true);
   },
   { passive: false }
 );
 
-function applyZoom(nextScale, anchorCenter = false) {
-  scale = nextScale;
+function cancelPendingZoom() {
+  if (zoomRafId) {
+    cancelAnimationFrame(zoomRafId);
+    zoomRafId = 0;
+  }
+  pendingZoomReq = null;
+}
+
+function flushPendingZoom() {
+  zoomRafId = 0;
+  if (!pendingZoomReq) return;
+  const req = pendingZoomReq;
+  pendingZoomReq = null;
+  applyZoomNow(req.nextScale, req.anchorCenter);
+}
+
+function scheduleZoom(nextScale, anchorCenter = true) {
+  const snapped = Math.abs(nextScale - 1.0) < 1e-4 ? 1.0 : nextScale;
+  if (snapped === scale && !pendingZoomReq) return;
+  scale = snapped;
+  pendingZoomReq = { nextScale: scale, anchorCenter };
+  if (!zoomRafId) {
+    // Coalesce high-frequency wheel/trackpad bursts to at most 1 HWND resize per VSync frame
+    zoomRafId = requestAnimationFrame(flushPendingZoom);
+  }
+}
+
+function applyZoomNow(nextScale, anchorCenter = false) {
+  scale = Math.abs(nextScale - 1.0) < 1e-4 ? 1.0 : nextScale;
   hidePinSelectionBar({ clearSelection: false });
+  // Synchronously release exactOrigin #pin-frame lock (and keep inset when returning to 100% until HWND matches)
+  syncContentLayout();
+  const dpr = window.devicePixelRatio || pinData?.scaleFactor || 1;
+  const originSf = pinData?.scaleFactor || dpr;
+  const sameDpiAsOrigin = Math.abs(dpr - originSf) < 1e-3;
   const rotSwap = rotation % 180 !== 0;
   const restoreExactPhysSize = Boolean(
-    pinData?.exactOrigin && pinData?.physRect && Math.abs(scale - 1) < 1e-4 && rotation === 0
+    pinData?.exactOrigin && pinData?.physRect && sameDpiAsOrigin && Math.abs(scale - 1) < 1e-4 && rotation === 0
   );
   const curW = Math.max(24, Math.round((rotSwap ? baseH : baseW) * scale));
   const curH = Math.max(24, Math.round((rotSwap ? baseW : baseH) * scale));
   ipcRenderer.send("pin-resize", { width: curW, height: curH, anchorCenter, restoreExactPhysSize });
-  showHud(`${Math.round(scale * 100)}%`);
-  requestAnimationFrame(syncContentLayout);
+  const hudMsg = `${Math.round(scale * 100)}%`;
+  if (hudPill.textContent !== hudMsg || hudPill.classList.contains("hidden")) {
+    showHud(hudMsg);
+  } else {
+    clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => hudPill.classList.add("hidden"), 1100);
+  }
+}
+
+function applyZoom(nextScale, anchorCenter = false) {
+  cancelPendingZoom();
+  applyZoomNow(nextScale, anchorCenter);
 }
 
 function updateTransform() {
@@ -750,7 +829,10 @@ btnAutoSearch.addEventListener("click", () => {
   showHud(autoSelectSearch ? "选中即搜：开" : "选中即搜：关");
 });
 btnToStudio.addEventListener("click", openPinInStudio);
-document.getElementById("btn-close-pin").addEventListener("click", () => ipcRenderer.send("pin-close"));
+document.getElementById("btn-close-pin").addEventListener("click", () => {
+  cancelPendingZoom();
+  ipcRenderer.send("pin-close");
+});
 
 pinFrame.addEventListener("dblclick", (e) => {
   if (
@@ -765,7 +847,10 @@ pinFrame.addEventListener("dblclick", (e) => {
     return;
   }
   if (e.shiftKey || config.pin?.doubleClickClose === false) toggleThumbnail();
-  else ipcRenderer.send("pin-close");
+  else {
+    cancelPendingZoom();
+    ipcRenderer.send("pin-close");
+  }
 });
 
 function toggleThumbnail() {
@@ -792,9 +877,11 @@ window.addEventListener("contextmenu", (e) => {
 
 async function switchPinViewMode(mode) {
   if (pinData?.kind !== "image") return;
+  cancelPendingZoom();
   hidePinSelectionBar({ clearSelection: false });
   const res = await ipcRenderer.invoke("pin-set-view-mode", { mode, natW, natH });
   if (!res || !res.ok) return;
+  cancelPendingZoom();
   isLongScrollPin = Boolean(res.isScrollableLongPin);
   baseW = res.width || baseW;
   baseH = res.height || baseH;
@@ -808,7 +895,7 @@ async function switchPinViewMode(mode) {
   flipY = 1;
   isThumbnail = false;
   scrollOffsetY = 0;
-  requestAnimationFrame(syncContentLayout);
+  syncContentLayout();
   if (res.modeRequested === "scroll" && !isLongScrollPin) {
     showHud("当前屏幕已可完整显示", 1600);
   } else {
@@ -860,6 +947,7 @@ ipcRenderer.on("pin-menu-cmd", async (_e, cmd) => {
   } else if (cmd === "thumbnail") {
     toggleThumbnail();
   } else if (cmd === "close") {
+    cancelPendingZoom();
     ipcRenderer.send("pin-close");
   }
 });
@@ -880,8 +968,10 @@ window.addEventListener("keydown", async (e) => {
       hidePinSelectionBar({ clearSelection: true });
       return;
     }
+    cancelPendingZoom();
     ipcRenderer.send("pin-close");
   } else if (e.key === "Delete") {
+    cancelPendingZoom();
     ipcRenderer.send("pin-close");
   } else if (e.key.toLowerCase() === "o" && !e.ctrlKey) {
     toggleLiveOcr();

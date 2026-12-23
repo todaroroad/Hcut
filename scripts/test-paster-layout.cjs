@@ -1,6 +1,8 @@
 "use strict";
 
 const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
 const {
   computeFitImageSize,
   computeScrollViewportSize,
@@ -183,7 +185,47 @@ function runTests() {
     assert.strictEqual(scSmall.isScrollableLongPin, false, "600x800 fits natively and needs no scroll toggle");
   }
 
-  console.log("test-paster-layout: 8/8 suites PASSED");
+  // 9. Zero-flicker zoom invariants across CSS / renderer / main / native helper
+  {
+    const root = path.resolve(__dirname, "..");
+    const pasterCss = fs.readFileSync(path.join(root, "src", "renderer", "paster.css"), "utf8");
+    const pasterJs = fs.readFileSync(path.join(root, "src", "renderer", "paster.js"), "utf8");
+    const mainJs = fs.readFileSync(path.join(root, "src", "main.js"), "utf8");
+    const nativeCs = fs.readFileSync(path.join(root, "lib", "native_screen.cs"), "utf8");
+
+    assert.ok(pasterCss.includes("container-type: size;"), "paster.css #pin-frame must declare container-type: size");
+    assert.ok(pasterCss.includes("#content-wrap.rot-swap") && pasterCss.includes("100cqh") && pasterCss.includes("100cqw"), "paster.css must size rotated #content-wrap purely via CSS container units");
+    assert.ok(!/contentWrap\.style\.(width|height)\s*=/.test(pasterJs), "paster.js must NOT write ResizeObserver-lagged pixel width/height onto #content-wrap");
+    assert.ok(pasterJs.includes("scheduleZoom(") && pasterJs.includes("syncContentLayout();"), "paster.js must coalesce wheel zoom via rAF and sync exactOrigin layout before pin-resize IPC");
+
+    const setBoundsStart = mainJs.indexOf("function setPinExactBounds(");
+    const setBoundsEnd = mainJs.indexOf("function createPinWindow(");
+    assert.ok(setBoundsStart >= 0 && setBoundsEnd > setBoundsStart, "Could not locate setPinExactBounds slice");
+    const setBoundsBody = mainJs
+      .slice(setBoundsStart, setBoundsEnd)
+      .replace(/\/\/[^\n]*/g, "")
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+    assert.ok(!/\.\s*setResizable\s*\(/.test(setBoundsBody), "setPinExactBounds must NOT call .setResizable() (WS_THICKFRAME/SWP_FRAMECHANGED flicker)");
+
+    const pinResizeStart = mainJs.indexOf('ipcMain.on("pin-resize"');
+    const pinResizeEnd = mainJs.indexOf('ipcMain.handle("pin-set-view-mode"');
+    assert.ok(pinResizeStart >= 0 && pinResizeEnd > pinResizeStart, "Could not locate pin-resize slice");
+    const pinResizeBody = mainJs.slice(pinResizeStart, pinResizeEnd);
+    assert.ok(!/ipcMain\.on\("pin-resize",\s*async/.test(pinResizeBody), "pin-resize handler must be synchronous (no async getWindowPhysicalRect snap-back race)");
+    assert.ok(pinResizeBody.includes("screenDaemon.resizePinAnchored("), "pin-resize must route through atomic native pinzoom_nr");
+    assert.ok(pinResizeBody.includes("sameDpiAsOrigin"), "pin-resize must gate exactPhysWinBounds restoration on matching DPI");
+
+    assert.ok(pasterJs.includes("viewportMatchesExact"), "paster.js must wait for live viewport match before locking exactOrigin fixed width/height");
+    assert.ok(pasterJs.includes("sameDpiAsOrigin"), "paster.js must gate exactOrigin lock and physPad on matching DPI");
+    assert.ok(pasterJs.includes("e.shiftKey ? e.deltaX : 0"), "paster.js wheel handler must map Windows Shift+wheel deltaX");
+    const captureJs = fs.readFileSync(path.join(root, "src", "capture.js"), "utf8");
+    assert.ok(captureJs.includes("Number.isFinite(physW)"), "capture.js resizePinAnchored must reject non-finite dimensions");
+    assert.ok(nativeCs.includes("ResizePinAnchoredNoReply") && nativeCs.includes('line.StartsWith("pinzoom_nr|")'), "native_screen.cs must implement pinzoom_nr");
+    assert.ok(nativeCs.includes("int.TryParse(parts[2]"), "native_screen.cs pinzoom_nr parser must use TryParse");
+    assert.ok(nativeCs.includes("InvalidatePinZoomAnchor(hwnd)"), "native_screen.cs must invalidate zoom center anchor on drag/nudge/bounds moves");
+  }
+
+  console.log("test-paster-layout: 9/9 suites PASSED");
 }
 
 runTests();

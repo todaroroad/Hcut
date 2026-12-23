@@ -337,6 +337,12 @@ class NativeScreen {
     static POINT s_dragCursor0 = new POINT();
     static RECT s_dragRect0 = new RECT();
 
+    // Exact floating-point physical center anchor for zero-drift wheel zooming (no WS_THICKFRAME, no SWP_FRAMECHANGED)
+    static IntPtr s_pinZoomHwnd = IntPtr.Zero;
+    static double s_pinZoomCx = 0.0;
+    static double s_pinZoomCy = 0.0;
+    static RECT s_pinZoomLastRect = new RECT();
+
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
     const uint FILE_SHARE_READ = 0x00000001;
@@ -977,6 +983,7 @@ class NativeScreen {
     static bool NudgeWindowPhysical(long hwndVal, int dx, int dy) {
         try {
             IntPtr hwnd = new IntPtr(hwndVal);
+            InvalidatePinZoomAnchor(hwnd);
             RECT r;
             if (!GetWindowRect(hwnd, out r)) return false;
             return SetWindowPos(hwnd, IntPtr.Zero, r.Left + dx, r.Top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1015,9 +1022,16 @@ class NativeScreen {
         }
     }
 
+    static void InvalidatePinZoomAnchor(IntPtr hwnd) {
+        if (s_pinZoomHwnd == hwnd) {
+            s_pinZoomHwnd = IntPtr.Zero;
+        }
+    }
+
     static bool MoveWindowNoSize(long hwndVal, int physX, int physY) {
         try {
             IntPtr hwnd = new IntPtr(hwndVal);
+            InvalidatePinZoomAnchor(hwnd);
             return SetWindowPos(hwnd, IntPtr.Zero, physX, physY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         } catch {
             return false;
@@ -1027,6 +1041,7 @@ class NativeScreen {
     static string SetWindowPhysicalBounds(long hwndVal, int x, int y, int w, int h) {
         try {
             IntPtr hwnd = new IntPtr(hwndVal);
+            InvalidatePinZoomAnchor(hwnd);
             bool ok = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             RECT r;
             if (GetWindowRect(hwnd, out r)) {
@@ -1045,13 +1060,54 @@ class NativeScreen {
     static void SetTopmostBoundsNoReply(long hwndVal, int x, int y, int w, int h) {
         try {
             IntPtr hwnd = new IntPtr(hwndVal);
+            InvalidatePinZoomAnchor(hwnd);
             SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        } catch {}
+    }
+
+    static void ResizePinAnchoredNoReply(long hwndVal, int w, int h, bool anchorCenter) {
+        try {
+            IntPtr hwnd = new IntPtr(hwndVal);
+            int targetW = Math.Max(40, w);
+            int targetH = Math.Max(40, h);
+            RECT r;
+            if (!GetWindowRect(hwnd, out r)) return;
+            int nx = r.Left;
+            int ny = r.Top;
+            if (anchorCenter) {
+                bool sameAnchor = s_pinZoomHwnd == hwnd &&
+                    r.Left == s_pinZoomLastRect.Left &&
+                    r.Top == s_pinZoomLastRect.Top &&
+                    r.Right == s_pinZoomLastRect.Right &&
+                    r.Bottom == s_pinZoomLastRect.Bottom;
+                if (!sameAnchor) {
+                    s_pinZoomHwnd = hwnd;
+                    s_pinZoomCx = (r.Left + r.Right) * 0.5;
+                    s_pinZoomCy = (r.Top + r.Bottom) * 0.5;
+                }
+                nx = (int)Math.Round(s_pinZoomCx - targetW * 0.5);
+                ny = (int)Math.Round(s_pinZoomCy - targetH * 0.5);
+            } else {
+                InvalidatePinZoomAnchor(hwnd);
+            }
+            if (SetWindowPos(hwnd, IntPtr.Zero, nx, ny, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE) && anchorCenter) {
+                RECT actual;
+                if (GetWindowRect(hwnd, out actual)) {
+                    s_pinZoomLastRect = actual;
+                } else {
+                    s_pinZoomLastRect.Left = nx;
+                    s_pinZoomLastRect.Top = ny;
+                    s_pinZoomLastRect.Right = nx + targetW;
+                    s_pinZoomLastRect.Bottom = ny + targetH;
+                }
+            }
         } catch {}
     }
 
     static void BeginDragNoReply(long hwndVal) {
         try {
             IntPtr hwnd = new IntPtr(hwndVal);
+            InvalidatePinZoomAnchor(hwnd);
             RECT r;
             POINT c;
             if (GetWindowRect(hwnd, out r) && GetCursorPos(out c)) {
@@ -1931,6 +1987,16 @@ class NativeScreen {
                 var parts = line.Split('|');
                 if (parts.Length >= 6) {
                     SetTopmostBoundsNoReply(long.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]), int.Parse(parts[4]), int.Parse(parts[5]));
+                }
+            } else if (line.StartsWith("pinzoom_nr|")) {
+                var parts = line.Split('|');
+                long pHwnd;
+                int pW, pH;
+                if (parts.Length >= 5 &&
+                    long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out pHwnd) &&
+                    int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out pW) &&
+                    int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out pH)) {
+                    ResizePinAnchoredNoReply(pHwnd, pW, pH, parts[4] == "1");
                 }
             } else if (line.StartsWith("dragstart_nr|")) {
                 var parts = line.Split('|');

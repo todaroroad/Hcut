@@ -152,6 +152,15 @@ class NativeScreenDaemon {
     );
   }
 
+  resizePinAnchored(browserWindow, physW, physH, anchorCenter = true) {
+    if (!Number.isFinite(physW) || !Number.isFinite(physH)) return false;
+    const hwndVal = this.getHwndString(browserWindow);
+    if (!hwndVal) return false;
+    const w = Math.max(40, Math.round(physW));
+    const h = Math.max(40, Math.round(physH));
+    return this.sendNoReply(`pinzoom_nr|${hwndVal}|${w}|${h}|${anchorCenter ? "1" : "0"}`);
+  }
+
   getHwndString(browserWindow) {
     try {
       if (!browserWindow || browserWindow.isDestroyed()) return null;

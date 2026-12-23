@@ -2697,10 +2697,11 @@ function setPinExactBounds(rec, x, y, totalW, totalH) {
   const h = Math.max(40, Math.round(totalH));
   rec.winW = w;
   rec.winH = h;
+  rec.pinZoomCenterDip = null;
   try {
-    win.setResizable(true);
+    // NEVER toggle win.setResizable(true/false) — that flips WS_THICKFRAME + SWP_FRAMECHANGED twice per resize
+    // and causes DWM frame flicker on transparent WS_POPUP windows. Frameless Windows HWNDs accept setBounds directly.
     win.setBounds({ x: Math.round(x), y: Math.round(y), width: w, height: h });
-    win.setResizable(false);
   } catch {}
 }
 
@@ -3633,6 +3634,7 @@ function setupIpcHandlers() {
   ipcMain.on("pin-drag-start", (event) => {
     const rec = getPinRecordByWebContents(event.sender);
     if (!rec) return;
+    rec.pinZoomCenterDip = null;
     const nativeActive = screenDaemon.beginPinDrag(rec.win);
     const cursor = electron.screen.getCursorScreenPoint();
     const [wx, wy] = rec.win.getPosition();
@@ -3670,6 +3672,7 @@ function setupIpcHandlers() {
   ipcMain.on("pin-nudge", (event, { dx, dy }) => {
     const rec = getPinRecordByWebContents(event.sender);
     if (!rec || !rec.win || rec.win.isDestroyed()) return;
+    rec.pinZoomCenterDip = null;
     screenDaemon.nudgeWindowPhysical(rec.win, Number(dx) || 0, Number(dy) || 0);
   });
 
@@ -3681,35 +3684,56 @@ function setupIpcHandlers() {
     } catch {}
   });
 
-  ipcMain.on("pin-resize", async (event, { width, height, anchorCenter = false, restoreExactPhysSize = false }) => {
+  ipcMain.on("pin-resize", (event, { width, height, anchorCenter = false, restoreExactPhysSize = false }) => {
     const rec = getPinRecordByWebContents(event.sender);
-    if (!rec) return;
-    if (restoreExactPhysSize && rec.exactPhysWinBounds) {
-      const curPhys = await screenDaemon.getWindowPhysicalRect(rec.win);
-      const targetW = rec.exactPhysWinBounds.w;
-      const targetH = rec.exactPhysWinBounds.h;
-      let targetX = curPhys.ok ? curPhys.x : rec.exactPhysWinBounds.x;
-      let targetY = curPhys.ok ? curPhys.y : rec.exactPhysWinBounds.y;
-      if (anchorCenter && curPhys.ok) {
-        targetX = Math.round(curPhys.x + (curPhys.w - targetW) / 2);
-        targetY = Math.round(curPhys.y + (curPhys.h - targetH) / 2);
-      }
-      rec.hasZoomedOrRotated = false;
-      await screenDaemon.setWindowPhysicalBounds(rec.win, { x: targetX, y: targetY, w: targetW, h: targetH });
+    if (!rec || !rec.win || rec.win.isDestroyed()) return;
+
+    let sf = rec.payload?.scaleFactor || 1;
+    let dipBounds = null;
+    try {
+      dipBounds = rec.win.getBounds();
+      sf = electron.screen.getDisplayMatching(dipBounds).scaleFactor || sf;
+    } catch {}
+
+    const originSf = rec.payload?.scaleFactor || sf;
+    const sameDpiAsOrigin = Math.abs(sf - originSf) < 1e-3;
+    const useExactPhys = Boolean(restoreExactPhysSize && rec.exactPhysWinBounds && sameDpiAsOrigin);
+    const targetDipW = Math.max(48, Math.round(width + PIN_PAD * 2));
+    const targetDipH = Math.max(48, Math.round(height + PIN_PAD * 2));
+    const targetPhysW = useExactPhys
+      ? Math.max(40, Math.round(rec.exactPhysWinBounds.w))
+      : Math.max(40, Math.round(targetDipW * sf));
+    const targetPhysH = useExactPhys
+      ? Math.max(40, Math.round(rec.exactPhysWinBounds.h))
+      : Math.max(40, Math.round(targetDipH * sf));
+
+    rec.hasZoomedOrRotated = !useExactPhys;
+    rec.winW = useExactPhys ? Math.max(40, Math.round(targetPhysW / sf)) : targetDipW;
+    rec.winH = useExactPhys ? Math.max(40, Math.round(targetPhysH / sf)) : targetDipH;
+
+    // Synchronous atomic Win32 SetWindowPos(SWP_NOZORDER | SWP_NOACTIVATE) with floating-point physical center anchor:
+    // eliminates WS_THICKFRAME/SWP_FRAMECHANGED flicker, async getWindowPhysicalRect snap-back races, and 1.5x DPI drift.
+    if (screenDaemon.resizePinAnchored(rec.win, targetPhysW, targetPhysH, Boolean(anchorCenter))) {
+      rec.pinZoomCenterDip = null;
       return;
     }
-    rec.hasZoomedOrRotated = true;
-    const [wx, wy] = rec.win.getPosition();
-    const oldW = rec.winW;
-    const oldH = rec.winH;
-    const newW = Math.max(48, Math.round(width + PIN_PAD * 2));
-    const newH = Math.max(48, Math.round(height + PIN_PAD * 2));
+
+    // Fallback only if native_screen daemon is unavailable (never toggles setResizable)
+    const bx = dipBounds ? dipBounds.x : rec.win.getPosition()[0];
+    const by = dipBounds ? dipBounds.y : rec.win.getPosition()[1];
+    const bw = dipBounds ? dipBounds.width : rec.winW;
+    const bh = dipBounds ? dipBounds.height : rec.winH;
     if (anchorCenter) {
-      const cx = wx + oldW / 2;
-      const cy = wy + oldH / 2;
-      setPinExactBounds(rec, cx - newW / 2, cy - newH / 2, newW, newH);
+      if (!rec.pinZoomCenterDip) {
+        rec.pinZoomCenterDip = { cx: bx + bw / 2, cy: by + bh / 2 };
+      }
+      const nx = Math.round(rec.pinZoomCenterDip.cx - rec.winW / 2);
+      const ny = Math.round(rec.pinZoomCenterDip.cy - rec.winH / 2);
+      const keptCenter = rec.pinZoomCenterDip;
+      setPinExactBounds(rec, nx, ny, rec.winW, rec.winH);
+      rec.pinZoomCenterDip = keptCenter;
     } else {
-      setPinExactBounds(rec, wx, wy, newW, newH);
+      setPinExactBounds(rec, bx, by, rec.winW, rec.winH);
     }
   });
 
